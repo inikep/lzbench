@@ -11,6 +11,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <optional>
 #include <stdexcept>
 #include <thread>
@@ -80,9 +81,14 @@ public:
             const auto decodeDuration = decodeBlockStartTime && decodeBlockEndTime
                                         ? duration( *decodeBlockStartTime, *decodeBlockEndTime )
                                         : 0.0;
-            const auto optimalDecodeDuration = decodeBlockTotalTime / parallelization;
-            /* The pool efficiency only makes sense when the thread pool is smaller or equal the CPU cores. */
-            const auto poolEfficiency = optimalDecodeDuration / decodeDuration;
+            const auto totalThreadBusyTime = std::accumulate( threadBusyTimes.begin(), threadBusyTimes.end(), 0.0 );
+            const auto maxThreadBusyTime = threadBusyTimes.empty()
+                                           ? 0.0
+                                           : *std::max_element( threadBusyTimes.begin(), threadBusyTimes.end() );
+            const auto workerCapacity = std::max<size_t>( 1, parallelization );
+            const auto workerFillFactor = decodeDuration > 0
+                                          ? totalThreadBusyTime / ( decodeDuration * workerCapacity )
+                                          : 0.0;
 
             std::stringstream out;
             out << "\n    Parallelization                   : " << parallelization
@@ -119,8 +125,14 @@ public:
                 << "\n        get                           : " << getTotalTime           << " s"
                 << "\n    Thread Pool Utilization:"
                 << "\n        Total Real Decode Duration    : " << decodeDuration << " s"
-                << "\n        Theoretical Optimal Duration  : " << optimalDecodeDuration << " s"
-                << "\n        Pool Efficiency (Fill Factor) : " << poolEfficiency * 100 << " %";
+                << "\n        Total Thread Busy Time        : " << totalThreadBusyTime << " s"
+                << "\n        Max Thread Busy Time          : " << maxThreadBusyTime << " s"
+                << "\n        Worker Fill Factor            : " << workerFillFactor * 100 << " %"
+                << "\n        Busy Per Thread               :";
+            for ( const auto busyTime : threadBusyTimes ) {
+                out << " " << busyTime;
+            }
+            out << " s";
             return out.str();
         }
 
@@ -165,6 +177,7 @@ public:
         size_t prefetchCount{ 0 };
         size_t prefetchDirectHits{ 0 };
         size_t waitOnBlockFinderCount{ 0 };
+        uint64_t chunkScheduleUpdateCount{ 0 };
 
         std::optional<std::decay_t<decltype( now() )> > decodeBlockStartTime;
         std::optional<std::decay_t<decltype( now() )> > decodeBlockEndTime;
@@ -172,6 +185,9 @@ public:
         double decodeBlockTotalTime{ 0 };
         double futureWaitTotalTime{ 0 };
         double getTotalTime{ 0 };
+
+        /** Busy time of each worker thread, in seconds. Empty when the pool has no worker threads. */
+        std::vector<double> threadBusyTimes;
     };
 
 protected:
@@ -199,7 +215,10 @@ public:
             /* Clear caches while updating the unused entries statistic. */
             m_cache.shrinkTo( 0 );
             m_prefetchCache.shrinkTo( 0 );
-            std::cerr << ( ThreadSafeOutput() << "[BlockFetcher::~BlockFetcher]" << statistics().print() );
+            std::cerr << ( ThreadSafeOutput() << "[BlockFetcher::~BlockFetcher]" << statistics().print()
+                           << "\n    Thread Pool"
+                           << "\n        Completed Tasks               :" << m_threadPool.completedTaskCount()
+                           << "\n" );
         }
     }
 
@@ -311,8 +330,15 @@ public:
 
         [[maybe_unused]] const auto tFutureGetStart = now();
         using namespace std::chrono_literals;
-        /* At ~4 MiB compressed blocks and ~200 MB/s compressed bandwidth for base64, one block might take ~20ms. */
-        while ( queuedResult.wait_for( 1ms ) == std::future_status::timeout ) {
+        /* The thread pool wakes us when any task completes, which is enough to refill the pipeline. The
+         * 1 s timeout is only a safety net for a stopped pool. Deferred futures from a zero-thread pool
+         * return std::future_status::deferred and skip this loop entirely.
+         * Take the snapshot before checking the future: the worker increments the counter after storing
+         * the result, so a completion that makes queuedResult ready between the check and the wait also
+         * changes the counter. This ordering makes the wakeup impossible to miss. */
+        auto observedTaskCompletions = m_threadPool.completedTaskCount();
+        while ( queuedResult.wait_for( 0s ) == std::future_status::timeout ) {
+            (void)m_threadPool.waitForAnyCompletion( observedTaskCompletions, 1s );
             prefetchNewBlocks( getPartitionOffsetFromOffset, resultIsReady );
         }
         std::shared_ptr<BlockData> result;
@@ -372,13 +398,18 @@ public:
     [[nodiscard]] Statistics
     statistics() const
     {
-        auto result = m_statistics;
+        Statistics result;
+        {
+            const std::scoped_lock lock( m_analyticsMutex );
+            result = m_statistics;
+        }
         if ( m_blockFinder ) {
             result.blockCountFinalized = m_blockFinder->finalized();
             result.blockCount = m_blockFinder->size();
         }
         result.cache = m_cache.statistics();
         result.prefetchCache = m_prefetchCache.statistics();
+        result.threadBusyTimes = m_threadPool.busyTimesInSeconds();
         return result;
     }
 
@@ -713,8 +744,10 @@ private:
         return blockData;
     }
 
-private:
+protected:
     mutable Statistics m_statistics;
+
+private:
     std::atomic<bool> m_statisticsEnabled{ false };
     mutable std::mutex m_analyticsMutex;
 

@@ -22,8 +22,8 @@ class StreamCRCVerifier
 {
 public:
     void
-    appendBlock( const size_t   decodedOffsetInBytes,
-                 const size_t   decodedSizeInBytes,
+    appendBlock( const uint64_t decodedOffsetInBytes,
+                 const uint64_t decodedSizeInBytes,
                  const uint32_t blockCRC )
     {
         if ( !m_calculatedCRC.has_value() ) {
@@ -49,8 +49,8 @@ public:
     }
 
     void
-    finishStream( const size_t   eosOffsetInBits,
-                  const size_t   decodedOffsetInBytes,
+    finishStream( const uint64_t eosOffsetInBits,
+                  const uint64_t decodedOffsetInBytes,
                   const uint32_t expectedCRC )
     {
         if ( m_lastHandledEOSOffset == eosOffsetInBits ) {
@@ -74,7 +74,7 @@ public:
 private:
     /** std::nullopt means a block was skipped, so the stream CRC cannot be verified. */
     std::optional<uint32_t> m_calculatedCRC{ 0U };
-    size_t m_nextDecodedOffset{ 0 };
-    std::optional<size_t> m_lastHandledEOSOffset;
+    uint64_t m_nextDecodedOffset{ 0 };
+    std::optional<uint64_t> m_lastHandledEOSOffset;
 };
 }  // namespace indexed_bzip2

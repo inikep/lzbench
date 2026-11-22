@@ -1,8 +1,8 @@
-/* Prefix the vendored libsais symbols so another libsais copy, such as the one used by lzbench's
- * libbsc codec, can be linked into the same binary. libsais.h includes this header before the API
- * declarations, so definitions, declarations, and callers all use the prefixed names. */
-
 #pragma once
+
+/* Prefix the vendored libsais symbols so another libsais copy, such as the one used by libbsc, can
+ * be linked into the same binary. Include this header before libsais.h and compile libsais through
+ * libsais_prefixed.c so definitions, declarations, and callers all use the prefixed names. */
 
 #ifndef LIBRAPIDARCHIVE_LIBSAIS_PREFIX
 #define LIBRAPIDARCHIVE_LIBSAIS_PREFIX librapidarchive_

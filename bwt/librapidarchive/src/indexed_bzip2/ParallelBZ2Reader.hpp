@@ -55,18 +55,14 @@ public:
                        size_t                      blockFinderParallelism = 0 ) :
         m_sharedFileReader( ensureSharedFileReader( std::move( fileReader ) ) ),
         m_fetcherParallelization( parallelization == 0 ? rapidgzip::availablePhysicalCores() : parallelization ),
-        m_finderParallelization( blockFinderParallelism == 0
-                                 ? std::clamp( rapidgzip::ceilDiv( m_fetcherParallelization, size_t{ 8 } ),
-                                               size_t{ 1 }, size_t{ 8 } )
-                                 : blockFinderParallelism ),
         m_startBlockFinder(
-            [&] ()
+            [this, blockFinderParallelism] ()
             {
                 return std::make_shared<BlockFinder>(
                     std::make_unique<rapidgzip::ParallelBitStringFinder<bzip2::MAGIC_BITS_SIZE> >(
                         m_sharedFileReader->clone(),
                         bzip2::MAGIC_BITS_BLOCK,
-                        m_finderParallelization
+                        blockFinderParallelism
                 ) );
             } )
     {
@@ -189,7 +185,7 @@ public:
             const rapidgzip::ScopedGILUnlock unlockedGIL;
         #endif
 
-            auto blockInfo = m_blockMap.findDataOffset( m_currentPosition );
+            auto blockInfo = m_blockMap.findDataOffset( static_cast<uint64_t>( m_currentPosition ) );
             if ( !blockInfo.contains( m_currentPosition ) ) {
                 /* Fetch new block for the first time and add information to block map. */
                 const auto dataBlockIndex = m_blockMap.dataBlockCount();
@@ -255,7 +251,7 @@ public:
                 }
 
                 /* We could also directly continue but then the block would be refetched, and fetching quite complex. */
-                blockInfo = m_blockMap.findDataOffset( m_currentPosition );
+                blockInfo = m_blockMap.findDataOffset( static_cast<uint64_t>( m_currentPosition ) );
                 if ( !blockInfo.contains( m_currentPosition ) ) {
                     continue;
                 }
@@ -294,10 +290,10 @@ public:
             }
 
             const auto nBytesToDecode = static_cast<size_t>(
-                std::min<uint64_t>( blockData->data.size() - offsetInBlock,
-                                    nBytesToRead - nBytesDecoded ) );
+                std::min<uintmax_t>( static_cast<uintmax_t>( blockData->data.size() ) - offsetInBlock,
+                                     nBytesToRead - nBytesDecoded ) );
             if ( writeFunctor ) {
-                writeFunctor( blockData->data.data() + offsetInBlock, nBytesToDecode );
+                writeFunctor( blockData->data.data() + static_cast<size_t>( offsetInBlock ), nBytesToDecode );
             }
 
             nBytesDecoded += nBytesToDecode;
@@ -342,7 +338,7 @@ public:
 
         /* m_blockMap is only accessed by read and seek, which are not to be called from different threads,
          * so we do not have to lock it. */
-        const auto blockInfo = m_blockMap.findDataOffset( positiveOffset );
+        const auto blockInfo = m_blockMap.findDataOffset( static_cast<uint64_t>( positiveOffset ) );
         if ( positiveOffset < blockInfo.decodedOffsetInBytes ) {
             throw std::logic_error( "Block map returned unwanted block!" );
         }
@@ -406,13 +402,13 @@ public:
      * @note Bzip2 is block based and blocks are currently read fully, meaning that the granularity
      *       of the returned position is ~100-900kB. It's only useful for a rough estimate.
      */
-    [[nodiscard]] size_t
+    [[nodiscard]] uintmax_t
     tellCompressed() const override
     {
         if ( m_blockMap.empty() ) {
             return 0;
         }
-        const auto blockInfo = m_blockMap.findDataOffset( m_currentPosition );
+        const auto blockInfo = m_blockMap.findDataOffset( static_cast<uint64_t>( m_currentPosition ) );
         if ( blockInfo.contains( m_currentPosition ) ) {
             return blockInfo.encodedOffsetInBits;
         }
@@ -540,15 +536,13 @@ private:
     std::unique_ptr<rapidgzip::SharedFileReader> m_sharedFileReader;
     BitReader m_bitReader{ m_sharedFileReader->clone() };
 
-    size_t m_currentPosition = 0;  /**< the current position as can only be modified with read or seek calls. */
+    uintmax_t m_currentPosition = 0;  /**< the current position as can only be modified with read or seek calls. */
     bool m_atEndOfFile = false;
 
     StreamCRCVerifier m_streamCRCVerifier;
 
 private:
     size_t const m_fetcherParallelization;
-    /** The block finder needs fewer threads than the fetcher, but one thread can limit high-core runs. */
-    size_t const m_finderParallelization;
 
     std::function<std::shared_ptr<BlockFinder>( void )> const m_startBlockFinder;
 

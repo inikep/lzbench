@@ -15,6 +15,7 @@
 
 #include "bzip2.hpp"
 
+
 namespace indexed_bzip2
 {
 struct BlockHeaderData

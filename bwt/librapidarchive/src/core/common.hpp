@@ -14,6 +14,7 @@
 #include <iostream>
 #include <memory>
 #include <numeric>
+#include <optional>
 #include <ostream>
 #include <sstream>
 #include <string>
@@ -21,6 +22,8 @@
 #include <type_traits>
 #include <utility>
 #include <vector>
+
+#include <core/simd.hpp>
 
 #ifdef WITH_PYTHON_SUPPORT
     #include <Python.h>
@@ -44,6 +47,7 @@
     #define S_IFIFO _S_IFIFO
     #define S_IFMT _S_IFMT
 
+
 namespace rapidgzip
 {
 template<typename FileMode, typename FileType>
@@ -53,7 +57,7 @@ testFileType( FileMode fileMode,
 {
     return ( fileMode & S_IFMT ) == fileType;
 }
-}      // namespace rapidgzip;
+}      // namespace rapidgzip
 
     #define S_ISFIFO( m ) testFileType( m, S_IFIFO )
 
@@ -67,12 +71,23 @@ testFileType( FileMode fileMode,
 
 #if defined( _MSC_VER )
     #define forceinline __forceinline
+    #define noinline __declspec(noinline)
 #elif defined( __clang__ ) || defined( __GNUC__ )
 /* https://stackoverflow.com/questions/38499462/how-to-tell-clang-to-stop-pretending-to-be-other-compilers */
 /* *INDENT-OFF* */
     #define forceinline __attribute__(( always_inline )) inline
+    #define noinline __attribute__(( noinline ))
 /* *INDENT-ON* */
 #endif
+
+#if defined( _MSC_VER )
+    #define LIBRAPIDARCHIVE_RESTRICT __restrict
+#elif defined( __clang__ ) || defined( __GNUC__ )
+    #define LIBRAPIDARCHIVE_RESTRICT __restrict__
+#else
+    #define LIBRAPIDARCHIVE_RESTRICT
+#endif
+
 
 namespace rapidgzip
 {
@@ -99,13 +114,73 @@ absDiff( const T& a,
 }
 
 
+/* C++26 saturation arithmetic (https://en.cppreference.com/w/cpp/numeric#Saturation_arithmetic)
+ * supersedes these helpers. */
+
+
+template<typename U,
+         typename V,
+         std::enable_if_t<std::is_unsigned_v<U> && std::is_unsigned_v<V> >* = nullptr>
+[[nodiscard]] constexpr std::common_type_t<U, V>
+saturatingAddition( const U a,
+                    const V b )
+{
+    using W = std::common_type_t<U, V>;
+    const auto ua = static_cast<W>( a );
+    const auto ub = static_cast<W>( b );
+    return ua > std::numeric_limits<W>::max() - ub ? std::numeric_limits<W>::max() : ua + ub;
+}
+
+
+template<typename U,
+         typename V,
+         std::enable_if_t<std::is_unsigned_v<U> && std::is_unsigned_v<V> >* = nullptr>
+[[nodiscard]] constexpr std::common_type_t<U, V>
+saturatingMultiply( const U a,
+                    const V b )
+{
+    using W = std::common_type_t<U, V>;
+    const auto ua = static_cast<W>( a );
+    const auto ub = static_cast<W>( b );
+    return ( ua != 0 ) && ( ub > std::numeric_limits<W>::max() / ua )
+           ? std::numeric_limits<W>::max()
+           : ua * ub;
+}
+
+
+template<typename U,
+         typename V,
+         std::enable_if_t<std::is_unsigned_v<U> && std::is_unsigned_v<V> >* = nullptr>
+[[nodiscard]] constexpr std::common_type_t<U, V>
+saturatingSubtraction( const U a,
+                       const V b )
+{
+    using W = std::common_type_t<U, V>;
+    const auto ua = static_cast<W>( a );
+    const auto ub = static_cast<W>( b );
+    return ua < ub ? W( 0 ) : ua - ub;
+}
+
+
 template<typename U,
          std::enable_if_t<std::is_unsigned_v<U> >* = nullptr>
-[[nodiscard]] constexpr U
-saturatingAddition( const U a,
-                    const U b )
+[[nodiscard]] constexpr std::optional<U>
+checkedAddition( const U a,
+                 const U b ) noexcept
 {
-    return a > std::numeric_limits<U>::max() - b ? std::numeric_limits<U>::max() : a + b;
+    return a > std::numeric_limits<U>::max() - b ? std::nullopt : std::make_optional<U>( a + b );
+}
+
+
+template<typename U,
+         std::enable_if_t<std::is_unsigned_v<U> >* = nullptr>
+[[nodiscard]] constexpr std::optional<U>
+checkedMultiply( const U a,
+                 const U b ) noexcept
+{
+    return ( a != 0 ) && ( b > std::numeric_limits<U>::max() / a )
+           ? std::nullopt
+           : std::make_optional<U>( a * b );
 }
 
 
@@ -180,7 +255,11 @@ startsWith( const S& fullString,
     }
 
     return std::equal( prefix.begin(), prefix.end(), fullString.begin(),
-                       [] ( auto a, auto b ) { return std::tolower( a ) == std::tolower( b ); } );
+                       [] ( auto a, auto b )
+                       {
+                           return std::tolower( static_cast<unsigned char>( a ) )
+                                  == std::tolower( static_cast<unsigned char>( b ) );
+                       } );
 }
 
 
@@ -199,7 +278,11 @@ endsWith( const S& fullString,
     }
 
     return std::equal( suffix.rbegin(), suffix.rend(), fullString.rbegin(),
-                       [] ( auto a, auto b ) { return std::tolower( a ) == std::tolower( b ); } );
+                       [] ( auto a, auto b )
+                       {
+                           return std::tolower( static_cast<unsigned char>( a ) )
+                                  == std::tolower( static_cast<unsigned char>( b ) );
+                       } );
 }
 
 
@@ -224,6 +307,21 @@ split( const std::string_view toSplit,
     }
 
     return result;
+}
+
+
+[[nodiscard]] inline std::string_view
+trimWhitespace( std::string_view value )
+{
+    const auto isWhitespace =
+        [] ( const char character ) { return std::isspace( static_cast<unsigned char>( character ) ); };
+    while ( !value.empty() && isWhitespace( value.front() ) ) {
+        value.remove_prefix( 1 );
+    }
+    while ( !value.empty() && isWhitespace( value.back() ) ) {
+        value.remove_suffix( 1 );
+    }
+    return value;
 }
 
 
@@ -395,7 +493,7 @@ public:
 
     /**
      * Runs the cleanup on both normal exit and stack unwinding. If the cleanup throws during unwinding,
-     * the original exception is preserved; on normal exit, cleanup errors propagate like a Python/Java
+     * the original exception is preserved. On normal exit, cleanup errors propagate like a Python/Java
      * finally block.
      */
     ~Finally() noexcept( false )
@@ -526,12 +624,66 @@ interleave( const std::vector<Container>& values )
 }
 
 
-[[nodiscard]] inline bool
+[[nodiscard]] constexpr bool
 testFlags( const uint64_t value,
            const uint64_t flags )
 {
     return ( value & flags ) != 0;
 }
+
+
+/* C++23-style monadic std::optional helpers. They keep the short-circuiting behavior of the member
+ * functions while the project still targets C++17. */
+namespace optional
+{
+/* transform maps a contained value and wraps the result in an optional again. and_then is the monadic
+ * bind: its callable must itself return an optional, so an empty input stays empty. Use transform for a
+ * plain mapping such as converting a size into bits. */
+template<typename T, typename Function>
+[[nodiscard]] constexpr auto
+transform( const std::optional<T>& value,
+           Function&&              function ) -> std::optional<std::invoke_result_t<Function, const T&>>
+{
+    if ( !value ) {
+        return std::nullopt;
+    }
+    return std::invoke( std::forward<Function>( function ), *value );
+}
+
+
+template<typename T>
+struct IsOptional : std::false_type {};
+
+template<typename T>
+struct IsOptional<std::optional<T>> : std::true_type {};
+
+
+template<typename T, typename Function>
+[[nodiscard]] constexpr auto
+and_then( const std::optional<T>& value,
+          Function&&              function ) -> std::decay_t<std::invoke_result_t<Function, const T&>>
+{
+    using Result = std::decay_t<std::invoke_result_t<Function, const T&>>;
+    static_assert( IsOptional<Result>::value,
+                   "optional::and_then requires a callable returning std::optional; use transform instead" );
+    if ( !value ) {
+        return Result{};
+    }
+    return std::invoke( std::forward<Function>( function ), *value );
+}
+
+
+template<typename T, typename Function>
+[[nodiscard]] constexpr std::optional<T>
+or_else( const std::optional<T>& value,
+         Function&&              function )
+{
+    if ( value ) {
+        return std::move( value );
+    }
+    return std::invoke( std::forward<Function>( function ) );
+}
+}  // namespace optional
 
 
 // NOLINTBEGIN(cppcoreguidelines-macro-usage)
@@ -592,10 +744,109 @@ loadUnaligned( const void* data )
 }
 
 
+namespace simd
+{
+namespace NewlineCounter
+{
+inline size_t
+countPortable( const std::string_view& view ) noexcept
+{
+    return std::count( view.begin(), view.end(), '\n' );
+}
+
+
+#if LIBRAPIDARCHIVE_COMPILE_NEON_KERNELS
+inline size_t
+countNEON( const std::string_view& view ) noexcept
+{
+    const auto newline = vdupq_n_u8( '\n' );
+    size_t i = 0;
+    size_t result = 0;
+    for ( ; i + sizeof( newline ) <= view.size(); i += sizeof( newline ) ) {
+        const auto chunk = vld1q_u8( reinterpret_cast<const uint8_t*>( view.data() + i ) );
+        /* Turn 0xFF into 1 so that the horizontal byte sum fits into a uint8_t (max 16). */
+        const auto matches = vshrq_n_u8( vceqq_u8( chunk, newline ), 7 );
+        result += vaddvq_u8( matches );
+    }
+    for ( ; i < view.size(); ++i ) {
+        result += ( view[i] == '\n' ) ? 1U : 0U;
+    }
+    return result;
+}
+#endif
+
+
+#if LIBRAPIDARCHIVE_COMPILE_X86_64_SIMD_KERNELS
+__attribute__( ( target( "avx2" ) ) )
+inline size_t
+countAVX2( const std::string_view& view ) noexcept
+{
+    const auto newline = _mm256_set1_epi8( '\n' );
+    size_t i = 0;
+    size_t result = 0;
+    for ( ; i + sizeof( newline ) <= view.size(); i += sizeof( newline ) ) {
+        const auto chunk = _mm256_loadu_si256( reinterpret_cast<const __m256i*>( view.data() + i ) );
+        const auto mask = static_cast<uint32_t>( _mm256_movemask_epi8( _mm256_cmpeq_epi8( chunk, newline ) ) );
+        result += static_cast<size_t>( __builtin_popcount( mask ) );
+    }
+    for ( ; i < view.size(); ++i ) {
+        result += ( view[i] == '\n' ) ? 1U : 0U;
+    }
+    return result;
+}
+
+
+__attribute__( ( target( "avx512f,avx512bw" ) ) )
+inline size_t
+countAVX512( const std::string_view& view ) noexcept
+{
+    const auto newline = _mm512_set1_epi8( '\n' );
+    size_t i = 0;
+    size_t result = 0;
+    for ( ; i + sizeof( newline ) <= view.size(); i += sizeof( newline ) ) {
+        const auto mask = static_cast<uint64_t>(
+            _mm512_cmpeq_epi8_mask( _mm512_loadu_si512( view.data() + i ), newline ) );
+        result += static_cast<size_t>( __builtin_popcountll( mask ) );
+    }
+    for ( ; i < view.size(); ++i ) {
+        result += ( view[i] == '\n' ) ? 1U : 0U;
+    }
+    return result;
+}
+#endif
+
+
+inline size_t
+count( const std::string_view& view ) noexcept
+{
+#if LIBRAPIDARCHIVE_COMPILE_NEON_KERNELS
+    return countNEON( view );
+#elif LIBRAPIDARCHIVE_COMPILE_X86_64_SIMD_KERNELS
+    using Function = size_t ( * )( const std::string_view& ) noexcept;
+    static const auto function =
+        [] () -> Function
+        {
+            if ( __builtin_cpu_supports( "avx512bw" ) ) {
+                return countAVX512;
+            }
+            if ( __builtin_cpu_supports( "avx2" ) ) {
+                return countAVX2;
+            }
+            return countPortable;
+        }();
+    return function( view );
+#else
+    return countPortable( view );
+#endif
+}
+}  // namespace NewlineCounter
+}  // namespace simd
+
+
 [[nodiscard]] inline size_t
 countNewlines( const std::string_view& view )
 {
-    return std::count( view.begin(), view.end(), '\n' );
+    return simd::NewlineCounter::count( view );
 }
 
 
@@ -719,21 +970,10 @@ rangesIntersect( const PairA& rangeA,
 constexpr std::string_view BASE64_SYMBOLS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz+/";
 
 
-template<typename CharT>
-[[nodiscard]] bool
-isBase64( std::basic_string_view<CharT> data )
+[[nodiscard]] inline bool
+isBase64( const std::string_view data )
 {
-    static const auto base64Symbols =
-        [] ()
-        {
-            std::basic_string<CharT> result;
-            result.resize( BASE64_SYMBOLS.size() );
-            std::transform( BASE64_SYMBOLS.begin(), BASE64_SYMBOLS.end(), result.begin(),
-                            [] ( const auto x ) { return static_cast<CharT>( x ); } );
-            result.push_back( static_cast<CharT>( '\n' ) );
-            return result;
-        }();
-
+    static const std::string base64Symbols = std::string( BASE64_SYMBOLS ) + '\n';
     return data.find_first_not_of( base64Symbols ) == std::string_view::npos;
 }
 }  // namespace rapidgzip

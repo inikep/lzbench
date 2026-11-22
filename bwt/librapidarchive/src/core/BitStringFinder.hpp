@@ -27,9 +27,7 @@
 
 namespace rapidgzip
 {
-namespace simd
-{
-namespace bitStringFinder
+namespace simd::bitStringFinder
 {
 [[nodiscard]] inline bool
 isSupported( const SimdKernel kernel ) noexcept
@@ -38,13 +36,14 @@ isSupported( const SimdKernel kernel ) noexcept
     case SimdKernel::AUTOMATIC:
     case SimdKernel::PORTABLE:
         return true;
-    #if LIBRAPIDARCHIVE_BIT_STRING_FINDER_X86_KERNELS
+    #if LIBRAPIDARCHIVE_COMPILE_X86_SIMD_KERNELS
     case SimdKernel::SSE2:
-        return __builtin_cpu_supports( "sse2" ) != 0;
+        return static_cast<unsigned int>( __builtin_cpu_supports( "sse2" ) ) != 0U;
     case SimdKernel::AVX2:
-        return __builtin_cpu_supports( "avx2" ) != 0;
+        return static_cast<unsigned int>( __builtin_cpu_supports( "avx2" ) ) != 0U;
     case SimdKernel::AVX512:
-        return ( __builtin_cpu_supports( "avx512f" ) != 0 ) && ( __builtin_cpu_supports( "avx512bw" ) != 0 );
+        return ( static_cast<unsigned int>( __builtin_cpu_supports( "avx512f" ) ) != 0U )
+               && ( static_cast<unsigned int>( __builtin_cpu_supports( "avx512bw" ) ) != 0U );
     #else
     case SimdKernel::SSE2:
     case SimdKernel::AVX2:
@@ -62,7 +61,7 @@ isSupported( const SimdKernel kernel ) noexcept
 [[nodiscard]] inline SimdKernel
 automaticKernel() noexcept
 {
-#if LIBRAPIDARCHIVE_BIT_STRING_FINDER_X86_KERNELS
+#if LIBRAPIDARCHIVE_COMPILE_X86_SIMD_KERNELS
     if ( isSupported( SimdKernel::AVX512 ) ) {
         return SimdKernel::AVX512;
     }
@@ -105,8 +104,7 @@ selectedKernel() noexcept
     return automaticKernel();
 #endif
 }
-}  // namespace bitStringFinder
-}  // namespace simd
+}  // namespace simd::bitStringFinder
 
 
 namespace detail
@@ -179,11 +177,11 @@ makeBitStringSearchPattern( const uint64_t bitString,
  * @return whether the S-bit window starting at bit @p shift of byte @p needleOffset - 1 equals the pattern.
  */
 [[nodiscard]] inline bool
-matchesBitStringAt( const uint8_t*                    buffer,
-                    const size_t                      bufferSize,
-                    const size_t                      needleOffset,
-                    const uint8_t                     shift,
-                    const BitStringSearchPattern&     pattern ) noexcept
+matchesBitStringAt( const uint8_t*                buffer,
+                    const size_t                  bufferSize,
+                    const size_t                  needleOffset,
+                    const uint8_t                 shift,
+                    const BitStringSearchPattern& pattern ) noexcept
 {
     assert( needleOffset > 0 );
 
@@ -271,7 +269,10 @@ findBitStringsScalarRange( const uint8_t*                buffer,
         const auto shifts5 = pattern.shiftsByFirstByte[bytes[5]];
         const auto shifts6 = pattern.shiftsByFirstByte[bytes[6]];
         const auto shifts7 = pattern.shiftsByFirstByte[bytes[7]];
-        if ( ( shifts0 | shifts1 | shifts2 | shifts3 | shifts4 | shifts5 | shifts6 | shifts7 ) == 0 ) {
+        if ( ( static_cast<unsigned int>( shifts0 ) | static_cast<unsigned int>( shifts1 )
+               | static_cast<unsigned int>( shifts2 ) | static_cast<unsigned int>( shifts3 )
+               | static_cast<unsigned int>( shifts4 ) | static_cast<unsigned int>( shifts5 )
+               | static_cast<unsigned int>( shifts6 ) | static_cast<unsigned int>( shifts7 ) ) == 0 ) {
             continue;
         }
         if ( shifts0 != 0 ) {
@@ -451,9 +452,9 @@ findBitStringsAVX512( const uint8_t*                buffer,
 
 template<uint8_t bitStringSize>
 [[nodiscard]] std::vector<size_t>
-findBitStringsFast( std::string_view const&   buffer,
-                    const uint64_t            bitString,
-                    BitStringFinderKernel     kernel )
+findBitStringsFast( std::string_view const& buffer,
+                    const uint64_t          bitString,
+                    BitStringFinderKernel   kernel )
 {
     static_assert( ( bitStringSize >= 2 * CHAR_BIT ) && ( bitStringSize <= 56 ),
                    "The fast finder needs a pattern that fits into a 64-bit window." );
@@ -538,7 +539,7 @@ public:
                      uint64_t         bitStringToFind,
                      size_t           fileBufferSizeBytes = 1_Mi ) :
         m_bitStringToFind( bitStringToFind & nLowestBitsSet<uint64_t>( bitStringSize ) ),
-        m_movingBitsToKeep( bitStringSize > 0 ? bitStringSize - 1U : 0U ),
+        m_movingBitsToKeep( saturatingSubtraction( bitStringSize, 1U ) ),
         m_movingBytesToKeep( ceilDiv( m_movingBitsToKeep, CHAR_BIT ) ),
         m_fileReader( std::move( fileReader ) ),
         m_fileChunksInBytes( std::max( fileBufferSizeBytes,
@@ -547,20 +548,9 @@ public:
         if ( m_movingBytesToKeep >= m_fileChunksInBytes ) {
             std::stringstream msg;
             msg << "The file buffer size of " << m_fileChunksInBytes << "B is too small to look for strings with "
-                << bitStringSize << " bits!";
+                << static_cast<unsigned int>( bitStringSize ) << " bits!";
             throw std::invalid_argument( std::move( msg ).str() );
         }
-    }
-
-    /** @note This overload is used for the tests but can also be useful for other things. */
-    /* False positive because of delegating constructor. */
-    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init)
-    BitStringFinder( const char* buffer,
-                     size_t      size,
-                     uint64_t    bitStringToFind ) :
-        BitStringFinder( UniqueFileReader(), bitStringToFind )
-    {
-        m_buffer.assign( buffer, buffer + size );
     }
 
     virtual
@@ -574,17 +564,13 @@ public:
     [[nodiscard]] bool
     seekable() const
     {
-        /* If m_fileReader is not set, then we are working on an in-memory buffer, which can be seeked. */
-        return !m_fileReader || m_fileReader->seekable();
+        return m_fileReader->seekable();
     }
 
     [[nodiscard]] bool
     eof() const
     {
-        if ( m_fileReader ) {
-            return bufferEof() && m_fileReader->eof();
-        }
-        return m_buffer.empty();
+        return bufferEof() && m_fileReader->eof();
     }
 
     /**
@@ -631,7 +617,7 @@ protected:
     std::vector<size_t> m_offsetsInBuffer;
     /**
      * How many bits from m_buffer bits are already read. The first bit string comparison will be done
-     * after m_nTotalBytesRead * CHAR_BIT + m_bufferBitsRead >= bitStringSize
+     * after m_bufferStartByte * CHAR_BIT + m_bufferBitsRead >= bitStringSize
      */
     size_t m_bufferBitsRead = 0;
 
@@ -640,10 +626,10 @@ protected:
     /** This is not the current size of @ref m_buffer but the number of bytes to read from @ref m_file if it is empty */
     const size_t m_fileChunksInBytes;
     /**
-     * This value is incremented whenever the buffer is refilled. It basically acts like an overflow counter
-     * for @ref m_bufferBitsRead and is required to return the absolute bit pos.
+     * Absolute byte offset of m_buffer[0] in the file. Bytes read from the file are appended and do not move
+     * the buffer start; only the bytes dropped from the front advance this offset.
      */
-    uint64_t m_nTotalBytesRead = 0;
+    uint64_t m_bufferStartByte = 0;
 };
 
 
@@ -754,7 +740,7 @@ BitStringFinder<bitStringSize>::find()
     }
 
     if ( !m_offsetsInBuffer.empty() ) {
-        const auto offset = m_nTotalBytesRead * CHAR_BIT + m_offsetsInBuffer.back();
+        const auto offset = m_bufferStartByte * CHAR_BIT + m_offsetsInBuffer.back();
         m_offsetsInBuffer.pop_back();
         return offset;
     }
@@ -782,7 +768,7 @@ BitStringFinder<bitStringSize>::find()
 
         m_bufferBitsRead = m_buffer.size() * CHAR_BIT;
         if ( !m_offsetsInBuffer.empty() ) {
-            const auto offset = m_nTotalBytesRead * CHAR_BIT + m_offsetsInBuffer.back();
+            const auto offset = m_bufferStartByte * CHAR_BIT + m_offsetsInBuffer.back();
             m_offsetsInBuffer.pop_back();
             return offset;
         }
@@ -796,31 +782,38 @@ template<uint8_t bitStringSize>
 size_t
 BitStringFinder<bitStringSize>::refillBuffer()
 {
-    if ( !m_fileReader || m_fileReader->eof() ) {
-        m_nTotalBytesRead += m_buffer.size();
+    if ( m_fileReader->eof() ) {
+        m_bufferStartByte += m_buffer.size();
         m_buffer.clear();
         return 0;
     }
 
-    /* Read chunk of data from file into buffer. */
+    /* Read chunk of data from file into buffer. File readers may legally return fewer bytes than requested,
+     * including at EOF. The next refill clamps the moving window to the actual buffer size, so a short read
+     * must not shrink the requested read size. */
     size_t nBytesRead = 0;
     if ( m_buffer.empty() ) {
-        assert( m_nTotalBytesRead == 0 );
+        assert( m_bufferStartByte == 0 );
         assert( m_bufferBitsRead == 0 );
 
         m_buffer.resize( m_fileChunksInBytes );
         nBytesRead = m_fileReader->read( m_buffer.data(), m_buffer.size() );
         m_buffer.resize( nBytesRead );
     } else {
-        m_nTotalBytesRead += m_buffer.size() - m_movingBytesToKeep;
-        m_bufferBitsRead = m_movingBytesToKeep * CHAR_BIT - m_movingBitsToKeep;
+        const auto nBytesToKeep = std::min<size_t>( m_movingBytesToKeep, m_buffer.size() );
+        /* Bytes read from the file are appended after the kept bytes and do not move the buffer start.
+         * Only the bytes dropped from the front advance the absolute offset. */
+        m_bufferStartByte += m_buffer.size() - nBytesToKeep;
+        m_bufferBitsRead = nBytesToKeep * CHAR_BIT > m_movingBitsToKeep
+                           ? nBytesToKeep * CHAR_BIT - m_movingBitsToKeep
+                           : 0;
 
         /* On subsequent refills, keep the last bits in order to find bit strings on buffer boundaries. */
-        std::memmove( m_buffer.data(), m_buffer.data() + m_buffer.size() - m_movingBytesToKeep, m_movingBytesToKeep );
+        std::memmove( m_buffer.data(), m_buffer.data() + m_buffer.size() - nBytesToKeep, nBytesToKeep );
 
-        const auto nBytesToRead = m_buffer.size() - m_movingBytesToKeep;
-        nBytesRead = m_fileReader->read( m_buffer.data() + m_movingBytesToKeep, nBytesToRead );
-        m_buffer.resize( m_movingBytesToKeep + nBytesRead );
+        m_buffer.resize( m_fileChunksInBytes );
+        nBytesRead = m_fileReader->read( m_buffer.data() + nBytesToKeep, m_fileChunksInBytes - nBytesToKeep );
+        m_buffer.resize( nBytesToKeep + nBytesRead );
     }
 
     return nBytesRead;

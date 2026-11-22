@@ -10,6 +10,7 @@
     #include <intrin.h>
 #endif
 
+
 namespace rapidgzip
 {
 [[nodiscard]] inline bool
@@ -46,6 +47,28 @@ trailingZeroCount( const uint32_t value ) noexcept
 #endif
 #else
     return static_cast<unsigned int>( __builtin_ctz( value ) );
+#endif
+}
+
+
+/**
+ * @return Index of the lowest set bit in @p value. The result is undefined for zero, matching the hardware
+ *         instruction. Callers must ensure that at least one bit is set.
+ *
+ * C++20 provides std::countr_zero, which is portable and well-defined for zero. Use it once the project
+ * requires C++20. std::bitset and std::simd do not map this operation to a single scalar instruction.
+ */
+[[nodiscard]] inline unsigned int
+lowestSetBit( const uint64_t value ) noexcept
+{
+#if defined( __GNUC__ ) || defined( __clang__ )
+    return static_cast<unsigned int>( __builtin_ctzll( value ) );
+#else
+    const auto lower = static_cast<uint32_t>( value );
+    if ( lower != 0 ) {
+        return trailingZeroCount( lower );
+    }
+    return 32U + trailingZeroCount( static_cast<uint32_t>( value >> 32U ) );
 #endif
 }
 
@@ -295,7 +318,9 @@ createReversedBitsLUT<uint16_t>()
 
     std::array<T, 1ULL << static_cast<uint8_t>( std::numeric_limits<T>::digits )> result{};
     for ( size_t i = 0; i < result.size(); ++i ) {
-        result[i] = ( REVERSED_BITS_LUT[i & 0xFFU] << 8U ) | REVERSED_BITS_LUT[( i >> 8U ) & 0xFFU];
+        result[i] = static_cast<T>(
+            ( static_cast<unsigned int>( REVERSED_BITS_LUT[i & 0xFFU] ) << 8U )
+            | static_cast<unsigned int>( REVERSED_BITS_LUT[( i >> 8U ) & 0xFFU] ) );
     }
     return result;
 }

@@ -24,6 +24,7 @@
 
 #ifdef WITH_PYTHON_SUPPORT
     #include <filereader/Python.hpp>
+    #include <filereader/Standard.hpp>
 #endif
 
 
@@ -184,7 +185,7 @@ public:
      * @note Bzip2 is block based and blocks are currently read fully, meaning that the granularity
      *       of the returned position is ~100-900kB. It's only useful for a rough estimate.
      */
-    [[nodiscard]] size_t
+    [[nodiscard]] uintmax_t
     tellCompressed() const override
     {
         return m_bitReader.tell();
@@ -298,7 +299,7 @@ private:
      * are retained across blocks.
      */
     void
-    readBlockHeader( size_t offsetBits );
+    readBlockHeader( uint64_t offsetBits );
 
 protected:
     void
@@ -315,10 +316,10 @@ protected:
     uint32_t m_streamCRC = 0;  /** CRC of stream as last block says */
     /** std::nullopt after seeking, because the CRCs of skipped blocks are then unknown. */
     std::optional<uint32_t> m_calculatedStreamCRC{ 0 };
-    size_t m_currentPosition = 0;  /** the current position as can only be modified with read or seek calls. */
+    uintmax_t m_currentPosition = 0;  /** the current position as can only be modified with read or seek calls. */
     bool m_atEndOfFile = false;
 
-    std::optional<size_t> m_blockStartDecodedBytes;
+    std::optional<uintmax_t> m_blockStartDecodedBytes;
 
 private:
     BlockHeader m_lastHeader;
@@ -332,7 +333,7 @@ private:
     size_t m_decodedBufferPos = 0;
 
     /** The sum over all decodeBuffer calls. This is used to create the block offset map */
-    size_t m_decodedBytesCount = 0;
+    uintmax_t m_decodedBytesCount = 0;
 
     BlockHeader::Statistics m_statistics;
 };
@@ -379,7 +380,7 @@ BZ2Reader::seek( long long int offset,
         return tell();
     }
 
-    const auto blockInfo = m_blockMap.findDataOffset( positiveOffset );
+    const auto blockInfo = m_blockMap.findDataOffset( static_cast<uint64_t>( positiveOffset ) );
     if ( !blockInfo.contains( positiveOffset ) ) {
         throw std::runtime_error( "Could not find block to seek to for given offset" );
     }
@@ -408,7 +409,7 @@ BZ2Reader::seek( long long int offset,
 
 
 inline void
-BZ2Reader::readBlockHeader( size_t offsetBits )
+BZ2Reader::readBlockHeader( uint64_t offsetBits )
 {
     /* note that blocks are NOT byte-aligned! Only the end of the stream has a necessary padding. */
     m_bitReader.seekTo( offsetBits );

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <iomanip>
 #include <limits>
 #include <sstream>
@@ -92,6 +93,23 @@ struct Statistics
                                   uint8_t sigmaMultiple = 1 ) const
     {
         const auto uncertainty = standardDeviation() * sigmaMultiple;
+
+        std::stringstream result;
+        /* The sample variance needs at least two samples, and identical samples have zero spread. Feeding
+         * NaN or zero into log10() would make the magnitude non-finite and its cast to int undefined.
+         * Format the value without an uncertainty in that case. */
+        if ( !std::isfinite( uncertainty ) || ( uncertainty <= 0 ) ) {
+            result << std::setprecision( 6 );
+            if ( includeBounds ) {
+                result << min << " <= ";
+            }
+            result << average();
+            if ( includeBounds ) {
+                result << " <= " << max;
+            }
+            return result.str();
+        }
+
         /* Round uncertainty and value according to DIN 1333
          * @see https://www.tu-chemnitz.de/physik/PGP/files/Allgemeines/Rundungsregeln.pdf */
 
@@ -118,7 +136,6 @@ struct Statistics
          *       integrating unit formatting into this routine. E.g., do not write (13000 +- 1000) MB but instead
          *       (13 +- 1) GB.
          */
-        std::stringstream result;
         result << std::fixed << std::setprecision( static_cast<int>( std::max( -magnitude, 0. ) ) );
 
         if ( includeBounds ) {
@@ -141,6 +158,29 @@ public:
     double sum2{ 0 };
     uint64_t count{ 0 };
 };
+
+
+[[nodiscard]] inline std::string
+formatStatisticValue( const double value,
+                      const bool   compact = true )
+{
+    std::stringstream result;
+    if ( compact ) {
+        if ( std::round( value ) == value ) {
+            result << std::llround( value );
+        } else if ( std::abs( value ) >= 1000 ) {
+            result << std::fixed << std::setprecision( 0 ) << value;
+        } else {
+            result << std::setprecision( 4 ) << value;
+        }
+    } else {
+        if ( std::round( value ) != value ) {
+            result << std::scientific;
+        }
+        result << value;
+    }
+    return std::move( result ).str();
+}
 
 
 template<typename T>
@@ -311,17 +351,11 @@ private:
     [[nodiscard]] std::string
     formatLabel( double value ) const
     {
-        std::stringstream result;
-        if ( std::round( value ) != value ) {
-            result << std::scientific;
-        }
-        result << value;
-
+        auto result = formatStatisticValue( value, /* compact */ false );
         if ( !m_unit.empty() ) {
-            result << " " << m_unit;
+            result += " " + m_unit;
         }
-
-        return result.str();
+        return result;
     }
 
 private:

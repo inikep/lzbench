@@ -928,10 +928,16 @@ BitReader<MOST_SIGNIFICANT_BITS_FIRST, BitBuffer>::seek(
                 throw std::logic_error( "File is not seekable!" );
             }
 
-            const auto realFileSize = static_cast<long long int>( m_file->seek( 0, SEEK_END ) );
+            const auto realFileSizeBytes = m_file->seek( 0, SEEK_END );
             /* Because we have seeked to get the full size, we have to force a full seek
-             * to restore a valid file position for the next refillBuffer call. */
-            const auto absoluteOffset = saturatingAddition( std::min( offsetBits, 0LL ), realFileSize );
+             * to restore a valid file position for the next refillBuffer call.
+             * m_file positions are in bytes, so convert to bits and let a positive offset extend past the end. */
+            const auto realFileSizeBits = static_cast<long long int>(
+                std::min<uintmax_t>(
+                    saturatingMultiply( static_cast<uintmax_t>( realFileSizeBytes ),
+                                        static_cast<uintmax_t>( CHAR_BIT ) ),
+                    static_cast<uintmax_t>( std::numeric_limits<long long int>::max() ) ) );
+            const auto absoluteOffset = saturatingAddition( realFileSizeBits, offsetBits );
             return fullSeek( static_cast<uintmax_t>( std::max( absoluteOffset, 0LL ) ) );
         }
     }
