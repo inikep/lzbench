@@ -186,11 +186,11 @@
     #define BZIP2_KERNEL_FRONT_UPDATE( SYMBOL ) \
             do { \
                 const auto* const control = SYMBOL_KERNEL_FRONT_SHUFFLES_NEON.data() + ( SYMBOL ) * 32U; \
-                uint8x16x2_t table; \
-                table.val[0] = front0; \
-                table.val[1] = front1; \
-                front0 = vqtbl2q_u8( table, vld1q_u8( control ) ); \
-                front1 = vqtbl2q_u8( table, vld1q_u8( control + 16 ) ); \
+                uint8x16x2_t shuffleTable; \
+                shuffleTable.val[0] = front0; \
+                shuffleTable.val[1] = front1; \
+                front0 = vqtbl2q_u8( shuffleTable, vld1q_u8( control ) ); \
+                front1 = vqtbl2q_u8( shuffleTable, vld1q_u8( control + 16 ) ); \
             } while ( false )
 
     #define BZIP2_KERNEL_FRONT_BYTE() static_cast<uint32_t>( vgetq_lane_u8( front0, 0 ) )
@@ -226,7 +226,7 @@
 LIBRAPIDARCHIVE_BZIP2_KERNEL_NAME( SymbolDecoderState&  state,
                                    const uint8_t* const buffer,
                                    const size_t         bufferSize,
-                                   size_t&              bitOffset ) noexcept
+                                   uintmax_t&           bitOffset ) noexcept
 {
     /* A group of GROUP_SIZE symbols is decoded without any bounds checks on the input. */
     const auto byteOffset = bitOffset >> 3U;
@@ -253,7 +253,7 @@ LIBRAPIDARCHIVE_BZIP2_KERNEL_NAME( SymbolDecoderState&  state,
     bitBuffer <<= ( bitOffset & 7U );
     bitCount -= static_cast<uint32_t>( bitOffset & 7U );
 
-    uint8_t* LIBRAPIDARCHIVE_BZIP2_RESTRICT record = state.record;
+    uint8_t* LIBRAPIDARCHIVE_RESTRICT record = state.record;
     const uint8_t* const recordLimit = state.recordLimit;
     uint32_t length = state.length;
     uint32_t runWeight = state.runWeight;
@@ -427,7 +427,7 @@ finished:
     state.length = length;
     state.runWeight = runWeight;
     state.selector = selector;
-    bitOffset = static_cast<size_t>( in - buffer ) * 8U - bitCount;
+    bitOffset = static_cast<uintmax_t>( in - buffer ) * 8U - bitCount;
     return status;
 }
 

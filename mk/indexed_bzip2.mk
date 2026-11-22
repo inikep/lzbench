@@ -5,7 +5,7 @@ INDEXED_BZIP2_FLAGS := -std=c++17 -DLIBRAPIDARCHIVE_WITH_BZIP2_COMPRESSION \
     -I$(SRC)bwt/librapidarchive/src \
     -I$(SRC)bwt/librapidarchive/src/external/bzip2 \
     -I$(SRC)bwt/librapidarchive/src/external/bzip2_version \
-    -include $(SRC)bwt/librapidarchive/src/external/bzip2/bz2_prefix.h
+    -include $(SRC)bwt/librapidarchive/src/external/bzip2/bzip2_prefix.h
 
 # The compression path uses the librapidarchive bzip2, which has the precomputed-CRC entry point and
 # the libsais forward BWT. Prefix the bzip2 and libsais symbols because the stock bzip2 and libbsc
@@ -17,8 +17,10 @@ INDEXED_BZIP2_BZIP2_OBJS := $(addprefix bwt/librapidarchive/src/external/bzip2/,
 INDEXED_BZIP2_BZIP2_FLAGS := -std=gnu99 \
     -I$(SRC)bwt/librapidarchive/src/external/bzip2 \
     -I$(SRC)bwt/librapidarchive/src/external/bzip2_version \
+    -I$(SRC)bwt/librapidarchive/src/external/ \
     -I$(SRC)bwt/librapidarchive/src/external/libsais/include \
-    -include $(SRC)bwt/librapidarchive/src/external/bzip2/bz2_prefix.h
+    -include $(SRC)bwt/librapidarchive/src/external/bzip2/bzip2_prefix.h \
+    -include $(SRC)bwt/librapidarchive/src/external/libsais_prefix.h
 OBJ_GROUPS += INDEXED_BZIP2_BZIP2
 endif
 INDEXED_BZIP2_UPSTREAM := git-tags https://github.com/mxmlnkn/librapidarchive desc=indexed_bzip2

@@ -38,6 +38,9 @@ using CheckedWrite = std::function<void ( const void*, size_t )>;
 
 namespace detail
 {
+inline constexpr size_t MAX_LINE_LENGTH = 64U * 1024U;
+
+
 [[nodiscard]] inline std::string_view
 trim( std::string_view text )
 {
@@ -55,7 +58,7 @@ trim( std::string_view text )
 }
 
 
-[[nodiscard]] inline size_t
+[[nodiscard]] inline uint64_t
 parseOffset( const std::string_view text,
              const size_t           lineNumber )
 {
@@ -73,7 +76,7 @@ parseOffset( const std::string_view text,
     }
 
     size_t parsedCharacters{ 0 };
-    unsigned long long int value{ 0 };
+    uint64_t value{ 0 };
     try {
         value = std::stoull( std::string( trimmed ), &parsedCharacters );
     } catch ( const std::exception& ) {
@@ -85,11 +88,7 @@ parseOffset( const std::string_view text,
         throw std::runtime_error( "Invalid bzip2 block offset index line " + std::to_string( lineNumber )
                                   + ": '" + std::string( trimmed ) + "' has trailing characters!" );
     }
-    if ( value > std::numeric_limits<size_t>::max() ) {
-        throw std::runtime_error( "Invalid bzip2 block offset index line " + std::to_string( lineNumber )
-                                  + ": offset does not fit into size_t!" );
-    }
-    return static_cast<size_t>( value );
+    return value;
 }
 
 
@@ -144,12 +143,20 @@ readBzip2Index( rapidgzip::UniqueFileReader indexFile )
             if ( newline == std::string::npos ) {
                 break;
             }
+            if ( newline - lineStart > detail::MAX_LINE_LENGTH ) {
+                throw std::runtime_error( "Invalid bzip2 block offset index line "
+                                          + std::to_string( lineNumber + 1 ) + ": line is too long!" );
+            }
             ++lineNumber;
             detail::parseLine( std::string_view( pending ).substr( lineStart, newline - lineStart ),
                                lineNumber, offsets );
             lineStart = newline + 1;
         }
         pending.erase( 0, lineStart );
+        if ( pending.size() > detail::MAX_LINE_LENGTH ) {
+            throw std::runtime_error( "Invalid bzip2 block offset index line "
+                                      + std::to_string( lineNumber + 1 ) + ": line is too long!" );
+        }
     }
 
     if ( !pending.empty() ) {
@@ -194,8 +201,8 @@ writeBzip2Index( std::ostream&       out,
 
 
 inline void
-writeBzip2Index( const BlockOffsets&    offsets,
-                 const CheckedWrite&    checkedWrite )
+writeBzip2Index( const BlockOffsets& offsets,
+                 const CheckedWrite& checkedWrite )
 {
     if ( !checkedWrite ) {
         throw std::invalid_argument( "Write functor must be valid!" );

@@ -33,59 +33,74 @@ namespace rapidgzip
 class SharedFileReader final :
     public FileReader
 {
-private:
+public:
     /**
      * Create a new shared file reader from an existing FileReader. Takes ownership of the given FileReader!
      */
     explicit
-    SharedFileReader( FileReader* file ) :
-        m_statistics( dynamic_cast<SharedFileReader*>( file ) == nullptr
+    SharedFileReader( UniqueFileReader file ) :
+        m_statistics( dynamic_cast<SharedFileReader*>( file.get() ) == nullptr
                       ? std::make_shared<AccessStatistics>()
-                      : dynamic_cast<SharedFileReader*>( file )->m_statistics ),
-        m_mutex( dynamic_cast<SharedFileReader*>( file ) == nullptr
+                      : dynamic_cast<SharedFileReader*>( file.get() )->m_statistics ),
+        m_mutex( dynamic_cast<SharedFileReader*>( file.get() ) == nullptr
                  ? std::make_shared<std::mutex>()
-                 : dynamic_cast<SharedFileReader*>( file )->m_mutex ),
+                 : dynamic_cast<SharedFileReader*>( file.get() )->m_mutex ),
         m_fileSizeBytes( file == nullptr ? std::make_optional<uintmax_t>( 0 ) : file->size() ),
-        m_currentPosition( file == nullptr ? 0 : file->tell() )
+        m_currentPosition( file == nullptr ? 0 : file->tell() ),
+        m_fileDescriptor( initialFileDescriptor( file.get() ) ),
+        m_sharedFile( shareOrTake( file ) )
+    {}
+
+private:
+    [[nodiscard]] static int
+    initialFileDescriptor( const FileReader* const file )
     {
-        if ( file == nullptr ) {
+    #ifndef _MSC_VER
+        if ( ( file != nullptr ) && ( dynamic_cast<const StandardFileReader*>( file ) != nullptr ) ) {
+            return file->fileno();
+        }
+    #else
+        (void)file;
+    #endif
+        return -1;
+    }
+
+    /**
+     * Take ownership of @p file into a shared pointer, or share the underlying file of a SharedFileReader.
+     * The caller-provided UniqueFileReader keeps ownership until it is released or reset here, so that the
+     * member initializers evaluated before this one may safely throw.
+     */
+    [[nodiscard]] static std::shared_ptr<FileReader>
+    shareOrTake( UniqueFileReader& file )
+    {
+        if ( !file ) {
             throw std::invalid_argument( "File reader may not be null!" );
         }
 
-    #ifndef _MSC_VER
-        if ( auto* const sharedFile = dynamic_cast<StandardFileReader*>( file ); sharedFile != nullptr ) {
-            m_fileDescriptor = file->fileno();
-        }
-    #endif
-
         /* Fall back to a clone-like copy of all members if the source is also a SharedFileReader.
-         * Most of the members are already copied inside the member initializer list. */
-        if ( auto* const sharedFile = dynamic_cast<SharedFileReader*>( file ); sharedFile != nullptr ) {
-            m_sharedFile = sharedFile->m_sharedFile;
-            return;
+         * Most of the members have already been copied inside the member initializer list. */
+        if ( auto* const sharedFile = dynamic_cast<SharedFileReader*>( file.get() ); sharedFile != nullptr ) {
+            auto underlyingFile = sharedFile->m_sharedFile;
+            file.reset();
+            return underlyingFile;
         }
 
         if ( !file->seekable() ) {
             throw std::invalid_argument( "This class heavily relies on seeking and won't work with unseekable files!" );
         }
 
-        m_sharedFile =
-            std::shared_ptr<FileReader>(
-                file,
-                [] ( auto* const p ) {
-                    if ( ( p != nullptr ) && !p->closed() ) {
-                        p->close();
-                    }
-                    delete p;  // NOLINT(cppcoreguidelines-owning-memory)
+        return std::shared_ptr<FileReader>(
+            file.release(),
+            [] ( auto* const p ) {
+                if ( ( p != nullptr ) && !p->closed() ) {
+                    p->close();
                 }
-            );
+                delete p;  // NOLINT(cppcoreguidelines-owning-memory)
+            }
+        );
     }
 
 public:
-    explicit
-    SharedFileReader( UniqueFileReader file ) :
-        SharedFileReader( file.release() )
-    {}
 
     ~SharedFileReader() override
     {
@@ -146,11 +161,11 @@ private:
      */
     SharedFileReader( const SharedFileReader& other ) :
         m_statistics( other.m_statistics ),
-        m_sharedFile( other.m_sharedFile ),
-        m_fileDescriptor( other.m_fileDescriptor.load() ),
         m_mutex( other.m_mutex ),
         m_fileSizeBytes( other.m_fileSizeBytes ),
         m_currentPosition( other.m_currentPosition ),
+        m_fileDescriptor( other.m_fileDescriptor.load() ),
+        m_sharedFile( other.m_sharedFile ),
         m_usePread( other.m_usePread )
     {}
 
@@ -453,9 +468,6 @@ private:
 
 private:
     const std::shared_ptr<AccessStatistics> m_statistics;
-
-    std::shared_ptr<FileReader> m_sharedFile;
-    std::atomic<int> m_fileDescriptor{ -1 };
     const std::shared_ptr<std::mutex> m_mutex;
 
     /** This is only for performance to avoid querying the file. */
@@ -466,6 +478,9 @@ private:
      * each read call will seek to this offset in an atomic manner before reading from the underlying file.
      */
     uintmax_t m_currentPosition{ 0 };
+
+    std::atomic<int> m_fileDescriptor{ -1 };
+    std::shared_ptr<FileReader> m_sharedFile;
 
     bool m_usePread{ true };
 };

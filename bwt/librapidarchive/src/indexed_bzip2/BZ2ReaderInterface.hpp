@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <functional>
 #include <limits>
@@ -35,24 +36,31 @@ public:
     read( char*  outputBuffer,
           size_t nBytesToRead ) final
     {
-        return read( -1, outputBuffer, nBytesToRead );
+        return static_cast<size_t>( read( -1, outputBuffer, nBytesToRead ) );
     }
 
     /**
-     * @param[out] outputBuffer should at least be large enough to hold @p nBytesToRead bytes
-     * @return number of bytes written
+     * @param[out] outputBuffer should at least be large enough to hold @p nBytesToRead bytes.
+     *             If it is not null, @p nBytesToRead must fit into size_t because the output buffer
+     *             and pointer arithmetic are size_t-sized.
+     * @return number of bytes read or skipped
      */
-    size_t
-    read( const int    outputFileDescriptor = -1,
-          char* const  outputBuffer         = nullptr,
-          const size_t nBytesToRead         = std::numeric_limits<size_t>::max() )
+    uintmax_t
+    read( const int       outputFileDescriptor = -1,
+          char* const     outputBuffer         = nullptr,
+          const uintmax_t nBytesToRead       = std::numeric_limits<uintmax_t>::max() )
     {
+        if ( ( outputBuffer != nullptr ) && ( nBytesToRead > std::numeric_limits<size_t>::max() ) ) {
+            throw std::invalid_argument( "Requested more bytes than size_t can address for a non-null output buffer!" );
+        }
+
         const auto writeFunctor =
-            [nBytesDecoded = uint64_t( 0 ), outputFileDescriptor, outputBuffer]
+            [nBytesDecoded = uintmax_t( 0 ), outputFileDescriptor, outputBuffer]
             ( const void* const buffer,
               uint64_t    const size ) mutable
             {
-                auto* const currentBufferPosition = outputBuffer == nullptr ? nullptr : outputBuffer + nBytesDecoded;
+                auto* const currentBufferPosition =
+                    outputBuffer == nullptr ? nullptr : outputBuffer + static_cast<size_t>( nBytesDecoded );
                 const auto errorCode = rapidgzip::writeAll( outputFileDescriptor, currentBufferPosition, buffer, size );
                 if ( errorCode != 0 ) {
                     std::stringstream message;
@@ -63,7 +71,18 @@ public:
                 nBytesDecoded += size;
             };
 
-        return read( writeFunctor, nBytesToRead );
+        uintmax_t nBytesDecoded = 0;
+        while ( nBytesDecoded < nBytesToRead ) {
+            const auto remaining = nBytesToRead - nBytesDecoded;
+            const auto nBytesToReadInChunk = static_cast<size_t>(
+                std::min<uintmax_t>( remaining, std::numeric_limits<size_t>::max() ) );
+            const auto nBytesDecodedInChunk = read( writeFunctor, nBytesToReadInChunk );
+            nBytesDecoded += nBytesDecodedInChunk;
+            if ( nBytesDecodedInChunk < nBytesToReadInChunk ) {
+                break;
+            }
+        }
+        return nBytesDecoded;
     }
 
     virtual size_t
@@ -166,7 +185,7 @@ public:
      * @note Bzip2 is block based and blocks are currently read fully, meaning that the granularity
      *       of the returned position is ~100-900kB. It's only useful for a rough estimate.
      */
-    [[nodiscard]] virtual size_t
+    [[nodiscard]] virtual uintmax_t
     tellCompressed() const = 0;
 
     void

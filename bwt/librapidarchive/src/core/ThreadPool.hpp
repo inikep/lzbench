@@ -2,7 +2,9 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <deque>
 #include <future>
 #include <map>
@@ -102,8 +104,12 @@ public:
     ThreadPool( size_t        threadCount = availableCores(),
                 ThreadPinning threadPinning = {} ) :
         m_threadCount( threadCount ),
-        m_threadPinning( std::move( threadPinning ) )
+        m_threadPinning( std::move( threadPinning ) ),
+        m_threadBusyNanoseconds( m_threadCount )
     {
+        for ( auto& busyTime : m_threadBusyNanoseconds ) {
+            busyTime.store( 0, std::memory_order_relaxed );
+        }
         m_threads.reserve( m_threadCount );
     }
 
@@ -115,11 +121,22 @@ public:
     void
     stop()
     {
+        /* Drop queued tasks so a later submit() after restarting the workers cannot run stale work.
+         * Their packaged tasks are destroyed outside the lock, which breaks their promises. */
+        std::decay_t<decltype( m_tasks )> discardedTasks;
         {
             const std::lock_guard lock( m_mutex );
             m_threadPoolRunning = false;
+            discardedTasks.swap( m_tasks );
             m_pingWorkers.notify_all();
         }
+        discardedTasks.clear();
+        /* Wake waitForAnyCompletion() so it can observe the stopped pool instead of waiting for a task.
+         * The empty critical section prevents a lost wakeup between its predicate check and wait. */
+        {
+            const std::scoped_lock lock( m_completionMutex );
+        }
+        m_completionCondition.notify_all();
 
     #ifdef WITH_PYTHON_SUPPORT
         /* The GIL needs to be unlocked for the worker threads to not wait infinitely when calling methods
@@ -157,7 +174,16 @@ public:
         auto resultFuture = packagedTask.get_future();
         m_tasks[priority].emplace_back( std::move( packagedTask ) );
 
-        if ( ( m_threads.size() < m_threadCount ) && ( m_idleThreadCount == 0 ) ) {
+        /* A non-idle worker is either running a task or has just been spawned and will pick one up.
+         * Together with the queued tasks, that gives the number of workers the current backlog needs.
+         * The old check only spawned when no worker was idle at the submit instant, so a burst of
+         * submits made while one worker was still idle kept that single worker, and no later submit
+         * was guaranteed to repair the pool. */
+        const auto queuedTasks = std::accumulate( m_tasks.begin(), m_tasks.end(), size_t( 0 ),
+                                                  [] ( auto sum, auto& pair ) { return sum + pair.second.size(); } );
+        const auto busyThreadCount = m_threads.size() - m_idleThreadCount.load();
+        const auto requiredThreadCount = std::min( m_threadCount, busyThreadCount + queuedTasks );
+        while ( m_threads.size() < requiredThreadCount ) {
             spawnThread();
         }
 
@@ -172,6 +198,21 @@ public:
         return m_threadCount;
     }
 
+    /**
+     * @return Busy time of each worker thread in seconds, indexed by thread index. A thread that is not
+     *         spawned yet has a zero entry.
+     */
+    [[nodiscard]] std::vector<double>
+    busyTimesInSeconds() const
+    {
+        std::vector<double> result;
+        result.reserve( m_threadBusyNanoseconds.size() );
+        for ( const auto& nanoseconds : m_threadBusyNanoseconds ) {
+            result.emplace_back( static_cast<double>( nanoseconds.load( std::memory_order_relaxed ) ) * 1e-9 );
+        }
+        return result;
+    }
+
     [[nodiscard]] size_t
     unprocessedTasksCount( const std::optional<int> priority = {} ) const
     {
@@ -184,7 +225,56 @@ public:
                                 [] ( size_t sum, const auto& tasks ) { return sum + tasks.second.size(); } );
     }
 
+    /** Number of tasks whose packaged task has stored its result or exception. */
+    [[nodiscard]] uint64_t
+    completedTaskCount() const
+    {
+        const std::scoped_lock lock( m_completionMutex );
+        return m_completedTaskCount;
+    }
+
+    /**
+     * Waits until at least one task has completed since @p observedCompletedTaskCount, the pool is
+     * stopped, or the timeout expires. This is the pool-level equivalent of std::when_any (C++26),
+     * reduced to the only fact the prefetch pipeline needs: that some task completed. C++17 has no
+     * when_any or future continuation, so a single std::future cannot observe the other in-flight
+     * tasks; polling one future every few milliseconds was the old workaround.
+     *
+     * The counter is incremented after the packaged task has stored its result or exception, so a
+     * caller woken by the change can read a ready future. The caller must snapshot the counter before
+     * checking the condition it waits for: any completion that changes that condition must also
+     * change the counter, otherwise the wait can miss it. Deferred tasks from a zero-thread pool do
+     * not notify; a caller that can submit deferred tasks must handle std::future_status::deferred.
+     *
+     * @param observedCompletedTaskCount Snapshot from completedTaskCount(). Updated to the current count.
+     * @return True if the count changed or the pool stopped, false on timeout.
+     */
+    [[nodiscard]] bool
+    waitForAnyCompletion( uint64_t&                       observedCompletedTaskCount,
+                          const std::chrono::milliseconds timeout ) const
+    {
+        std::unique_lock lock( m_completionMutex );
+        const auto changed = m_completionCondition.wait_for(
+            lock, timeout,
+            [&] () {
+                return ( m_completedTaskCount != observedCompletedTaskCount )
+                       || !m_threadPoolRunning.load();
+            } );
+        observedCompletedTaskCount = m_completedTaskCount;
+        return changed;
+    }
+
 private:
+    /** Does not lock the completion mutex. Call under a lock or from notifyTaskCompletion(). */
+    void
+    notifyTaskCompletion()
+    {
+        {
+            const std::scoped_lock lock( m_completionMutex );
+            ++m_completedTaskCount;
+        }
+        m_completionCondition.notify_all();
+    }
     /**
      * Does not lock! Therefore it is a private method that should only be called with a lock.
      */
@@ -219,7 +309,27 @@ private:
                 auto task = std::move( nonEmptyTasks->second.front() );
                 nonEmptyTasks->second.pop_front();
                 tasksLock.unlock();
-                task();
+
+                /* The packaged task has stored its result or exception before operator() returns. Wake
+                 * waiters only after that point so that a future observed after the wakeup is ready. */
+                const auto tTaskStart = std::chrono::steady_clock::now();
+                try {
+                    task();
+                } catch ( ... ) {
+                    const auto tTaskEnd = std::chrono::steady_clock::now();
+                    m_threadBusyNanoseconds[threadIndex].fetch_add(
+                        static_cast<uint64_t>( std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                   tTaskEnd - tTaskStart ).count() ),
+                        std::memory_order_relaxed );
+                    notifyTaskCompletion();
+                    throw;
+                }
+                const auto tTaskEnd = std::chrono::steady_clock::now();
+                m_threadBusyNanoseconds[threadIndex].fetch_add(
+                    static_cast<uint64_t>( std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                               tTaskEnd - tTaskStart ).count() ),
+                    std::memory_order_relaxed );
+                notifyTaskCompletion();
             }
         }
     }
@@ -233,8 +343,13 @@ private:
 private:
     std::atomic<bool> m_threadPoolRunning = true;
 
+    mutable std::mutex m_completionMutex;
+    mutable std::condition_variable m_completionCondition;
+    uint64_t m_completedTaskCount{ 0 };
+
     const size_t m_threadCount;
     const ThreadPinning m_threadPinning;
+    std::vector<std::atomic<uint64_t> > m_threadBusyNanoseconds;
     std::atomic<size_t> m_idleThreadCount{ 0 };
 
     std::map</* priority */ int, std::deque<PackagedTaskWrapper> > m_tasks;

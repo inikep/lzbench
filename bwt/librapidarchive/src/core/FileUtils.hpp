@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cassert>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -8,8 +9,10 @@
 #include <fstream>
 #include <functional>
 #include <iostream>
+#include <limits>
 #include <mutex>
 #include <numeric>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -22,8 +25,10 @@
 #endif
 
 #ifdef _MSC_VER
-    #define NOMINMAX
-    #include <Windows.h>
+    #ifndef NOMINMAX
+        #define NOMINMAX
+    #endif
+    #include <windows.h>
 
     #include <fcntl.h>     // _O_BINARY
     #include <stdio.h>     // stdout
@@ -53,7 +58,11 @@
 #endif
 
 #if defined( _WIN32 ) && !defined( _MSC_VER )
-    #include <io.h>  // _setmode
+    #ifndef NOMINMAX
+        #define NOMINMAX
+    #endif
+    #include <windows.h>
+    #include <io.h>  // _setmode, _get_osfhandle
 #endif
 
 /**
@@ -93,6 +102,90 @@ struct BrokenPipeException :
         return "Broken pipe";
     }
 };
+
+
+#if defined( _WIN32 )
+/**
+ * Converts a path to UTF-16 for the Windows wide-character file APIs.
+ *
+ * Python encodes paths as UTF-8 on Windows, while direct CLI arguments from the C runtime are in the
+ * active ANSI code page. Valid UTF-8 is therefore tried first and ANSI is used as a fallback.
+ */
+[[nodiscard]] inline std::wstring
+pathToWide( const std::string& filePath )
+{
+    if ( filePath.find( '\0' ) != std::string::npos ) {
+        throw std::invalid_argument( "Embedded null byte in file path!" );
+    }
+    if ( filePath.empty() ) {
+        return {};
+    }
+    if ( filePath.size() > static_cast<size_t>( std::numeric_limits<int>::max() ) ) {
+        throw std::invalid_argument( "File path is too long!" );
+    }
+
+    const auto convert =
+        [&filePath] ( const UINT codePage, const DWORD flags ) -> std::wstring
+        {
+            const auto length = MultiByteToWideChar( codePage, flags, filePath.data(),
+                                                     static_cast<int>( filePath.size() ), nullptr, 0 );
+            if ( length <= 0 ) {
+                return {};
+            }
+            std::wstring result( static_cast<size_t>( length ), L'\0' );
+            if ( MultiByteToWideChar( codePage, flags, filePath.data(), static_cast<int>( filePath.size() ),
+                                      result.data(), length ) != length ) {
+                return {};
+            }
+            return result;
+        };
+
+    auto result = convert( CP_UTF8, MB_ERR_INVALID_CHARS );
+    if ( !result.empty() ) {
+        return result;
+    }
+    result = convert( CP_ACP, 0 );
+    if ( result.empty() ) {
+        throw std::invalid_argument( "Could not convert file path to UTF-16!" );
+    }
+    return result;
+}
+#endif
+
+
+[[nodiscard]] inline std::filesystem::path
+pathFromString( const std::string& filePath )
+{
+#if defined( _WIN32 )
+    return std::filesystem::path( pathToWide( filePath ) );
+#else
+    return std::filesystem::path( filePath );
+#endif
+}
+
+
+[[nodiscard]] inline std::string
+pathToUtf8( const std::filesystem::path& filePath )
+{
+#if defined( _WIN32 )
+#if defined( __cpp_char8_t )
+    const auto u8Path = filePath.u8string();
+    return std::string( u8Path.begin(), u8Path.end() );
+#else
+    return filePath.u8string();
+#endif
+#else
+    return filePath.string();
+#endif
+}
+
+
+[[nodiscard]] inline bool
+pathContainsNullByte( const std::filesystem::path& filePath )
+{
+    using PathChar = std::filesystem::path::value_type;
+    return filePath.native().find( PathChar{ 0 } ) != std::filesystem::path::string_type::npos;
+}
 
 
 #ifdef _MSC_VER
@@ -174,20 +267,6 @@ originToString( int origin )
 }
 
 
-inline bool
-fileExists( const std::string& filePath )
-{
-    return std::ifstream( filePath, std::ios_base::in | std::ios_base::binary ).good();
-}
-
-
-inline uintmax_t
-fileSize( const std::string& filePath )
-{
-    return std::filesystem::file_size( filePath );
-}
-
-
 inline uintmax_t
 filePosition( std::FILE* file )
 {
@@ -195,11 +274,12 @@ filePosition( std::FILE* file )
         throw std::runtime_error( "File pointer to call tell on must not be null!" );
     }
 
-#if defined(_MSC_VER)
-    /* On Windows, std::ftell STILL (2025!) cannot handle files > 4 GiB because 'long int' is 32-bit! */
+#if defined( _WIN32 ) && !defined( __CYGWIN__ )
+    /* On native Windows, std::ftell STILL (2025!) cannot handle files > 4 GiB because 'long int' is 32-bit!
+     * Cygwin provides POSIX ftello/fseeko with 64-bit off_t. */
     const auto offset = _ftelli64( file );
 #else
-    const auto offset = std::ftell( file );
+    const auto offset = ::ftello( file );
 #endif
     if ( offset < 0 ) {
         throw std::runtime_error( "Could not get the file position!" );
@@ -217,15 +297,16 @@ fileSeek( std::FILE*    file,
         throw std::runtime_error( "File pointer to call seek on must not be null!" );
     }
 
-#if defined(_MSC_VER)
-    /* On Windows, std::fseek STILL (2025!) cannot handle files > 4 GiB because 'long int' is 32-bit! */
+#if defined( _WIN32 ) && !defined( __CYGWIN__ )
+    /* On native Windows, std::fseek STILL (2025!) cannot handle files > 4 GiB because 'long int' is 32-bit! */
     const auto returnCode = _fseeki64( file, offset, origin );
 #else
-    if ( offset > static_cast<long long int>( std::numeric_limits<long int>::max() ) ) {
-        throw std::out_of_range( "std::fseek only takes long int, try compiling for 64 bit." );
+    if ( ( offset > static_cast<long long int>( std::numeric_limits<off_t>::max() ) )
+         || ( offset < static_cast<long long int>( std::numeric_limits<off_t>::lowest() ) ) ) {
+        throw std::out_of_range( "Seek offset does not fit into off_t." );
     }
 
-    const auto returnCode = std::fseek( file, static_cast<long int>( offset ), origin );
+    const auto returnCode = ::fseeko( file, static_cast<off_t>( offset ), origin );
 #endif
 
     if ( returnCode != 0 ) {
@@ -237,7 +318,6 @@ fileSeek( std::FILE*    file,
 }
 
 
-#ifndef _MSC_VER
 struct unique_file_descriptor
 {
     explicit
@@ -282,7 +362,11 @@ struct unique_file_descriptor
     close()
     {
         if ( m_fd >= 0 ) {
+        #if defined( _WIN32 )
+            _close( m_fd );
+        #else
             ::close( m_fd );
+        #endif
             m_fd = -1;
         }
     }
@@ -296,7 +380,6 @@ struct unique_file_descriptor
 private:
     int m_fd{ -1 };
 };
-#endif  // ifndef _MSC_VER
 
 
 using unique_file_ptr = std::unique_ptr<std::FILE, std::function<void ( std::FILE* )> >;
@@ -316,13 +399,21 @@ make_unique_file_ptr( std::FILE* file )
 
 
 inline unique_file_ptr
-make_unique_file_ptr( char const* const filePath,
-                      char const* const mode )
+make_unique_file_ptr( const std::filesystem::path& filePath,
+                      char const* const            mode )
 {
-    if ( ( filePath == nullptr ) || ( mode == nullptr ) || ( std::strlen( filePath ) == 0 ) ) {
+    if ( ( mode == nullptr ) || filePath.empty() ) {
         return {};
     }
-    return make_unique_file_ptr( std::fopen( filePath, mode ) );  // NOLINT
+    if ( pathContainsNullByte( filePath ) ) {
+        throw std::invalid_argument( "Embedded null byte in file path!" );
+    }
+#if defined( _WIN32 )
+    const std::wstring wideMode( mode, mode + std::strlen( mode ) );
+    return make_unique_file_ptr( _wfopen( filePath.c_str(), wideMode.c_str() ) );  // NOLINT
+#else
+    return make_unique_file_ptr( std::fopen( filePath.c_str(), mode ) );  // NOLINT
+#endif
 }
 
 
@@ -333,22 +424,33 @@ make_unique_file_ptr( int         fileDescriptor,
     if ( fileDescriptor < 0 ) {
         return nullptr;
     }
-    return make_unique_file_ptr( fdopen( fileDescriptor, mode ) );
+
+    if ( auto* const file = fdopen( fileDescriptor, mode ); file != nullptr ) {
+        return make_unique_file_ptr( file );
+    }
+
+    /* POSIX leaves the descriptor open when fdopen fails, but this function takes ownership of it. */
+#ifdef _MSC_VER
+    _close( fileDescriptor );
+#else
+    ::close( fileDescriptor );
+#endif
+    return nullptr;
 }
 
 
 inline unique_file_ptr
-throwingOpen( const std::string& filePath,
-              const char*        mode )
+throwingOpen( const std::filesystem::path& filePath,
+              const char*                  mode )
 {
     if ( mode == nullptr ) {
         throw std::invalid_argument( "Mode must be a C-String and not null!" );
     }
 
-    auto file = make_unique_file_ptr( filePath.c_str(), mode );
+    auto file = make_unique_file_ptr( filePath, mode );
     if ( file == nullptr ) {
         std::stringstream msg;
-        msg << "Opening file '" << filePath << "' with mode '" << mode << "' failed!";
+        msg << "Opening file '" << pathToUtf8( filePath ) << "' with mode '" << mode << "' failed!";
         throw std::invalid_argument( std::move( msg ).str() );
     }
 
@@ -385,36 +487,20 @@ fdFilePath( int fileDescriptor )
 }
 
 
-template<typename Container = std::vector<char> >
-[[nodiscard]] Container
-readFile( const std::string& fileName )
-{
-    Container contents( fileSize( fileName ) );
-    const auto file = throwingOpen( fileName, "rb" );
-    const auto nBytesRead = std::fread( contents.data(), sizeof( contents[0] ), contents.size(), file.get() );
-
-    if ( nBytesRead != contents.size() ) {
-        throw std::logic_error( "Did read less bytes than file is large!" );
-    }
-
-    return contents;
-}
-
-
 /* Missing std::filesystem::path support in wheels.
  * https://opensource.apple.com/source/xnu/xnu-2050.7.9/EXTERNAL_HEADERS/AvailabilityMacros.h.auto.html */
 #if !defined(__APPLE_CC__ ) || ( defined(MAC_OS_X_VERSION_MIN_REQUIRED) \
     && MAC_OS_X_VERSION_MIN_REQUIRED >= MAC_OS_X_VERSION_10_15 )
-[[nodiscard]] inline std::string
-findParentFolderContaining( const std::string& folder,
-                            const std::string& relativeFilePath )
+[[nodiscard]] inline std::filesystem::path
+findParentFolderContaining( const std::filesystem::path& folder,
+                            const std::filesystem::path& relativeFilePath )
 {
     auto parentFolder = std::filesystem::absolute( folder );
     while ( !parentFolder.empty() )
     {
         const auto filePath = parentFolder / relativeFilePath;
         if ( std::filesystem::exists( filePath ) ) {
-            return parentFolder.string();
+            return parentFolder;
         }
 
         if ( parentFolder.parent_path() == parentFolder ) {
@@ -427,26 +513,17 @@ findParentFolderContaining( const std::string& folder,
 }
 
 
-inline unique_file_ptr
-throwingOpen( const std::filesystem::path& filePath,
-              const char*                  mode )
-{
-    return throwingOpen( filePath.string(), mode );
-}
-
-
-inline size_t
-fileSize( const std::filesystem::path& filePath )
-{
-    return fileSize( filePath.string() );
-}
-
-
 template<typename Container = std::vector<char> >
 [[nodiscard]] Container
 readFile( const std::filesystem::path& filePath )
 {
-    return readFile<Container>( filePath.string() );
+    Container contents( std::filesystem::file_size( filePath ) );
+    const auto file = throwingOpen( filePath, "rb" );
+    const auto nBytesRead = std::fread( contents.data(), sizeof( contents[0] ), contents.size(), file.get() );
+    if ( nBytesRead != contents.size() ) {
+        throw std::logic_error( "Did read less bytes than file is large!" );
+    }
+    return contents;
 }
 #endif
 
@@ -454,8 +531,8 @@ readFile( const std::filesystem::path& filePath )
 inline uintmax_t
 fileSize( const int fileDescriptor )
 {
-#if defined(_MSC_VER)
-    /* On Windows, fstat STILL (2025!) cannot handle files > 4 GiB! */
+#if defined( _WIN32 ) && !defined( __CYGWIN__ )
+    /* On native Windows, fstat STILL (2025!) cannot handle files > 4 GiB! */
     struct _stat64 fileStats{};
     const auto result = _fstat64( fileDescriptor, &fileStats );
 #else
@@ -478,50 +555,43 @@ fileSize( const int fileDescriptor )
 /**
  * Removes duplicate file descriptors, including different integers that refer to the same stream.
  * fstat is called at most once per descriptor. The relative order of the remaining descriptors is kept.
+ *
+ * This works on already opened descriptors, for example stdout and the output file, to avoid writing the same
+ * stream twice. Pre-open path collisions such as input == output are checked separately by
+ * pathsReferToSameFile(), which must also handle paths that do not exist yet.
  */
 inline void
 deduplicateFileDescriptors( std::vector<int>& fileDescriptors )
 {
-    struct FileIdentity
-    {
-        uint64_t device;
-        uint64_t inode;
-
-        [[nodiscard]] bool
-        operator==( const FileIdentity& other ) const noexcept
-        {
-            return ( device == other.device ) && ( inode == other.inode );
-        }
-    };
-
-    struct FileIdentityHash
-    {
-        [[nodiscard]] size_t
-        operator()( const FileIdentity& identity ) const noexcept
-        {
-            return std::hash<uint64_t>{}( identity.device )
-                   ^ ( std::hash<uint64_t>{}( identity.inode ) << 1 );
-        }
-    };
-
     std::unordered_set<int> seenFileDescriptors;
-    std::unordered_set<FileIdentity, FileIdentityHash> seenIdentities;
+    std::set<std::pair<uint64_t, uint64_t>> seenIdentities;
     size_t outputIndex = 0;
     for ( const auto fileDescriptor : fileDescriptors ) {
         if ( !seenFileDescriptors.insert( fileDescriptor ).second ) {
             continue;
         }
 
-    #if defined( _MSC_VER )
-        struct _stat64 fileStats{};
-        const auto hasIdentity = ( _fstat64( fileDescriptor, &fileStats ) == 0 );
+        bool hasIdentity = false;
+        std::pair<uint64_t, uint64_t> identity{};
+    #if defined( _WIN32 )
+        const auto handleValue = _get_osfhandle( fileDescriptor );
+        if ( handleValue != -1 ) {
+            BY_HANDLE_FILE_INFORMATION fileInformation{};
+            if ( GetFileInformationByHandle( reinterpret_cast<HANDLE>( handleValue ), &fileInformation ) != 0 ) {
+                identity = { static_cast<uint64_t>( fileInformation.dwVolumeSerialNumber ),
+                             ( static_cast<uint64_t>( fileInformation.nFileIndexHigh ) << 32 )
+                             | static_cast<uint64_t>( fileInformation.nFileIndexLow ) };
+                hasIdentity = true;
+            }
+        }
     #else
         struct stat fileStats{};
-        const auto hasIdentity = ( ::fstat( fileDescriptor, &fileStats ) == 0 );
+        if ( ( ::fstat( fileDescriptor, &fileStats ) == 0 ) && ( fileStats.st_ino != 0 ) ) {
+            identity = { static_cast<uint64_t>( fileStats.st_dev ), static_cast<uint64_t>( fileStats.st_ino ) };
+            hasIdentity = true;
+        }
     #endif
-        if ( hasIdentity
-             && !seenIdentities.insert( { static_cast<uint64_t>( fileStats.st_dev ),
-                                          static_cast<uint64_t>( fileStats.st_ino ) } ).second ) {
+        if ( hasIdentity && !seenIdentities.insert( identity ).second ) {
             continue;
         }
 
@@ -871,12 +941,20 @@ pwriteAllToFd( const int         outputFileDescriptor,
                const uint64_t    dataToWriteSize,
                const uint64_t    fileOffset )
 {
+    const auto maximumOffset = static_cast<uint64_t>( std::numeric_limits<off_t>::max() );
+    if ( ( fileOffset > maximumOffset ) || ( dataToWriteSize > maximumOffset - fileOffset ) ) {
+        throw std::overflow_error( "The pwrite file range does not fit into off_t!" );
+    }
+
     for ( uint64_t nTotalWritten = 0; nTotalWritten < dataToWriteSize; ) {
         const auto* const currentBufferPosition = reinterpret_cast<const uint8_t*>( dataToWrite ) + nTotalWritten;
+        const auto nBytesToWrite = static_cast<size_t>(
+            std::min<uint64_t>( dataToWriteSize - nTotalWritten,
+                                static_cast<uint64_t>( std::numeric_limits<size_t>::max() ) ) );
         const auto nBytesWritten = ::pwrite( outputFileDescriptor,
                                              currentBufferPosition,
-                                             dataToWriteSize - nTotalWritten,
-                                             fileOffset + nTotalWritten );  // NOLINT
+                                             nBytesToWrite,
+                                             static_cast<off_t>( fileOffset + nTotalWritten ) );  // NOLINT
         if ( ( nBytesWritten < 0 ) && ( errno == EINTR ) ) {
             continue;
         }
@@ -972,10 +1050,15 @@ class OutputFile
 {
 public:
     explicit
-    OutputFile( const std::string& filePath,
-                const bool         useStderr = false ) :
-        m_writingToStdout( filePath.empty() && !useStderr )
+    OutputFile( const std::filesystem::path& filePath,
+                const bool                   useStderr = false ) :
+        m_writingToStdout( filePath.empty() && !useStderr ),
+        m_writingToStandardStream( filePath.empty() )
     {
+        const auto pathString = pathToUtf8( filePath );
+        if ( !filePath.empty() && pathContainsNullByte( filePath ) ) {
+            throw std::invalid_argument( "Embedded null byte in file path!" );
+        }
         if ( filePath.empty() ) {
         #ifdef _WIN32
             m_fileDescriptor = _fileno( useStderr ? stderr : stdout );
@@ -984,10 +1067,9 @@ public:
             m_fileDescriptor = ::fileno( useStderr ? stderr : stdout );
         #endif
         } else {
-        #ifndef _MSC_VER
-            if ( fileExists( filePath ) ) {
+            if ( std::filesystem::exists( filePath ) ) {
                 try {
-                    m_oldOutputFileSize = fileSize( filePath );
+                    m_oldOutputFileSize = std::filesystem::file_size( filePath );
                 } catch ( const std::filesystem::filesystem_error& ) {
                     /* This happens, e.g., when trying to write to /dev/null. */
                 }
@@ -995,22 +1077,41 @@ public:
                  * can be relatively slow compared to the decoding speed and memory bandwidth! Note that std::fopen
                  * would open a file with O_TRUNC, deallocating all its contents before it has to be reallocated. */
             #if defined( _WIN32 )
-                m_fileDescriptor = ::open( filePath.c_str(), O_WRONLY | O_BINARY );  // NOLINT
+                m_fileDescriptor = _wopen( filePath.c_str(), _O_WRONLY | _O_BINARY );  // NOLINT
             #else
                 m_fileDescriptor = ::open( filePath.c_str(), O_WRONLY );  // NOLINT
             #endif
                 m_ownedFd = unique_file_descriptor( m_fileDescriptor );
             }
-        #endif
 
             if ( m_fileDescriptor == -1 ) {
-                m_outputFile = make_unique_file_ptr( filePath.c_str(), "wb" );
+                m_outputFile = make_unique_file_ptr( filePath, "wb" );
                 if ( !m_outputFile ) {
-                    std::cerr << "Could not open output file: " << filePath << " for writing!\n";
+                    std::cerr << "Could not open output file: " << pathString << " for writing!\n";
                     throw std::runtime_error( "File could not be opened." );
                 }
+            #if defined( _WIN32 )
+                m_fileDescriptor = _fileno( m_outputFile.get() );
+            #else
                 m_fileDescriptor = ::fileno( m_outputFile.get() );
+            #endif
             }
+        }
+    }
+
+    /**
+     * Best-effort cleanup for a failed decode that partially overwrote a larger pre-existing file.
+     * Only trims when at least one byte was written so a failure before the first write keeps the old file.
+     */
+    ~OutputFile()
+    {
+        if ( m_writingToStandardStream || ( m_fileDescriptor == -1 ) || ( m_oldOutputFileSize == 0 ) ) {
+            return;
+        }
+        uintmax_t writtenSize = 0;
+        if ( ( currentFileOffset( m_fileDescriptor, writtenSize ) == 0 )
+             && ( writtenSize > 0 ) && ( writtenSize < m_oldOutputFileSize ) ) {
+            static_cast<void>( truncateFile( m_fileDescriptor, writtenSize ) );
         }
     }
 
@@ -1029,26 +1130,39 @@ public:
                     << " (" << errorCode << ")";
             throw std::runtime_error( std::move( message ).str() );
         }
-        m_bytesWritten += size;
     }
 
     void
     truncateToWrittenSize()
     {
-        truncate( m_bytesWritten );
+        if ( m_writingToStandardStream || ( m_fileDescriptor == -1 ) || ( m_oldOutputFileSize == 0 ) ) {
+            return;
+        }
+        uintmax_t writtenSize = 0;
+        const auto errorCode = currentFileOffset( m_fileDescriptor, writtenSize );
+        if ( errorCode != 0 ) {
+            std::stringstream message;
+            message << "Failed to determine output file position because of: " << strerror( errorCode )
+                    << " (" << errorCode << ")";
+            throw std::runtime_error( std::move( message ).str() );
+        }
+        truncate( writtenSize );
     }
 
     void
-    truncate( size_t size )  // NOLINT
+    truncate( const uintmax_t size )
     {
-    #ifndef _MSC_VER
-        if ( ( m_fileDescriptor != -1 ) && ( size < m_oldOutputFileSize ) ) {
-            if ( ::ftruncate( m_fileDescriptor, size ) == -1 ) {  // NOLINT
-                std::cerr << "[Error] Failed to truncate file because of: " << strerror( errno )
-                          << " (" << errno << ")\n";
-            }
+        if ( ( m_fileDescriptor == -1 ) || ( size >= m_oldOutputFileSize ) ) {
+            return;
         }
-    #endif
+
+        const auto errorCode = truncateFile( m_fileDescriptor, size );
+        if ( errorCode != 0 ) {
+            std::stringstream message;
+            message << "Failed to truncate file because of: " << strerror( errorCode )
+                    << " (" << errorCode << ")";
+            throw std::runtime_error( std::move( message ).str() );
+        }
     }
 
     [[nodiscard]] bool
@@ -1064,15 +1178,46 @@ public:
     }
 
 private:
+    int
+    currentFileOffset( const int fileDescriptor, uintmax_t& offset ) noexcept
+    {
+    #if defined( _WIN32 )
+        const auto result = _lseeki64( fileDescriptor, 0, SEEK_CUR );
+    #else
+        const auto result = ::lseek( fileDescriptor, 0, SEEK_CUR );
+    #endif
+        if ( result < 0 ) {
+            return errno;
+        }
+        offset = static_cast<uintmax_t>( result );
+        return 0;
+    }
+
+    static int
+    truncateFile( const int fileDescriptor, const uintmax_t size ) noexcept
+    {
+    #if defined( _WIN32 )
+        if ( size > static_cast<uintmax_t>( std::numeric_limits<std::int64_t>::max() ) ) {
+            return EOVERFLOW;
+        }
+        return ( _chsize_s( fileDescriptor, static_cast<std::int64_t>( size ) ) == 0 ) ? 0 : errno;
+    #else
+        if ( size > static_cast<uintmax_t>( std::numeric_limits<off_t>::max() ) ) {
+            return EOVERFLOW;
+        }
+        return ( ::ftruncate( fileDescriptor, static_cast<off_t>( size ) ) == 0 ) ? 0 : errno;
+    #endif
+    }
+
     const bool m_writingToStdout;
+
+    /** Also set when writing to stderr, so the destructor never truncates a standard stream. */
+    const bool m_writingToStandardStream;
 
     int m_fileDescriptor{ -1 };  // Use this for file access.
 
     /** This is used to decide whether to truncate the file to a smaller (decompressed) size before closing. */
-    size_t m_oldOutputFileSize{ 0 };
-
-    /** Bytes written through write(), used to trim a reused output file to the new content. */
-    size_t m_bytesWritten{ 0 };
+    uintmax_t m_oldOutputFileSize{ 0 };
 
     /**
      * These should not be used. They are only for automatic closing!
@@ -1080,8 +1225,6 @@ private:
      * which does not fit into unique_file_ptr, or it might be newly created.
      */
     unique_file_ptr m_outputFile;
-#ifndef _MSC_VER
     unique_file_descriptor m_ownedFd;  // This should not be used, it is only for automatic closing!
-#endif
 };
 }  // namespace rapidgzip

@@ -11,6 +11,7 @@
 #include <functional>
 #include <future>
 #include <iostream>
+#include <limits>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
@@ -19,6 +20,7 @@
 
 #include <bzlib.h>
 
+#include <core/common.hpp>
 #include <core/FileUtils.hpp>
 #include <core/ThreadPool.hpp>
 #include <filereader/FileReader.hpp>
@@ -52,7 +54,17 @@ compressBzip2Stream( const uint8_t* const input,
         throw std::invalid_argument( "bzip2 compression level must be in the range 1..9." );
     }
 
-    std::vector<uint8_t> compressed( size + size / 100U + 600U );
+    /* libbz2 takes unsigned int input and destination sizes. Reject sizes whose worst-case output bound
+     * does not fit, which also rejects inputs that do not fit into an unsigned int. Checked addition keeps
+     * the bound exact instead of wrapping or saturating before the range check. */
+    const auto outputSize = rapidgzip::checkedAddition( static_cast<uint64_t>( size ),
+                                                        static_cast<uint64_t>( size / 100U ) + uint64_t( 600 ) );
+    if ( !outputSize || ( *outputSize > std::numeric_limits<unsigned int>::max() ) ) {
+        throw std::length_error( "bzip2 input or output buffer does not fit into the unsigned int size "
+                                 "accepted by libbz2." );
+    }
+
+    std::vector<uint8_t> compressed( static_cast<size_t>( *outputSize ) );
     auto compressedSize = static_cast<unsigned int>( compressed.size() );
     /* libbz2 rejects a null source pointer even for an empty input, so provide a valid dummy address. */
     static constexpr char EMPTY_INPUT = 0;
@@ -117,7 +129,7 @@ findBzip2EndOfStreamBitOffset( const std::vector<uint8_t>& compressed )
     }
 
     const auto latest = bitCount - TRAILER_BITS;
-    const auto earliest = latest >= 7U ? latest - 7U : 0U;
+    const auto earliest = rapidgzip::saturatingSubtraction( latest, 7U );
     for ( auto bit = latest + 1U; bit > earliest; ) {
         --bit;
         if ( readBzip2Bits( compressed, bit, bzip2::MAGIC_BITS_SIZE ) != bzip2::MAGIC_BITS_EOS ) {
@@ -150,18 +162,10 @@ findBzip2EndOfStreamBitOffset( const std::vector<uint8_t>& compressed )
 isBzip2StreamBoundary( const std::vector<uint8_t>& compressed,
                        const size_t                eosBit )
 {
-    const auto bitCount = compressed.size() * 8U;
     const auto crcEnd = eosBit + bzip2::MAGIC_BITS_SIZE + 32U;
     const auto nextStreamBit = ( crcEnd + 7U ) / 8U * 8U;
-    if ( nextStreamBit + 8U * bzip2::MAGIC_BYTES_BZ2.size() > bitCount ) {
-        return false;
-    }
-
-    const auto header = readBzip2Bits( compressed, nextStreamBit, 8U * bzip2::MAGIC_BYTES_BZ2.size() );
-    constexpr auto HEADER_MASK = 0xFFFFFFULL;
-    return ( header >> 8U ) == HEADER_MASK
-           && ( ( header & 0xFFU ) >= static_cast<uint64_t>( '1' ) )
-           && ( ( header & 0xFFU ) <= static_cast<uint64_t>( '9' ) );
+    return nextStreamBit + bzip2::STREAM_HEADER_BITS <= compressed.size() * 8U
+           && bzip2::isBzip2StreamHeader( readBzip2Bits( compressed, nextStreamBit, bzip2::STREAM_HEADER_BITS ) );
 }
 
 
@@ -259,11 +263,11 @@ scanBzip2ChunkOffsets( const std::vector<uint8_t>& compressed )
  *        that still contain additional blocks are reported and those inner offsets are omitted.
  */
 [[nodiscard]] inline Bzip2CompressionResult
-compressBzip2Parallel( rapidgzip::FileReader&                                        inputFile,
-                       const std::function<void( const std::vector<uint8_t>& )>&     writeData,
-                       const int                                                     level,
-                       const size_t                                                  parallelism,
-                       const std::function<void( uint64_t, uint64_t )>&              onBlockOffset = {} )
+compressBzip2Parallel( rapidgzip::FileReader&                                    inputFile,
+                       const std::function<void( const std::vector<uint8_t>& )>& writeData,
+                       const int                                                 level,
+                       const size_t                                              parallelism,
+                       const std::function<void( uint64_t, uint64_t )>&          onBlockOffset = {} )
 {
     if ( ( level < 1 ) || ( level > 9 ) ) {
         throw std::invalid_argument( "bzip2 compression level must be in the range 1..9." );
@@ -336,7 +340,6 @@ compressBzip2Parallel( rapidgzip::FileReader&                                   
             break;
         }
 
-        /* The block-offset callback uses size_t, matching the index file format's offsets. */
         const auto decodedOffset = result.uncompressedBytes;
         result.uncompressedBytes += bytesRead;
         std::vector<uint8_t> data( block.begin(), block.begin() + bytesRead );
@@ -386,39 +389,6 @@ compressBzip2Parallel( rapidgzip::FileReader&                                   
     }
 
     return result;
-}
-
-
-/**
- * Writes the compressed stream to a file descriptor.
- */
-[[nodiscard]] inline Bzip2CompressionResult
-compressBzip2Parallel( rapidgzip::FileReader&                           inputFile,
-                       const int                                        outputFileDescriptor,
-                       const int                                        level,
-                       const size_t                                     parallelism,
-                       const std::function<void( uint64_t, uint64_t )>& onBlockOffset = {} )
-{
-    if ( outputFileDescriptor < 0 ) {
-        throw std::invalid_argument( "A valid output file descriptor is required for bzip2 compression." );
-    }
-
-    return compressBzip2Parallel(
-        inputFile,
-        [outputFileDescriptor] ( const std::vector<uint8_t>& data ) {
-            const auto errorCode = rapidgzip::writeAllToFd( outputFileDescriptor, data.data(), data.size() );
-            if ( errorCode == EPIPE ) {
-                throw rapidgzip::BrokenPipeException();
-            }
-            if ( errorCode != 0 ) {
-                throw std::runtime_error( "Failed to write compressed data because of: "
-                                          + std::string( strerror( errorCode ) )
-                                          + " (" + std::to_string( errorCode ) + ")" );
-            }
-        },
-        level,
-        parallelism,
-        onBlockOffset );
 }
 }  // namespace indexed_bzip2
 

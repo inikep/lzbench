@@ -11,6 +11,7 @@
 #include <mutex>
 #include <optional>
 #include <queue>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <type_traits>
@@ -43,31 +44,29 @@ public:
 public:
     ParallelBitStringFinder( UniqueFileReader fileReader,
                              uint64_t         bitStringToFind,
-                             size_t           parallelization = std::max( 1U, availableCores() / 8U ),
+                             size_t           parallelization = 0,
                              size_t           requestedBytes = 0,
                              size_t           fileBufferSizeBytes = 1_Mi ) :
         BaseType( std::move( fileReader ),
                   bitStringToFind,
-                  chunkSize( fileBufferSizeBytes, requestedBytes, parallelization ) ),
-        m_threadPool( parallelization )
+                  chunkSize( fileBufferSizeBytes, requestedBytes, resolveParallelization( parallelization ) ) ),
+        m_threadPool( resolveParallelization( parallelization ) )
     {}
-
-    /** @note This overload is used for the tests but can also be useful for other things. */
-    ParallelBitStringFinder( const char* buffer,
-                             size_t      size,
-                             uint64_t    bitStringToFind,
-                             size_t      parallelization ) :
-        BaseType( UniqueFileReader(), bitStringToFind ),
-        m_threadPool( parallelization )
-    {
-        this->m_buffer.assign( buffer, buffer + size );
-    }
 
     ~ParallelBitStringFinder() override = default;
 
     void
     stopThreads() override
     {
+        /* ThreadPool::stop() stops its workers without running queued tasks. A subchunk task submitted by
+         * find() but not picked up yet would then leave its future permanently pending, and a later find()
+         * would wait on it forever. Wait for all submitted scans while the pool is still running, but keep
+         * their results so that the next find() can still return the offsets found in those subchunks. */
+        for ( auto& result : m_threadResults ) {
+            if ( result.future.valid() ) {
+                result.future.wait();
+            }
+        }
         m_threadPool.stop();
     }
 
@@ -93,6 +92,15 @@ private:
     };
 
 private:
+    /* Zero selects the automatic thread count: one finder thread per eight available logical cores. */
+    [[nodiscard]] static size_t
+    resolveParallelization( const size_t parallelization )
+    {
+        return parallelization > 0
+               ? parallelization
+               : std::max( size_t{ 1 }, static_cast<size_t>( availableCores() ) / 8U );
+    }
+
     [[nodiscard]] static constexpr size_t
     chunkSize( size_t const fileBufferSizeBytes,
                size_t const requestedBytes,
@@ -263,7 +271,7 @@ ParallelBitStringFinder<bitStringSize>::find()
                         subChunkSizeInBytes,
                         subChunkOffsetInBits,
                         this->m_bitStringToFind,
-                        ( this->m_nTotalBytesRead + bufferOffsetInBytes ) * CHAR_BIT,
+                        ( this->m_bufferStartByte + bufferOffsetInBytes ) * CHAR_BIT,
                         &result
                     );
                 } );

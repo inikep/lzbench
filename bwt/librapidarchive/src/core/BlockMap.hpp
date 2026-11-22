@@ -63,6 +63,18 @@ public:
                                                /* decoded offset in bytes */ uint64_t> >;
     using BlockOffsetCallback = std::function<void ( uint64_t encodedOffset, uint64_t decodedOffset )>;
 
+    /**
+     * A consistent snapshot of the block start offsets plus the size of the last block, which has no
+     * successor offset yet. The lock must be kept alive while the offsets reference is used.
+     */
+    struct BlockOffsetsView
+    {
+        std::unique_lock<std::mutex> lock;
+        const BlockOffsets& offsets;
+        uint64_t lastBlockEncodedSizeInBits{ 0 };
+        uint64_t lastBlockDecodedSizeInBytes{ 0 };
+    };
+
 public:
     BlockMap() = default;
 
@@ -171,6 +183,20 @@ public:
         }
 
         return get( blockOffset );
+    }
+
+    /**
+     * @return The encoded and decoded start offsets of all pushed blocks, oldest first, plus the size of
+     *         the last block, which has no successor offset yet. The returned lock makes reading all of it
+     *         safe and has to stay alive while the reference is used. The vector stores no sizes because
+     *         an interior block's size is derivable from the next start offset.
+     */
+    [[nodiscard]] BlockOffsetsView
+    blockToDataOffsets() const
+    {
+        std::unique_lock lock( m_mutex );
+        return BlockOffsetsView{ std::move( lock ), m_blockToDataOffsets,
+                                 m_lastBlockEncodedSize, m_lastBlockDecodedSize };
     }
 
     void

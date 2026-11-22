@@ -141,19 +141,6 @@ expandRLEAvx512( const uint8_t* source,
 using BitReader = rapidgzip::BitReader<true, uint64_t>;
 
 
-#if defined( __ARM_NEON )
-/**
- * @return four mask bits per byte, set for equal bytes, so that ctz(mask) / 4 is the first equal byte.
- */
-[[nodiscard]] inline uint64_t
-equalByteMask( const uint8x16_t equal ) noexcept
-{
-    const auto narrowed = vshrn_n_u16( vreinterpretq_u16_u8( equal ), 4 );
-    return vget_lane_u64( vreinterpret_u64_u8( narrowed ), 0 );
-}
-#endif
-
-
 /**
  * @return 1..9 representing the bzip2 block size of 100k to 900k
  */
@@ -448,7 +435,7 @@ public:
             size_t decodedSize = 0;
             uint32_t position = 0;
 
-        #if LIBRAPIDARCHIVE_BZIP2_HAS_SSE2
+        #if LIBRAPIDARCHIVE_HAS_SSE2
             /* Test four shifted 16-byte windows at once to find the next run start. Positions before it
              * are literals, which avoids one branch and comparison per byte for literal-heavy blocks. */
             while ( position + 20 <= writeCount ) {
@@ -880,11 +867,12 @@ Block::readBlockData()
          * symbols are available. This is where almost all symbols are decoded. */
         if ( const auto bufferOffset = reader.bufferBitPosition(); bufferOffset.has_value() ) {
             const auto& buffer = reader.buffer();
-            /* The decoder offset is relative to the current buffer, which is bounded by size_t bytes. */
-            auto offset = static_cast<size_t>( *bufferOffset );
+            /* The decoder offset is relative to the current buffer. Keep it 64-bit so that a buffer larger
+             * than SIZE_MAX/8 bits on a 32-bit target cannot truncate it. */
+            auto offset = *bufferOffset;
             status = decodeSymbols( state, buffer.data(), buffer.size(), offset, kernel );
             if ( offset != *bufferOffset ) {
-                reader.seekInsideBuffer( static_cast<uintmax_t>( offset ) );
+                reader.seekInsideBuffer( offset );
             }
             if ( status != SymbolDecoderStatus::NEED_INPUT ) {
                 break;
@@ -1002,7 +990,7 @@ Block::BurrowsWheelerTransformData::decodeBlock( const size_t nMaxBytesToDecode,
             }
         #endif
 
-        #if LIBRAPIDARCHIVE_BZIP2_HAS_SSE2 || defined( __ARM_NEON )
+        #if LIBRAPIDARCHIVE_HAS_SSE2 || LIBRAPIDARCHIVE_HAS_NEON
             /* Scan 16 positions at once. The scalar loop short-circuits after the first mismatch, but it still costs
              * one load and one compare per literal. A 128-bit/16-byte compare finds the first run start and lets whole
              * blocks of literals be copied with one load and one store. */
@@ -1012,7 +1000,7 @@ Block::BurrowsWheelerTransformData::decodeBlock( const size_t nMaxBytesToDecode,
                 const auto* const source = bwtData.get() + state.position;
                 /* Simply load from byte-shifted offsets instead of load + shift to avoid instruction dependencies
                  * and to effectively load 16 + 3 bytes as we need to compare 4 subsequent bytes for each position. */
-            #if LIBRAPIDARCHIVE_BZIP2_HAS_SSE2
+            #if LIBRAPIDARCHIVE_HAS_SSE2
                 const auto v0 = _mm_loadu_si128( reinterpret_cast<const __m128i*>( source ) );
                 const auto v1 = _mm_loadu_si128( reinterpret_cast<const __m128i*>( source + 1 ) );
                 const auto v2 = _mm_loadu_si128( reinterpret_cast<const __m128i*>( source + 2 ) );
@@ -1038,7 +1026,9 @@ Block::BurrowsWheelerTransformData::decodeBlock( const size_t nMaxBytesToDecode,
                 const auto v3 = vld1q_u8( source + 3 );
                 const auto equal = vandq_u8( vandq_u8( vceqq_u8( v0, v1 ), vceqq_u8( v0, v2 ) ),
                                              vceqq_u8( v0, v3 ) );
-                const auto runStartMask = equalByteMask( equal );
+                /* Four mask bits per byte, set for equal bytes, so that ctz(mask) / 4 is the first equal byte. */
+                const auto narrowed = vshrn_n_u16( vreinterpretq_u16_u8( equal ), 4 );
+                const auto runStartMask = vget_lane_u64( vreinterpret_u64_u8( narrowed ), 0 );
                 if ( runStartMask == 0 ) {
                     vst1q_u8( reinterpret_cast<uint8_t*>( outputBuffer + nBytesDecoded ), v0 );
                     nBytesDecoded += 16;

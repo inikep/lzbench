@@ -74,7 +74,7 @@ sources, the Notes column says so.
 | [glza 0.12](https://encode.su/threads/2427-GLZA) | 2026-03-23 | |
 | [go-brrr 1.3.0](https://github.com/molecule-man/go-brrr) | 2026-10-11 | Brotli in Go. Requires [Go](https://go.dev) 1.22+. Skips 32-bit, cross and Windows builds. Uses `lz+entropy/gobrrr/ffi/ffi.go` for the C archive. Vendor copy omits tests, tools and `golang.org/x/tools`. |
 | [gpucompact 1.1](https://github.com/UDPSendToFailed/gpucompact) | 2026-08-14 | CUDA only |
-| [indexed_bzip2 2.0.0](https://github.com/mxmlnkn/librapidarchive) | 2026-11-18 | Patched in lzbench: `bz2_prefix.h` and `libsais_prefix.h` (included from `libsais.h`) prefix the symbols of the vendored modified bzip2 and libsais, so they don't clash with the bzip2 and bsc codecs |
+| [indexed_bzip2 2.1.0](https://github.com/mxmlnkn/librapidarchive) | 2026-12-20 | Patched in lzbench: `bzip2_prefix.h` and the upstream `src/external/libsais_prefix.h` (force-included for the vendored libsais object) prefix the symbols of the vendored modified bzip2 and libsais, so they do not clash with the bzip2 and bsc codecs |
 | [kanzi 2.6.0](https://github.com/flanglet/kanzi-cpp) | 2026-09-26 | |
 | [kitten-red 1.0.2](https://github.com/FedNazar/KittenRed) | 2026-12-20 | x86 only, 32-bit and 64-bit (SSE2, SSSE3, AVX, AVX2); benchmarked single-threaded |
 | [lbzip2 2.6.5](https://github.com/caius72/lbzip2) | 2026-08-18 | bzip2 format; benchmarked single-threaded |
