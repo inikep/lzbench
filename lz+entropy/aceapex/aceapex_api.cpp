@@ -113,18 +113,8 @@ static int64_t ax_entropy_decode(const void* src, size_t src_size, int threads, 
     // A single corrupted byte in the header or in the BlockOffsets table used to send
     // stream pointers into arbitrary memory (SIGSEGV). Absolute offsets make this cheap
     // to check: every bound is a constant known before decoding starts.
-    if (hdr.block_size == 0 || hdr.num_blocks == 0) return ACEAPEX_ERR_DATA;
-    if ((uint64_t)hdr.num_blocks * (uint64_t)hdr.block_size < hdr.orig_size)
-        return ACEAPEX_ERR_DATA;
-    {
-        // sum the four u64 stream sizes one by one against the remaining bytes so the total cannot wrap (2.6.2; affects <= 2.6.1)
-        uint64_t need = (uint64_t)sizeof(hdr) + (uint64_t)hdr.num_blocks * sizeof(BlockOffsets);
-        if (need > src_size) return ACEAPEX_ERR_DATA;
-        for (uint64_t z : {hdr.zlit_sz, hdr.zoff_sz, hdr.zlen_sz, hdr.zcmd_sz}) {
-            if (z > src_size - need) return ACEAPEX_ERR_DATA;
-            need += z;
-        }
-    }
+    // stream sizes summed one by one against the remaining bytes (2.6.2), block_size bound and last block not empty (2.6.4)
+    if (!ax_header_ok(hdr, src_size)) return ACEAPEX_ERR_DATA;
     p+=sizeof(hdr);
     const double t_a = ax_pt() ? ax_now() : 0;
     S.boffs.assign(hdr.num_blocks, BlockOffsets());
@@ -145,6 +135,9 @@ static int64_t ax_entropy_decode(const void* src, size_t src_size, int threads, 
     if (ax_lit_decoded_size(zl,hdr.zlit_sz) > hdr.orig_size) return ACEAPEX_ERR_DATA;
     { uint64_t cap = hdr.orig_size * 4 + ((uint64_t)1 << 20);
       if (os > cap || ns > cap || cs > cap) return ACEAPEX_ERR_DATA; }
+    // the block slices against the decoded sizes and the token slice bound, before the streams are allocated (2.6.4:
+    // a 34 KB archive declaring a 1 GiB command stream for a 1 GiB slice had it allocated first, fuzz_region)
+    if (!ax_boffs_ok(S.boffs.data(), hdr.num_blocks, ax_lit_decoded_size(zl,hdr.zlit_sz), os, ns, cs, hdr.block_size)) return ACEAPEX_ERR_DATA;
     uint8_t *&o=S.o, *&n=S.n, *&c=S.c, *&l=S.l;               // S frees them on every way out
     o=ax_big_malloc(os); n=ax_big_malloc(ns); c=ax_big_malloc(cs);
     if(!o||!n||!c) return ACEAPEX_ERR_MEMORY;
@@ -169,15 +162,9 @@ static int64_t ax_entropy_decode(const void* src, size_t src_size, int threads, 
     if(!l || ax_oom()) return ACEAPEX_ERR_MEMORY;
     if(g_dec_err) return ACEAPEX_ERR_DATA;
 
-    // Every block's stream slice must lie inside its decoded stream.
-    for (size_t b = 0; b < hdr.num_blocks; b++) {
-        const BlockOffsets& bo = S.boffs[b];
-        if (bo.lit_off + bo.lit_sz > ls || bo.lit_off > ls ||
-            bo.off_off + bo.off_sz > os || bo.off_off > os ||
-            bo.len_off + bo.len_sz > ns || bo.len_off > ns ||
-            bo.cmd_off + bo.cmd_sz > cs || bo.cmd_off > cs)
-            return ACEAPEX_ERR_DATA;
-    }
+    // Every block's stream slice must lie inside its decoded stream, checked as offset and size (2.6.4: offset + size
+    // could wrap), token slices within 4 x block_size + 4 KiB (FORMAT_ACEPX2.md, 2.6.4).
+    if (!ax_boffs_ok(S.boffs.data(), hdr.num_blocks, ls, os, ns, cs, hdr.block_size)) return ACEAPEX_ERR_DATA;
     S.ls=ls; S.os=os; S.ns=ns; S.cs=cs;
     return (int64_t)hdr.orig_size;
 }
@@ -333,6 +320,43 @@ void aceapex_streams_free(aceapex_streams_t* s)
 static inline BlockOffsets ax_bo(const BlockOffsets* t, size_t i) {
     BlockOffsets b; memcpy(&b, (const uint8_t*)t + i * sizeof(BlockOffsets), sizeof b); return b; }
 
+// Region / ranges (2.6.4): the decoded sizes of the four streams, checked before anything is decoded - literals at
+// most the original, token streams at most 4 x orig + 1 MiB (the full decoder's bounds), every chunk table against
+// its stream. Until 2.6.3 these paths took the sizes the streams declared.
+struct AxSizes { uint64_t z[4]; };
+static bool ax_stream_sizes(const AetHeader& h, const uint8_t* zlit, const uint8_t* zoff, const uint8_t* zlen, const uint8_t* zcmd, AxSizes& S) {
+    size_t a, b, c; if (!ax_fse_check(zoff, h.zoff_sz, &a) || !ax_fse_check(zlen, h.zlen_sz, &b) || !ax_fse_check(zcmd, h.zcmd_sz, &c)) return false;
+    const uint64_t cap = h.orig_size * 4 + ((uint64_t)1 << 20);
+    if (a > cap || b > cap || c > cap) return false;
+    const uint64_t l = ax_lit_decoded_size(zlit, h.zlit_sz); if (l > h.orig_size) return false;
+    S.z[0] = l; S.z[1] = a; S.z[2] = b; S.z[3] = c; return true;
+}
+// The slices of blocks b0..b1 in each stream: [lo, hi) from the first entry of b0 to the end of b1, inside the decoded
+// stream, and every entry of the span inside [lo, hi). The windows the range decoders return cover [lo, hi) only, so
+// an entry outside it was a read outside the window (2.6.4; until 2.6.3 only b0 and b1 were used, unchecked).
+static bool ax_span_ok(const BlockOffsets* t, size_t b0, size_t b1, size_t nb, const AxSizes& S, uint64_t bs, uint64_t lo[4], uint64_t hi[4]) {
+    const BlockOffsets f = ax_bo(t, b0), l = ax_bo(t, b1);
+    const uint64_t fo[4] = {f.lit_off, f.off_off, f.len_off, f.cmd_off}, lo1[4] = {l.lit_off, l.off_off, l.len_off, l.cmd_off},
+                   ls[4] = {l.lit_sz, l.off_sz, l.len_sz, l.cmd_sz};
+    for (int k = 0; k < 4; k++) {
+        if (lo1[k] > S.z[k] || ls[k] > S.z[k] - lo1[k]) return false;
+        if (k && !ax_tok_slice_ok(ls[k], bs)) return false;
+        lo[k] = fo[k]; hi[k] = lo1[k] + ls[k]; if (lo[k] > hi[k]) return false; }
+    for (size_t b = b0; b <= b1; b++) {
+        const BlockOffsets e = ax_bo(t, b);
+        const uint64_t o[4] = {e.lit_off, e.off_off, e.len_off, e.cmd_off}, z[4] = {e.lit_sz, e.off_sz, e.len_sz, e.cmd_sz};
+        for (int k = 0; k < 4; k++) if (o[k] < lo[k] || o[k] > hi[k] || z[k] > hi[k] - o[k] || (k && !ax_tok_slice_ok(z[k], bs))) return false; }
+    // 2.6.6: the span's slices follow each other and its neighbours' (ax_bo_next; block 0 starts at 0). The whole table is
+    // not read here: a region read touches its span only (the table of a 4 GB archive is ~1 MB)
+    // (the previous block's end may wrap if its entry is damaged: unsigned, defined, and then no offset equals it)
+    { uint64_t ex[4] = {0, 0, 0, 0};
+      if (b0) { const BlockOffsets p = ax_bo(t, b0 - 1);
+                ex[0] = p.lit_off + p.lit_sz; ex[1] = p.off_off + p.off_sz; ex[2] = p.len_off + p.len_sz; ex[3] = p.cmd_off + p.cmd_sz; }
+      const size_t c1 = b1 + 1 < nb ? b1 + 1 : b1;
+      for (size_t b = b0; b <= c1; b++) if (!ax_bo_next(ax_bo(t, b), ex)) return false; }
+    return true;
+}
+
 static int64_t ax_decompress_region_impl(
     const void* src, size_t src_size,
     void*       dst, size_t dst_capacity,
@@ -350,15 +374,10 @@ static int64_t ax_decompress_region_impl(
     AetHeader hdr; memcpy(&hdr, p, sizeof(hdr));
     if (memcmp(hdr.magic,"ACEPX2\0\0",8) != 0) return ACEAPEX_ERR_DATA;
     if (hdr.num_blocks == 0) return (ax_is_empty_archive(hdr) && length == 0) ? 0 : ACEAPEX_ERR_DATA;
-    if (hdr.block_size == 0) return ACEAPEX_ERR_DATA;
+    if (!ax_header_ok(hdr, src_size)) return ACEAPEX_ERR_DATA;   // 2.6.4: the sum checked per term, block_size bound
     if (length == 0) return 0;
     if (offset > hdr.orig_size || length > hdr.orig_size - offset) return ACEAPEX_ERR_DATA;
     if (length > dst_capacity) return ACEAPEX_ERR_BUFFER;
-
-    uint64_t need = (uint64_t)sizeof(hdr)
-                  + (uint64_t)hdr.num_blocks * sizeof(BlockOffsets)
-                  + hdr.zlit_sz + hdr.zoff_sz + hdr.zlen_sz + hdr.zcmd_sz;
-    if (need > src_size) return ACEAPEX_ERR_DATA;
 
     p += sizeof(hdr);
     // Таблица блоков читается ПРЯМО ИЗ АРХИВА. Копия в вектор стоила 969 KB на каждый
@@ -371,24 +390,19 @@ static int64_t ax_decompress_region_impl(
     const uint8_t* zoff = zlit + hdr.zlit_sz;
     const uint8_t* zlen = zoff + hdr.zoff_sz;
     const uint8_t* zcmd = zlen + hdr.zlen_sz;
-    { size_t a,b,c; if (!ax_fse_check(zoff,hdr.zoff_sz,&a) || !ax_fse_check(zlen,hdr.zlen_sz,&b) ||
-                        !ax_fse_check(zcmd,hdr.zcmd_sz,&c)) return ACEAPEX_ERR_DATA; }
+    AxSizes S; if (!ax_stream_sizes(hdr, zlit, zoff, zlen, zcmd, S)) return ACEAPEX_ERR_DATA;
 
     size_t b0 = (size_t)(offset / hdr.block_size);
     size_t b1 = (size_t)((offset + length - 1) / hdr.block_size);
     if (b1 >= hdr.num_blocks) return ACEAPEX_ERR_DATA;
-
-    size_t lf=ax_bo(boffs,b0).lit_off, lt=ax_bo(boffs,b1).lit_off+ax_bo(boffs,b1).lit_sz;
-    size_t of=ax_bo(boffs,b0).off_off, ot=ax_bo(boffs,b1).off_off+ax_bo(boffs,b1).off_sz;
-    size_t nf=ax_bo(boffs,b0).len_off, nt=ax_bo(boffs,b1).len_off+ax_bo(boffs,b1).len_sz;
-    size_t cf=ax_bo(boffs,b0).cmd_off, ct=ax_bo(boffs,b1).cmd_off+ax_bo(boffs,b1).cmd_sz;
+    uint64_t lo[4], hi[4]; if (!ax_span_ok(boffs, b0, b1, hdr.num_blocks, S, hdr.block_size, lo, hi)) return ACEAPEX_ERR_DATA;
 
     size_t lit_sz = 0, wl=0, wo=0, wn=0, wc=0;
     g_dec_err=0;
-    uint8_t* lit = lit_range(zlit, hdr.zlit_sz, lit_sz, lf, lt, &wl);
-    uint8_t* off = fse_range(zoff, fse_stream_size(zoff), of, ot, &wo);
-    uint8_t* len = fse_range(zlen, fse_stream_size(zlen), nf, nt, &wn);
-    uint8_t* cmd = fse_range(zcmd, fse_stream_size(zcmd), cf, ct, &wc);
+    uint8_t* lit = lit_range(zlit, hdr.zlit_sz, lit_sz, (size_t)lo[0], (size_t)hi[0], &wl);
+    uint8_t* off = fse_range(zoff, (size_t)S.z[1], (size_t)lo[1], (size_t)hi[1], &wo);
+    uint8_t* len = fse_range(zlen, (size_t)S.z[2], (size_t)lo[2], (size_t)hi[2], &wn);
+    uint8_t* cmd = fse_range(zcmd, (size_t)S.z[3], (size_t)lo[3], (size_t)hi[3], &wc);
     // A range function returns nullptr when a zstd frame fails to decode (or on malloc
     // failure); either way the caller must not read the buffers: fail closed.
     if (!lit || !off || !len || !cmd || g_dec_err) {
@@ -396,22 +410,22 @@ static int64_t ax_decompress_region_impl(
         return ACEAPEX_ERR_DATA;
     }
 
-    size_t span_start = b0 * (size_t)hdr.block_size;
-    size_t span_end   = (b1 + 1) * (size_t)hdr.block_size;
-    if (span_end > hdr.orig_size) span_end = (size_t)hdr.orig_size;
-    uint8_t* span = (uint8_t*)malloc(span_end - span_start + 64);
+    // 64-bit: (b1 + 1) x block_size wrapped a 32-bit size_t (2.6.4); the span is at most length + 2 blocks
+    const uint64_t span_start = (uint64_t)b0 * hdr.block_size;
+    const uint64_t span_end   = std::min<uint64_t>((uint64_t)(b1 + 1) * hdr.block_size, (uint64_t)hdr.orig_size);
+    uint8_t* span = (uint8_t*)malloc((size_t)(span_end - span_start) + 64);
     if (!span) { free(lit); free(off); free(len); free(cmd); return ACEAPEX_ERR_MEMORY; }
 
     for (size_t b = b0; b <= b1; b++) {
         const BlockOffsets bo = ax_bo(boffs,b);
-        size_t bstart = b * (size_t)hdr.block_size;
-        size_t bsize  = (size_t)(hdr.orig_size - bstart);
-        if (bsize > hdr.block_size) bsize = hdr.block_size;
-        decompress_streams(span + (bstart - span_start), bsize,
+        const uint64_t bstart = (uint64_t)b * hdr.block_size;
+        const size_t bsize = (size_t)std::min<uint64_t>((uint64_t)hdr.orig_size - bstart, (uint64_t)hdr.block_size);
+        if (!decompress_streams(span + (size_t)(bstart - span_start), bsize,
             lit + (bo.lit_off-wl), bo.lit_sz, off + (bo.off_off-wo), bo.off_sz,
-            len + (bo.len_off-wn), bo.len_sz, cmd + (bo.cmd_off-wc), bo.cmd_sz);
+            len + (bo.len_off-wn), bo.len_sz, cmd + (bo.cmd_off-wc), bo.cmd_sz)) {   // a short block: no output (SEC-DEC-2)
+            free(lit); free(off); free(len); free(cmd); free(span); return ACEAPEX_ERR_DATA; }
     }
-    memcpy(dst, span + (offset - span_start), (size_t)length);
+    memcpy(dst, span + (size_t)(offset - span_start), (size_t)length);
 
     free(lit); free(off); free(len); free(cmd); free(span);
     return (int64_t)length;
@@ -440,6 +454,7 @@ struct BatchTask {
     const AetHeader*    hdr;
     const BlockOffsets* boffs;
     const uint8_t      *zlit, *zoff, *zlen, *zcmd;
+    const AxSizes*      S;     // decoded stream sizes, checked (2.6.4)
     RangeWork*          w;
     Group*              g;
     size_t              ng;
@@ -463,43 +478,45 @@ void* batch_worker(void* arg) {
         size_t i = G.first, grp_end = G.last;
         RangeWork& r = t->w[i];
 
-        size_t lf=ax_bo(t->boffs,G.b0).lit_off, lt=ax_bo(t->boffs,G.b1).lit_off+ax_bo(t->boffs,G.b1).lit_sz;
-        size_t of=ax_bo(t->boffs,G.b0).off_off, ot=ax_bo(t->boffs,G.b1).off_off+ax_bo(t->boffs,G.b1).off_sz;
-        size_t nf=ax_bo(t->boffs,G.b0).len_off, nt=ax_bo(t->boffs,G.b1).len_off+ax_bo(t->boffs,G.b1).len_sz;
-        size_t cf=ax_bo(t->boffs,G.b0).cmd_off, ct=ax_bo(t->boffs,G.b1).cmd_off+ax_bo(t->boffs,G.b1).cmd_sz;
-
+        uint64_t lo[4], hi[4];
+        if(!ax_span_ok(t->boffs,G.b0,G.b1,h.num_blocks,*t->S,h.block_size,lo,hi)){            // 2.6.4: every entry of the span inside the windows
+            for(size_t k=G.first;k<G.last;k++) t->w[k].dst=nullptr;
+            t->failed.store(1); continue; }
         size_t lit_sz=0, wl=0, wo=0, wn=0, wc=0;
-        uint8_t* lit=lit_range(t->zlit,h.zlit_sz,lit_sz,lf,lt,&wl);
-        uint8_t* off=fse_range(t->zoff,fse_stream_size(t->zoff),of,ot,&wo);
-        uint8_t* len=fse_range(t->zlen,fse_stream_size(t->zlen),nf,nt,&wn);
-        uint8_t* cmd=fse_range(t->zcmd,fse_stream_size(t->zcmd),cf,ct,&wc);
+        uint8_t* lit=lit_range(t->zlit,h.zlit_sz,lit_sz,(size_t)lo[0],(size_t)hi[0],&wl);
+        uint8_t* off=fse_range(t->zoff,(size_t)t->S->z[1],(size_t)lo[1],(size_t)hi[1],&wo);
+        uint8_t* len=fse_range(t->zlen,(size_t)t->S->z[2],(size_t)lo[2],(size_t)hi[2],&wn);
+        uint8_t* cmd=fse_range(t->zcmd,(size_t)t->S->z[3],(size_t)lo[3],(size_t)hi[3],&wc);
         if(!lit||!off||!len||!cmd||g_dec_err){
             free(lit);free(off);free(len);free(cmd);
             for(size_t k=G.first;k<G.last;k++) t->w[k].dst=nullptr;
             t->failed.store(1); continue;
         }
 
-        size_t span_start=(size_t)G.b0*h.block_size;
-        size_t span_end=(size_t)(G.b1+1)*h.block_size;
-        if(span_end>h.orig_size) span_end=(size_t)h.orig_size;
-        uint8_t* span=(uint8_t*)malloc(span_end-span_start+64);
+        const uint64_t span_start=(uint64_t)G.b0*h.block_size;   // 64-bit: wrapped a 32-bit size_t (2.6.4)
+        const uint64_t span_end=std::min<uint64_t>((uint64_t)(G.b1+1)*h.block_size,(uint64_t)h.orig_size);
+        uint8_t* span=(uint8_t*)malloc((size_t)(span_end-span_start)+64);
         if(!span){ free(lit);free(off);free(len);free(cmd); ax_nomem();   // the call reports ACEAPEX_ERR_MEMORY (2.6.3)
                    for(size_t k=G.first;k<G.last;k++) t->w[k].dst=nullptr;
                    t->failed.store(1); continue; }
 
-        for(uint32_t b=G.b0;b<=G.b1;b++){
+        bool short_block=false;
+        for(uint32_t b=G.b0;b<=G.b1 && !short_block;b++){
             const BlockOffsets bo=ax_bo(t->boffs,b);
-            size_t bs=(size_t)b*h.block_size;
-            size_t bsz=(size_t)(h.orig_size-bs);
-            if(bsz>h.block_size) bsz=h.block_size;
-            decompress_streams(span+(bs-span_start),bsz,
+            const uint64_t bs=(uint64_t)b*h.block_size;
+            const size_t bsz=(size_t)std::min<uint64_t>((uint64_t)h.orig_size-bs,(uint64_t)h.block_size);
+            if(!decompress_streams(span+(size_t)(bs-span_start),bsz,
                 lit+(bo.lit_off-wl),bo.lit_sz, off+(bo.off_off-wo),bo.off_sz,
-                len+(bo.len_off-wn),bo.len_sz, cmd+(bo.cmd_off-wc),bo.cmd_sz);
+                len+(bo.len_off-wn),bo.len_sz, cmd+(bo.cmd_off-wc),bo.cmd_sz)) short_block=true;
         }
+        if(short_block){                                         // the group's requests fail; others go on (SEC-DEC-2)
+            free(lit);free(off);free(len);free(cmd);free(span);
+            for(size_t k=G.first;k<G.last;k++) t->w[k].dst=nullptr;
+            t->failed.store(1); continue; }
         for(size_t k=i;k<grp_end;k++){
             RangeWork& q=t->w[k];
             if(q.offset<span_start || q.offset+q.length>span_end) continue;
-            memcpy(q.dst, span+(q.offset-span_start), (size_t)q.length);
+            memcpy(q.dst, span+(size_t)(q.offset-span_start), (size_t)q.length);
         }
         free(lit);free(off);free(len);free(cmd);free(span);
     }
@@ -524,10 +541,7 @@ static int64_t ax_decompress_ranges_impl(
     if(hdr.num_blocks==0){ if(!ax_is_empty_archive(hdr)) return ACEAPEX_ERR_DATA;
         int64_t okn=0; for(size_t i=0;i<count;i++){ ranges[i].written = ranges[i].length==0 ? 0 : ACEAPEX_ERR_DATA; if(!ranges[i].length) okn++; }
         return okn; }
-    if(hdr.block_size==0) return ACEAPEX_ERR_DATA;
-    uint64_t need=(uint64_t)sizeof(hdr)+(uint64_t)hdr.num_blocks*sizeof(BlockOffsets)
-                 +hdr.zlit_sz+hdr.zoff_sz+hdr.zlen_sz+hdr.zcmd_sz;
-    if(need>src_size) return ACEAPEX_ERR_DATA;
+    if(!ax_header_ok(hdr,src_size)) return ACEAPEX_ERR_DATA;   // 2.6.4: the sum checked per term, block_size bound
 
     p+=sizeof(hdr);
     const BlockOffsets* boffs=(const BlockOffsets*)p;
@@ -536,8 +550,7 @@ static int64_t ax_decompress_ranges_impl(
     const uint8_t* zoff=zlit+hdr.zlit_sz;
     const uint8_t* zlen=zoff+hdr.zoff_sz;
     const uint8_t* zcmd=zlen+hdr.zlen_sz;
-    { size_t a,b,c; if (!ax_fse_check(zoff,hdr.zoff_sz,&a) || !ax_fse_check(zlen,hdr.zlen_sz,&b) ||
-                        !ax_fse_check(zcmd,hdr.zcmd_sz,&c)) return ACEAPEX_ERR_DATA; }
+    AxSizes S; if (!ax_stream_sizes(hdr, zlit, zoff, zlen, zcmd, S)) return ACEAPEX_ERR_DATA;
 
     // Проверяем каждый запрос отдельно: плохой диапазон не должен ронять батч.
     std::vector<RangeWork> w; w.reserve(count);
@@ -573,7 +586,7 @@ static int64_t ax_decompress_ranges_impl(
         i=j;
     }
 
-    BatchTask t{(const uint8_t*)src,&hdr,boffs,zlit,zoff,zlen,zcmd,
+    BatchTask t{(const uint8_t*)src,&hdr,boffs,zlit,zoff,zlen,zcmd,&S,
                 w.data(),groups.data(),groups.size(),{0},{0}};
     // Порог: поднимать восемь потоков ради сотни запросов дороже, чем выполнить их
     // последовательно. Замер: при N=100 батч был вдвое медленнее цикла.
@@ -655,7 +668,7 @@ static void* st_work(StCtx& c) {
         if (c.four) for (const auto& lb : g->lit) {
             const uint64_t a = std::max(t0, lb->off0), e = std::min(t0 + tsz, lb->off0 + lb->d.size());
             if (a < e) memcpy(tile.data() + (a - t0), lb->d.data() + (a - lb->off0), (size_t)(e - a)); }
-        for (uint64_t k = g->k0; k <= g->k1 && !bad && !c.four; k++) {
+        for (uint64_t k = g->k0; k <= g->k1 && k < c.lch.size() && !bad && !c.four; k++) {   // no chunk: literals of 0 bytes (2.6.4: c.lch[0] of an empty table)
             const StChunk& ch = c.lch[k];
             rbuf.need(ch.csz + 64);
             if (ch.csz && !st_read(c, ch.pos, rbuf.data(), ch.csz)) { bad = true; break; }
@@ -679,8 +692,8 @@ static void* st_work(StCtx& c) {
             }
             if (bad) break;
             out.need((size_t)(bstart - g->b0 * c.bs + bsize) + 64, true);   // up to this block's end: the output as it is written
-            decompress_streams(out.data() + (bstart - g->b0 * c.bs), (size_t)bsize, tile.data() + (bo.lit_sz ? bo.lit_off - t0 : 0), (size_t)bo.lit_sz,
-                               tp[1], (size_t)ss[1], tp[2], (size_t)ss[2], tp[3], (size_t)ss[3]);
+            if (!decompress_streams(out.data() + (bstart - g->b0 * c.bs), (size_t)bsize, tile.data() + (bo.lit_sz ? bo.lit_off - t0 : 0), (size_t)bo.lit_sz,
+                               tp[1], (size_t)ss[1], tp[2], (size_t)ss[2], tp[3], (size_t)ss[3])) { bad = true; break; }   // SEC-DEC-2
         }
         { std::unique_lock<std::mutex> lk(c.m); c.cv_w.wait(lk, [&] { return c.next_write == g->seq || c.err; });
           if (!c.err) {
@@ -710,8 +723,9 @@ static int64_t ax_decompress_stream_impl(aceapex_read_fn rd, void* rctx, aceapex
     AetHeader hdr; if (!st_read(c, 0, &hdr, sizeof hdr)) return ACEAPEX_ERR_DATA;
     if (memcmp(hdr.magic, "ACEPX2\0\0", 8) != 0) return ACEAPEX_ERR_DATA;
     if (axf_is_v3((const uint8_t*)&hdr, sizeof hdr)) return ax_fast_stream(rd, rctx, wr, wctx, threads, flags, (const uint8_t*)&hdr);
+    if (!ax_version_ok(hdr.version)) return ACEAPEX_ERR_DATA;   // 2.6.6: version 2 only on this path (ax_header_ok)
     if (hdr.num_blocks == 0) { if (!ax_is_empty_archive(hdr)) return ACEAPEX_ERR_DATA; return 0; }
-    if (hdr.block_size == 0 || (uint64_t)hdr.num_blocks * hdr.block_size < hdr.orig_size || (uint64_t)(hdr.num_blocks - 1) * hdr.block_size >= hdr.orig_size) return ACEAPEX_ERR_DATA;
+    if (!ax_block_size_ok(hdr.block_size) || (uint64_t)hdr.num_blocks * hdr.block_size < hdr.orig_size || (uint64_t)(hdr.num_blocks - 1) * hdr.block_size >= hdr.orig_size) return ACEAPEX_ERR_DATA;
     c.orig = hdr.orig_size; c.bs = hdr.block_size; c.nb = hdr.num_blocks;
     uint64_t p = sizeof hdr + (uint64_t)hdr.num_blocks * sizeof(BlockOffsets);
     const uint64_t zsz[4] = {hdr.zlit_sz, hdr.zoff_sz, hdr.zlen_sz, hdr.zcmd_sz};
@@ -722,7 +736,10 @@ static int64_t ax_decompress_stream_impl(aceapex_read_fn rd, void* rctx, aceapex
         StTok& t = c.tk[st]; if (zsz[st] < 8) continue;
         uint8_t h8[8]; if (!st_read(c, c.zoff[st], h8, 8)) return ACEAPEX_ERR_DATA;
         uint64_t h; memcpy(&h, h8, 8); if (h >> 63) return ACEAPEX_ERR_DATA;
-        t.S = fse_stream_size(h8); t.CH = fse_stream_chunk(h8); if (!t.CH) return ACEAPEX_ERR_DATA;
+        t.S = fse_stream_size(h8); t.CH = fse_stream_chunk(h8); if (!t.CH || t.CH > AX_TOK_CHUNK_MAX) return ACEAPEX_ERR_DATA;   // 2.6.4: <= 16 MiB
+        // decoded size at most 4 x orig + 1 MiB, as the full decoder (2.6.4, AUDIT_ALLOC_262 #11: until 2.6.3 a stream
+        // declaring 8.6 GB in chunks of 1 compressed byte had its chunks decoded, 128 MiB each, before any other check)
+        if ((uint64_t)t.S > c.orig * 4 + ((uint64_t)1 << 20)) return ACEAPEX_ERR_DATA;
         t.nc = (t.S + t.CH - 1) / t.CH; if (t.nc > (zsz[st] - 8) / 8) return ACEAPEX_ERR_DATA;
         std::vector<uint8_t> tb(t.nc * 8); if (t.nc && !st_read(c, c.zoff[st] + 8, tb.data(), tb.size())) return ACEAPEX_ERR_DATA;
         t.cs.resize(t.nc); t.pos.resize(t.nc); uint64_t q = c.zoff[st] + 8 + 8 * t.nc, end = c.zoff[st] + zsz[st];
@@ -786,6 +803,7 @@ static int64_t ax_decompress_stream_impl(aceapex_read_fn rd, void* rctx, aceapex
         if (!ax_lit_chunk_decode(d, b->d.data())) return nullptr;
         b->d.resize(ch.raw);
         lcache[0] = lcache[1]; lck[0] = lck[1]; lcache[1] = b; lck[1] = k; return b; };
+    uint64_t bex[4] = {0, 0, 0, 0};   // 2.6.6: each block's slices start where the previous block's end (ax_bo_next)
     for (uint64_t b = 0; b < c.nb && !bad; ) {
         auto g = std::make_shared<StGroup>(); g->seq = seq++; g->b0 = g->b1 = b; g->k0 = ~0ull; g->k1 = 0;
         for (int st = 1; st < 4; st++) g->t0[st] = ~0ull;
@@ -801,10 +819,11 @@ static int64_t ax_decompress_stream_impl(aceapex_read_fn rd, void* rctx, aceapex
             if (g->b1 > g->b0 && k1 - k0 + 1 > G + 1) break;
             const uint64_t so[4] = {0, bo.off_off, bo.len_off, bo.cmd_off}, ss[4] = {0, bo.off_sz, bo.len_sz, bo.cmd_sz}; bool ok = true;
             for (int st = 1; st < 4; st++) { if (!ss[st]) continue; const StTok& t = c.tk[st];
-                if (!t.CH || so[st] > t.S || ss[st] > t.S - so[st]) { ok = false; break; }
+                if (!t.CH || so[st] > t.S || ss[st] > t.S - so[st] || !ax_tok_slice_ok(ss[st], c.bs)) { ok = false; break; }   // 2.6.4: slice bound
                 tk0[st] = std::min(tk0[st], so[st] / t.CH); tk1[st] = std::max(tk1[st], (so[st] + ss[st] - 1) / t.CH); }
             if (!ok) { bad = true; break; }
             if (c.four) { if (g->b1 == g->b0) g->llo = bo.lit_off; g->lhi = std::max(g->lhi, bo.lit_off + bo.lit_sz); if (bo.lit_off < g->llo) { bad = true; break; } }
+            if (!ax_bo_next(bo, bex)) { bad = true; break; }   // after the slice bounds; once per block (taken here, then ++b)
             g->k0 = k0; g->k1 = k1; g->bo.push_back(bo); g->b1 = ++b;
         }
         if (bad) break;
