@@ -48,6 +48,7 @@
 #endif
 #include "xxhash.h"
 #define OUR_CHECKSUM(buf,sz) XXH3_64bits(buf,sz)
+#include "ax_zframe.h"   // 2.6.5: only zstd v1 frames reach libzstd (no legacy v0.x decoder on archive bytes)
 #include "lit_fse.cpp"
 #include "ax_rans.h"
 #include "ax_lit_open.h"
@@ -128,10 +129,16 @@ struct PoolState {
     std::atomic<size_t> next_block;
 };
  
+// A worker's buffers for one block at the worst case (literals 2 x block + 1 KiB, offsets and lengths 6 x that, commands
+// 1.25 x): one set per worker for the whole call. A block's result is then copied out at its real size (2.6.4, MEM:
+// until 2.6.3 every block kept its worst-case buffers until the streams were joined, about 28.5 x the block in address
+// space, so level 1 on silesia reserved the whole 4 GiB of a 32-bit process; the archive bytes are the same).
+struct BlockScratch { uint8_t *lit, *off, *len, *cmd; size_t cap; };
 struct WorkerArgs {
     int thread_id;
     struct ThreadHashTable* htab;
     PoolState* pool;
+    BlockScratch scratch;
 };
  
 // Positions in the tables are relative to the block start (matches never leave the
@@ -262,20 +269,46 @@ static uint32_t* ax_origin_table() {
 }
 // wlo < bstart (AX_REFSEG, tuning builds): the bytes [wlo, bstart) are a history the block may copy from (a reference
 // segment put before it): entered into the head table first, matches may reach back to wlo. Default wlo = bstart.
+static bool ax_scratch_init(BlockScratch& w, size_t block_size) {
+    const size_t cap = block_size * 2 + 1024;
+    w.cap = cap; w.lit = (uint8_t*)malloc(cap); w.off = (uint8_t*)malloc(cap * 6); w.len = (uint8_t*)malloc(cap * 6);
+    w.cmd = (uint8_t*)malloc(cap + cap / 4 + 4);
+    return w.lit && w.off && w.len && w.cmd;
+}
+static void ax_scratch_free(BlockScratch& w) { free(w.lit); free(w.off); free(w.len); free(w.cmd); w = BlockScratch{}; }
+static void compress_block_into(const uint8_t* src, size_t src_size, size_t bstart, size_t bend,
+                                ThreadHashTable* ht, BlockResult* res, size_t wlo, const BlockScratch& w);
+// The block into the worker's scratch, then its four streams copied out at their real sizes (2.6.4, MEM). res->overflow
+// 99: no memory (encode_file fails the call).
 static void compress_block(const uint8_t* src, size_t src_size,
                             size_t bstart, size_t bend,
-                            ThreadHashTable* ht, BlockResult* res, size_t wlo = (size_t)-1) {
+                            ThreadHashTable* ht, BlockResult* res, const BlockScratch& w, size_t wlo = (size_t)-1) {
+    res->lit_buf = res->off_buf = res->len_buf = res->cmd_buf = nullptr;
+    if (bend - bstart > (w.cap - 1024) / 2) { res->overflow = 99; return; }   // a block larger than the scratch was sized for
+    compress_block_into(src, src_size, bstart, bend, ht, res, wlo, w);
+    if (res->overflow == 99) return;
+    auto out = [](const uint8_t* from, size_t n) { uint8_t* q = (uint8_t*)malloc(n ? n : 1); if (q && n) memcpy(q, from, n); return q; };
+    res->lit_buf = out(w.lit, res->lit_size); res->off_buf = out(w.off, res->off_size);
+    res->len_buf = out(w.len, res->len_size); res->cmd_buf = out(w.cmd, res->cmd_size);
+    if (!res->lit_buf || !res->off_buf || !res->len_buf || !res->cmd_buf) res->overflow = 99;
+}
+// without a worker (research tools, src/encode_streaming.cpp, src/acepx3.cpp): a scratch for this one block
+static void compress_block(const uint8_t* src, size_t src_size, size_t bstart, size_t bend,
+                           ThreadHashTable* ht, BlockResult* res, size_t wlo = (size_t)-1) {
+    BlockScratch w{};
+    if (!ax_scratch_init(w, bend - bstart)) { ax_scratch_free(w); res->lit_buf = res->off_buf = res->len_buf = res->cmd_buf = nullptr; res->overflow = 99; return; }
+    compress_block(src, src_size, bstart, bend, ht, res, w, wlo); ax_scratch_free(w);
+}
+static void compress_block_into(const uint8_t* src, size_t src_size,
+                                size_t bstart, size_t bend,
+                                ThreadHashTable* ht, BlockResult* res_out, size_t wlo, const BlockScratch& w) {
     if (wlo > bstart) wlo = bstart;
     size_t bsz = bend - bstart;
-    size_t cap = bsz * 2 + 1024;
-    res->lit_buf = (uint8_t*)malloc(cap);
-    res->off_buf = (uint8_t*)malloc(cap * 6);
-    res->len_buf = (uint8_t*)malloc(cap * 6);
-    res->cmd_buf = (uint8_t*)malloc(cap + cap/4 + 4);
-    res->overflow = 0;
-    if (!res->lit_buf || !res->off_buf || !res->len_buf || !res->cmd_buf) {
-        res->overflow = 99; return;
-    }
+    const size_t cap = bsz * 2 + 1024;
+    // the streams are written into the scratch through a local result; the caller copies them out
+    BlockResult rs{w.lit, w.off, w.len, w.cmd, 0, 0, 0, 0, 0}; BlockResult* const res = &rs;
+    struct Out { BlockResult* to; const BlockResult* from; ~Out() { to->lit_size = from->lit_size; to->off_size = from->off_size;
+        to->len_size = from->len_size; to->cmd_size = from->cmd_size; to->overflow = from->overflow; } } out_guard{res_out, res};
     size_t lit_cap=cap, off_cap=cap*6, len_cap=cap*6, cmd_cap=cap+cap/4+4;
  
     ht->cur_epoch++;
@@ -460,9 +493,9 @@ static void* worker_func(void* arg) {
         if (g_ax_ref_fn) { const uint8_t* pre = nullptr; const size_t pl = g_ax_ref_fn(g_ax_ref_ctx, bid, &pre);
             if (pl) { static thread_local std::vector<uint8_t> V; const size_t n = bend - bstart; V.resize(pl + n + 64);
                 memcpy(V.data(), pre, pl); memcpy(V.data() + pl, ps->src + bstart, n); memset(V.data() + pl + n, 0, 64);
-                compress_block(V.data(), pl + n, pl, pl + n, wa->htab, &ps->results[bid], 0); continue; } }
+                compress_block(V.data(), pl + n, pl, pl + n, wa->htab, &ps->results[bid], wa->scratch, 0); continue; } }
 #endif
-        compress_block(ps->src,ps->src_size,bstart,bend,wa->htab,&ps->results[bid]);
+        compress_block(ps->src,ps->src_size,bstart,bend,wa->htab,&ps->results[bid],wa->scratch);
     }
     return nullptr;
 }
@@ -618,7 +651,16 @@ static inline void ax_match_fast(uint8_t* d, uint32_t dist, uint32_t len) {
 // and their order are those of the checked zone, so a corrupt block stops at the same token with the same bytes.
 // out0 > 0 (AX_REFSEG prototype only): dst[0, out0) already holds the block's reference prefix, the block is written
 // after it and its matches may reach into it; the bounds checks stay (dist <= out, out + l <= dst_size).
-static void decompress_streams(
+// Returns true only when the block decoded to exactly dst_size bytes (SEC-DEC-2, 27.11: a bad token or a command
+// stream that ran out used to end the block silently - its tail was left unwritten and the call reported success, so the
+// output carried the old bytes of the caller's buffer or, through region / ranges, uninitialized heap; the C99 decoder
+// and the GPU match kernel already refused such a block). Every caller turns false into an error.
+#ifdef AX_SHORT_BLOCK_NO_CHECK   /* negative control of verify/repro/short_block only: a short block reported as whole */
+#define AX_BLOCK_DONE(ok) return true
+#else
+#define AX_BLOCK_DONE(ok) return (ok)
+#endif
+static bool decompress_streams(
     uint8_t* dst, size_t dst_size,
     const uint8_t* lit, size_t lit_sz,
     const uint8_t* off, size_t off_sz,
@@ -649,7 +691,7 @@ static void decompress_streams(
             l=lv+6; dist=read_varint(off,op,off_sz);
             rep[3]=rep[2];rep[2]=rep[1];rep[1]=rep[0];rep[0]=dist;
         }
-        if (!dist||dist>out||out+l>dst_size) return;
+        if (!dist||dist>out||out+l>dst_size) AX_BLOCK_DONE(false);
         if (out+l+SL<=dst_size) ax_match_fast(dst+out,dist,l); else copy_match(dst,out,dist,l);
         out+=l;
     }
@@ -683,6 +725,7 @@ static void decompress_streams(
             out+=l;
         }
     }
+    AX_BLOCK_DONE(out==dst_size);
 }
  
 
@@ -946,24 +989,67 @@ static inline void ax_empty_header(AetHeader& h) {
     memset(&h, 0, sizeof(h)); memcpy(h.magic, "ACEPX2\0\0", 8); h.version = axf_le32(2); h.block_size = axf_le32(65536);
     uint64_t hv = axf_le64(OUR_CHECKSUM(nullptr, 0)); memcpy(h.xxhash, &hv, 8);
 }
+// Largest block_size a version-2 archive may declare (bytes; 0 = no limit). Encoders write at most 64 MiB (the release
+// encoders at most 1 MiB) and a decoder may refuse larger blocks (FORMAT_ACEPX2.md): a block is decoded whole, so a
+// region read of a crafted archive with one huge block would need that much memory. 2.6.4, as the C99 decoder; raise it
+// by building with -DACEAPEX_MAX_BLOCK=<bytes> (an API parameter: MEM).
+#ifndef ACEAPEX_MAX_BLOCK
+#define ACEAPEX_MAX_BLOCK ((uint64_t)64 << 20)
+#endif
+static inline bool ax_block_size_ok(uint64_t bs) { return bs != 0 && (!ACEAPEX_MAX_BLOCK || bs <= (uint64_t)ACEAPEX_MAX_BLOCK); }
+// The one header check of a version-2 archive of src_size bytes (2.6.4: every decode path; until 2.6.3 region, ranges
+// and the CLI summed the four u64 stream sizes, which a crafted archive made wrap): the blocks cover orig_size exactly
+// (the last one not empty), block_size within the bound, header + table + each stream size against the bytes left.
+// Header version (2.6.6, J3 of the 2.6.6 gates): this path reads version 2 only - the fast profile (version 3) is taken
+// before it, and a version the library does not know is refused, as the CLI and the C99 decoder do (until 2.6.5 the C++
+// library read any version other than 3 as version 2). AX_HDR_VERSION_NO_CHECK: negative control of verify/repro/hdr_version.
+static inline bool ax_version_ok(uint32_t v_le) {
+#ifdef AX_HDR_VERSION_NO_CHECK
+    (void)v_le; return true;
+#else
+    return axf_le32(v_le) == 2;
+#endif
+}
 static bool ax_header_ok(const AetHeader& h, uint64_t src_size) {
-    if (h.num_blocks == 0) return ax_is_empty_archive(h) && src_size >= sizeof(AetHeader);
-    if (h.block_size == 0) return false;
-    if ((uint64_t)h.num_blocks * (uint64_t)h.block_size < h.orig_size) return false;
-    uint64_t need = (uint64_t)sizeof(AetHeader)
-                  + (uint64_t)h.num_blocks * sizeof(BlockOffsets)
-                  + h.zlit_sz + h.zoff_sz + h.zlen_sz + h.zcmd_sz;
-    return need <= src_size;
+    if (src_size < sizeof(AetHeader)) return false;
+    if (!ax_version_ok(h.version)) return false;
+    if (h.num_blocks == 0) return ax_is_empty_archive(h);
+    if (!ax_block_size_ok(h.block_size)) return false;
+    if ((uint64_t)h.num_blocks * h.block_size < h.orig_size || (uint64_t)(h.num_blocks - 1) * h.block_size >= h.orig_size) return false;
+    uint64_t need = (uint64_t)sizeof(AetHeader) + (uint64_t)h.num_blocks * sizeof(BlockOffsets);
+    if (need > src_size) return false;
+    for (uint64_t z : {h.zlit_sz, h.zoff_sz, h.zlen_sz, h.zcmd_sz}) { if (z > src_size - need) return false; need += z; }
+    return true;
 }
 
+// Token stream bounds (2.6.4, FORMAT_ACEPX2.md): a decoder may refuse a token chunk above 16 MiB (no encoder writes one:
+// the release encoders write 512 KiB and never above 16 MiB) and a block's slice of a token stream above
+// 4 x block_size + 4 KiB (a block's offsets, lengths and commands are about 1.25 x the block at most). The streaming
+// decoder's memory then follows block_size, not the stream sizes an archive declares (a 33.5 KB archive took 2.1 GB).
+#define AX_TOK_CHUNK_MAX ((size_t)16 << 20)
+static inline bool ax_tok_slice_ok(uint64_t sz, uint64_t bs) { return sz <= 4 * bs + 4096; }
+// 2.6.6 (J3-K of the 2.6.6 gates): block b's slices start where block b-1's end, block 0's at 0 - every encoder writes
+// the running sums (encode_file). Until 2.6.5 a damaged offset (one entry zeroed) made a block decode another block's
+// slices: success with wrong bytes on decompress / mt / stream / CLI --out -. AX_BOFFS_CONTIG_NO_CHECK: negative control
+// of verify/repro/boffs_contig only. Region and ranges check the span and its two neighbours (ax_span_ok).
+static inline bool ax_bo_next(const BlockOffsets& o, uint64_t ex[4]) {
+#ifndef AX_BOFFS_CONTIG_NO_CHECK
+    if (o.lit_off != ex[0] || o.off_off != ex[1] || o.len_off != ex[2] || o.cmd_off != ex[3]) return false;
+#endif
+    ex[0] = o.lit_off + o.lit_sz; ex[1] = o.off_off + o.off_sz; ex[2] = o.len_off + o.len_sz; ex[3] = o.cmd_off + o.cmd_sz;
+    return true;
+}
 static bool ax_boffs_ok(const BlockOffsets* b, uint64_t nb,
-                        uint64_t ls, uint64_t os, uint64_t ns, uint64_t cs) {
+                        uint64_t ls, uint64_t os, uint64_t ns, uint64_t cs, uint64_t bs) {
+    uint64_t ex[4] = {0, 0, 0, 0};
     for (uint64_t i = 0; i < nb; i++) {
         const BlockOffsets& o = b[i];
+        if (!ax_tok_slice_ok(o.off_sz, bs) || !ax_tok_slice_ok(o.len_sz, bs) || !ax_tok_slice_ok(o.cmd_sz, bs)) return false;
         if (o.lit_off > ls || o.lit_sz > ls - o.lit_off) return false;
         if (o.off_off > os || o.off_sz > os - o.off_off) return false;
         if (o.len_off > ns || o.len_sz > ns - o.len_off) return false;
         if (o.cmd_off > cs || o.cmd_sz > cs - o.cmd_off) return false;
+        if (!ax_bo_next(o, ex)) return false;   // after the bounds: the sums cannot wrap
     }
     return true;
 }
@@ -1053,15 +1139,15 @@ static inline void ax_block_out(uint8_t* dst, size_t bstart, size_t bsize, const
                                 const uint8_t* off, const uint8_t* len, const uint8_t* cmd, std::vector<uint8_t>& nbuf, bool ntok) {
 #ifdef ACEAPEX_ENV_TUNING
     if (g_ax_out_sink) { if (nbuf.size() < bsize + 64) nbuf.resize(bsize + 64);
-        decompress_streams(nbuf.data(), bsize, lit, bo.lit_sz, off + bo.off_off, bo.off_sz, len + bo.len_off, bo.len_sz, cmd + bo.cmd_off, bo.cmd_sz);
+        if (!decompress_streams(nbuf.data(), bsize, lit, bo.lit_sz, off + bo.off_off, bo.off_sz, len + bo.len_off, bo.len_sz, cmd + bo.cmd_off, bo.cmd_sz)) g_dec_err = 1;
         g_ax_out_sink(g_ax_out_ctx, bstart, nbuf.data(), bsize); return; }
 #endif
     if (ntok && (double)bo.lit_sz >= ax_nt().lit * (double)bsize) {
         if (nbuf.size() < bsize + 64) nbuf.resize(bsize + 64);
-        decompress_streams(nbuf.data(), bsize, lit, bo.lit_sz, off + bo.off_off, bo.off_sz, len + bo.len_off, bo.len_sz, cmd + bo.cmd_off, bo.cmd_sz);
+        if (!decompress_streams(nbuf.data(), bsize, lit, bo.lit_sz, off + bo.off_off, bo.off_sz, len + bo.len_off, bo.len_sz, cmd + bo.cmd_off, bo.cmd_sz)) g_dec_err = 1;
         ax_nt_copy(dst + bstart, nbuf.data(), bsize);
-    } else
-        decompress_streams(dst + bstart, bsize, lit, bo.lit_sz, off + bo.off_off, bo.off_sz, len + bo.len_off, bo.len_sz, cmd + bo.cmd_off, bo.cmd_sz);
+    } else if (!decompress_streams(dst + bstart, bsize, lit, bo.lit_sz, off + bo.off_off, bo.off_sz, len + bo.len_off, bo.len_sz, cmd + bo.cmd_off, bo.cmd_sz))
+        g_dec_err = 1;
 }
 
 static void* dec_worker(void* arg) {
@@ -1093,19 +1179,19 @@ static void* dec_worker(void* arg) {
                 a->len + bo.len_off, bo.len_sz,
                 a->cmd + bo.cmd_off, bo.cmd_sz, b);
 #endif
-            decompress_streams(
+            if (!decompress_streams(
                 a->dst + bstart, bsize,
                 a->lit + bo.lit_off, bo.lit_sz,
                 a->off + bo.off_off, bo.off_sz,
                 a->len + bo.len_off, bo.len_sz,
-                a->cmd + bo.cmd_off, bo.cmd_sz);
+                a->cmd + bo.cmd_off, bo.cmd_sz)) g_dec_err = 1;
         }
     }
     return nullptr;
 }
  
 static size_t compute_block_size(size_t src_size, int threads) {
-    { const char* _e=ax_getenv("ACEAPEX_BS"); if(_e){ size_t _v=strtoull(_e,0,10); if(_v>=4096) return _v; } }
+    { const char* _e=ax_getenv("ACEAPEX_BS"); if(_e){ size_t _v=strtoull(_e,0,10); if(_v>=4096 && _v<=(size_t)ACEAPEX_MAX_BLOCK) return _v; } }   // never above the decoders' bound (2.6.4)
     const size_t MIN_BS = 256*1024, MAX_BS = 1*1024*1024;
     if (threads < 1) threads = 1;
     size_t want_blocks = (size_t)threads * 4;
@@ -1161,6 +1247,7 @@ static bool encode_file(const uint8_t* src, size_t src_size, int threads, int le
             free(results[b].lit_buf); free(results[b].off_buf); free(results[b].len_buf); free(results[b].cmd_buf); }
         if(htabs) for(int i=0;i<threads;i++) if(htabs[i]) {
             free(htabs[i]->pos); free(htabs[i]->epoch); free(htabs[i]->chain); free(htabs[i]); }
+        if(wargs) for(int i=0;i<threads;i++) ax_scratch_free(wargs[i].scratch);
         free(htabs); free(results); free(wargs); };
     auto fail=[&](){ release(); free(raw_lit); free(raw_off); free(raw_len); free(raw_cmd);
         raw_lit=raw_off=raw_len=raw_cmd=nullptr; return false; };
@@ -1194,7 +1281,8 @@ static bool encode_file(const uint8_t* src, size_t src_size, int threads, int le
     pool.next_block.store(0);
     wargs=(WorkerArgs*)calloc(threads,sizeof(WorkerArgs));
     if(!wargs) return fail();
-    for(int i=0;i<threads;i++) { wargs[i].thread_id=i; wargs[i].htab=htabs[i]; wargs[i].pool=&pool; }
+    for(int i=0;i<threads;i++) { wargs[i].thread_id=i; wargs[i].htab=htabs[i]; wargs[i].pool=&pool;
+        if(!ax_scratch_init(wargs[i].scratch, g_block_size)) return fail(); }
     { AxThreads pts(threads>1 ? (size_t)threads-1 : 0);
       for(int i=1;i<threads;i++) pts.spawn((size_t)i-1,worker_func,&wargs[i]);   // worker 0 is the caller
       ax_guard(worker_func,&wargs[0]); }
@@ -1235,6 +1323,7 @@ static bool encode_file(const uint8_t* src, size_t src_size, int threads, int le
 // the output and the call reported success (region on a legacy archive, 21.09).
 // 2.6.3: ZSTD_decompress allocates its context; out of memory is not a corrupt frame (ax_nomem: ACEAPEX_ERR_MEMORY)
 static inline bool zdec_ok(void* dst,size_t raw,const void* src,size_t csz){
+    if(!ax_zframes_ok(src,csz)) return false;   // 2.6.5: a legacy or skippable frame is a corrupt archive (ax_zframe.h)
     size_t r=ZSTD_decompress(dst,raw,src,csz);
     if(ZSTD_isError(r)&&ZSTD_getErrorCode(r)==ZSTD_error_memory_allocation) ax_nomem();
     return !ZSTD_isError(r)&&r==raw; }
@@ -1314,7 +1403,7 @@ static bool ax_fse_check(const uint8_t* z, size_t zsz, size_t* orig) {
     if (zsz < 8) { *orig = 0; return true; }
     size_t S = fse_stream_size(z), CH = fse_stream_chunk(z);
     uint64_t h; memcpy(&h, z, 8); if (h >> 63) return false;
-    if (!CH) return false;
+    if (!CH || CH > AX_TOK_CHUNK_MAX) return false;                 // 2.6.4: token chunks of at most 16 MiB
     size_t nc = (S + CH - 1) / CH;
     if (nc > (zsz - 8) / 8) return false;
     uint64_t sum = 8 + (uint64_t)nc * 8;
@@ -1463,6 +1552,12 @@ __attribute__((aligned(64))) static void dna_decompress(const uint8_t* src, size
     if(src_sz<20){ g_dec_err=1; return; }
     uint32_t h[5]; memcpy(h,src,20);
     if((uint64_t)20+h[1]+h[2]+h[3]+h[4]>src_sz || h[0]>n){ g_dec_err=1; return; }
+    // 2.6.6 (J3-K of the 2.6.6 gates): exceptions need both their frames (FORMAT_ACEPX2 3.3: h3 = h4 = 0 only when nexc = 0;
+    // the GPU plan already refused it). Until 2.6.5 nexc > 0 with h3 or h4 = 0 left gap / val unwritten: exception positions
+    // and bytes came from uninitialized heap. AX_DNA_EXC_NO_CHECK: negative control of verify/repro/dna_exc only.
+#ifndef AX_DNA_EXC_NO_CHECK
+    if(h[0] && (!h[3] || !h[4])){ g_dec_err=1; return; }
+#endif
     size_t nexc=h[0], np=(n+3)/4, nc=(n+7)/8;
     const uint8_t* p=src+20;
     uint8_t* seq=(uint8_t*)malloc(np?np:1);
@@ -1704,7 +1799,8 @@ static int ax_lit_chunks(const uint8_t* src, size_t src_sz, size_t& orig_sz, siz
     const bool chunked=(h & (uint64_t(1)<<61))!=0, tagged=(h & (uint64_t(1)<<60))!=0;
     if((h>>63) || (tagged && !chunked)){ orig_sz=0; return -1; }
     orig_sz=h & ~((uint64_t(1)<<62)|(uint64_t(1)<<61)|(uint64_t(1)<<60));
-    if(!(h & (uint64_t(1)<<62))) return 0;
+    if(!(h & (uint64_t(1)<<62))) {   // legacy layout = a token-stream layout: its chunk table checked against the stream (2.6.4)
+        size_t S=0; if(!ax_fse_check(src,src_sz,&S) || S!=orig_sz){ orig_sz=0; return -1; } return 0; }
     const long long nwc=lit_table_check(src,src_sz,chunked,orig_sz,csz);
     if(nwc<0 || nwc>INT32_MAX){ orig_sz=0; return -1; }
     const int NW=(int)nwc;
@@ -1764,13 +1860,15 @@ static uint8_t* lit_decompress(const uint8_t* src, size_t src_sz, size_t& orig_s
 // the requested span are left zero and are never read by the block decoder.
 static uint8_t* fse_range(const uint8_t* src, size_t orig_sz, size_t from, size_t to,
                           size_t* base_off=nullptr) {
-    const size_t CHUNK=fse_stream_chunk(src);
-    const AxU64s cs{src+8};
-    size_t nc=(orig_sz+CHUNK-1)/CHUNK;
     // Пустой диапазон: поток len не нужен 29% регионов (7478 блоков chr1 из 15 499
     // имеют len_sz=0, медиана 1 байт при таблице 16 байт на блок). Вызов ради нуля
     // байт стоит ~12 us по закону амплификации.
-    if(to<=from){ if(base_off) *base_off=0; uint8_t* e=(uint8_t*)calloc(1,1); if(!e) ax_nomem(); return e; }
+    if(to<=from){ if(base_off) *base_off=from; uint8_t* e=(uint8_t*)calloc(1,1); if(!e) ax_nomem(); return e; }   // base = from: an empty slice at 'from' points into the buffer (2.6.4)
+    // the stream header is read only for a non-empty slice: an empty stream (0 bytes, the last one of the archive) has
+    // none, and its 8 "header" bytes were read past the archive (2.6.4, ASan on cpp_alloc)
+    const size_t CHUNK=fse_stream_chunk(src);
+    const AxU64s cs{src+8};
+    size_t nc=(orig_sz+CHUNK-1)/CHUNK;
     size_t c0=from/CHUNK, c1=(to?to-1:0)/CHUNK;
     if(c1>=nc) c1=nc?nc-1:0;
     size_t win_lo=c0*CHUNK, win_hi=std::min(orig_sz,(c1+1)*CHUNK);
@@ -1797,15 +1895,19 @@ static uint8_t* fse_range(const uint8_t* src, size_t orig_sz, size_t from, size_
 // Литеральный поток: новая схема — чанки LIT_CHUNK, старая — NW равных долей.
 static uint8_t* lit_range(const uint8_t* src, size_t src_sz, size_t& orig_sz,
                           size_t from, size_t to, size_t* base_off=nullptr) {
-    if(!src||src_sz<8){orig_sz=0; uint8_t* e=(uint8_t*)malloc(1); if(!e) ax_nomem(); return e;}
+    if(!src||src_sz<8){orig_sz=0; if(base_off) *base_off=from; uint8_t* e=(uint8_t*)malloc(1); if(!e) ax_nomem(); return e;}
     uint64_t h; memcpy(&h,src,8);
     const bool chunked=(h&(uint64_t(1)<<61))!=0;
     const bool tagged=(h&(uint64_t(1)<<60))!=0;
     if((h>>63) || (tagged && !chunked)){ orig_sz=0; return nullptr; }   // spec 3.2 reserved combinations
     orig_sz=h&~((uint64_t(1)<<62)|(uint64_t(1)<<61)|(uint64_t(1)<<60));
-    if(!(h&(uint64_t(1)<<62))) return fse_range(src,orig_sz,from,to);
+    if(!(h&(uint64_t(1)<<62))) {   // legacy layout: table checked against the stream as in ax_lit_chunks (2.6.4)
+        size_t S=0; if(!ax_fse_check(src,src_sz,&S) || S!=orig_sz){ orig_sz=0; return nullptr; }
+        return fse_range(src,orig_sz,from,to,base_off); }
     size_t csz=0; const long long nwc=lit_table_check(src,src_sz,chunked,orig_sz,csz);
     if(nwc<0 || nwc>INT32_MAX){ orig_sz=0; return nullptr; }
+    // an empty slice, or a stream of no bytes (4-part layout with orig 0: csz = 0, the divisions below were by zero)
+    if(to<=from || !csz){ if(base_off) *base_off=from; uint8_t* e=(uint8_t*)calloc(1,1); if(!e) ax_nomem(); return e; }
     const int NW=(int)nwc;
     const AxU64s zsz{src+(chunked?16:8)};
     const uint8_t* p=src+(chunked?16:8)+(size_t)NW*8;
@@ -2247,6 +2349,15 @@ static int do_decompress(const char* in_path, const char* out_path, int threads)
         if (off_sz > cap || len_sz > cap || cmd_sz > cap) {
             fprintf(stderr,"Corrupt archive (stream size)\n");
             free(zlit);free(zoff);free(zlen);free(zcmd); return 1; }
+        // the literal stream decodes to at most the original (as the API, 2.6.4; until 2.6.3 the CLI allocated what the
+        // literal header declared)
+        if (ax_lit_decoded_size(zlit,hdr.zlit_sz) > hdr.orig_size) {
+            fprintf(stderr,"Corrupt archive (literal stream size)\n");
+            free(zlit);free(zoff);free(zlen);free(zcmd); return 1; }
+        // the block slices before the streams are allocated (2.6.4; checked again after decoding)
+        if (!ax_boffs_ok(boffs.data(), nb, ax_lit_decoded_size(zlit,hdr.zlit_sz), off_sz, len_sz, cmd_sz, hdr.block_size)) {
+            fprintf(stderr,"Corrupt archive (block offsets)\n");
+            free(zlit);free(zoff);free(zlen);free(zcmd); return 1; }
     }
  
     double dec_time=now_sec();
@@ -2291,7 +2402,7 @@ static int do_decompress(const char* in_path, const char* out_path, int threads)
     }
     if(!dst){free(lit);free(off);free(len);free(cmd);return 1;}
     // Last barrier: every block's slice must lie inside its decoded stream.
-    if (!ax_boffs_ok(boffs.data(), nb, lit_sz, off_sz, len_sz, cmd_sz)) {
+    if (!ax_boffs_ok(boffs.data(), nb, lit_sz, off_sz, len_sz, cmd_sz, hdr.block_size)) {
         fprintf(stderr,"Corrupt archive (block offsets)\n");
         free(lit);free(off);free(len);free(cmd);free(dst); return 1; }
     // ACEAPEX_DUMP=1: write streams.bin (header, block table, decoded lit/off/len/cmd) for
@@ -2468,11 +2579,23 @@ static int ax_fai_build(const char* arc, std::vector<AxFai>& out) {
     const int64_t n = aceapex_decompress_stream(ax_cli_pread, &fd, [](void* c, const void* b, size_t m) -> int { ax_fai_feed(*((Ctx*)c)->B, (const uint8_t*)b, m); return 0; }, &cx, 0, ACEAPEX_STREAM_VERIFY);
     if (n < 0) {                                              // not streamable (AXLINE01, pre-2.1 literals): whole decode
         struct stat st; fstat(fd, &st); std::vector<uint8_t> z((size_t)st.st_size); if (ax_pread(fd, z.data(), z.size(), 0) != (ssize_t)z.size()) { close(fd); return 1; }
-        AetHeader h; memcpy(&h, z.data(), sizeof h); uint64_t orig = h.orig_size; if (!memcmp(z.data(), "AXLINE01", 8)) memcpy(&orig, z.data() + 8, 8);
-        std::vector<uint8_t> o(orig + 64); if (aceapex_decompress_mt(z.data(), z.size(), o.data(), o.size(), 0) != (int64_t)orig) { close(fd); return 1; }
+        if (z.size() < sizeof(AetHeader)) { close(fd); return 1; }
+        AetHeader h; memcpy(&h, z.data(), sizeof h); uint64_t orig = h.orig_size; const bool lm = !memcmp(z.data(), "AXLINE01", 8); if (lm) memcpy(&orig, z.data() + 8, 8);
+        // 2.6.4: the header is checked before orig_size sizes the buffer, and a failed allocation is an error, not std::terminate
+        if (!lm && !ax_header_ok(h, z.size())) { close(fd); return 1; }
+        if (!lm && h.num_blocks) {   // and the stream tables (token chunks, sizes) before orig_size sizes the buffer (2.6.4)
+            const uint8_t* zl = z.data() + sizeof(AetHeader) + (size_t)h.num_blocks * sizeof(BlockOffsets);
+            const uint8_t *zo = zl + h.zlit_sz, *zn = zo + h.zoff_sz, *zc = zn + h.zlen_sz; size_t a = 0, b = 0, c = 0;
+            const uint64_t cap = orig * 4 + ((uint64_t)1 << 20);
+            if (!ax_fse_check(zo, h.zoff_sz, &a) || !ax_fse_check(zn, h.zlen_sz, &b) || !ax_fse_check(zc, h.zcmd_sz, &c) ||
+                a > cap || b > cap || c > cap || ax_lit_decoded_size(zl, h.zlit_sz) > orig) { close(fd); return 1; } }
+        if (orig > (uint64_t)SIZE_MAX - 64) { close(fd); return 1; }
+        std::vector<uint8_t> o; try { o.resize((size_t)orig + 64); } catch (const std::bad_alloc&) { close(fd); return 1; }
+        if (aceapex_decompress_mt(z.data(), z.size(), o.data(), o.size(), 0) != (int64_t)orig) { close(fd); return 1; }
         B = AxFaiBuild(); ax_fai_feed(B, o.data(), orig); }
     close(fd);
     if (B.bad) { fprintf(stderr, "[faidx] lines of different lengths inside a record (or CR): no index, as samtools\n"); return 1; }
+    for (AxFai& f : B.v) if (f.len && !f.lb) { f.lb = f.len; f.lw = f.len; }   // one line without a newline at the end (lb 0 divided by zero, 2.6.4)
     out = B.v; std::string fp = std::string(arc) + ".fai"; FILE* f = fopen(fp.c_str(), "w"); if (!f) return 1;
     for (auto& x : out) fprintf(f, "%s\t%llu\t%llu\t%llu\t%llu\n", x.name.c_str(), (unsigned long long)x.len, (unsigned long long)x.off, (unsigned long long)x.lb, (unsigned long long)x.lw);
     fclose(f); return 0;
@@ -2487,7 +2610,11 @@ static int do_faidx(int argc, char** argv) {
     if (W <= 0) W = 60;
     std::vector<AxFai> fai; std::string fp = std::string(arc) + ".fai";
     if (FILE* f = build_only ? nullptr : fopen(fp.c_str(), "r")) { char nm[4096]; unsigned long long a, b, c, d;
-        while (fscanf(f, "%4095s %llu %llu %llu %llu", nm, &a, &b, &c, &d) == 5) fai.push_back({nm, a, b, c, d}); fclose(f); }
+        while (fscanf(f, "%4095s %llu %llu %llu %llu", nm, &a, &b, &c, &d) == 5) {
+            // 2.6.4: a row with bases needs line bases > 0 and line bytes >= line bases (lb = 0 divided by zero below)
+            if (a && (!c || d < c)) { fprintf(stderr, "[faidx] bad .fai row for %s (line bases %llu, line bytes %llu)\n", nm, c, d); fclose(f); return 1; }
+            fai.push_back({nm, a, b, c, d}); }
+        fclose(f); }
     else if (ax_fai_build(arc, fai)) { fprintf(stderr, "[faidx] cannot index %s\n", arc); return 1; }
     if (build_only) return 0;
     int fd = open(arc, O_RDONLY); if (fd < 0) { fprintf(stderr, "Cannot open: %s\n", arc); return 1; }
@@ -2508,7 +2635,11 @@ static int do_faidx(int argc, char** argv) {
         if (e > f.len) { if (range && e != UINT64_MAX) fprintf(stderr, "[faidx] Truncated sequence: %s\n", r.c_str()); e = f.len; }
         if (s > e) { if (range) fprintf(stderr, "[faidx] Zero length sequence: %s\n", r.c_str()); continue; }
         auto bo = [&](uint64_t x) { return f.off + x / f.lb * f.lw + x % f.lb; };       // 0-based base -> byte
-        const uint64_t lo = bo(s - 1), hi = bo(e - 1) + 1; buf.resize(hi - lo + 64);
+        const uint64_t lo = bo(s - 1), hi = bo(e - 1) + 1;
+        // 2.6.4: the bytes asked for lie inside the archive's original before the buffer is sized from a .fai row
+        uint64_t orig = 0; if (zn >= 20) memcpy(&orig, z + (memcmp(z, "AXLINE01", 8) ? 12 : 8), 8);   // orig_size: offset 12 in ACEPX2 v2/v3, 8 in AXLINE01
+        if (lo >= hi || hi > orig) { fprintf(stderr, "[faidx] region outside the archive for %s\n", r.c_str()); rc = 1; continue; }
+        buf.resize((size_t)(hi - lo) + 64);
         const int64_t got = aceapex_decompress_region(z, zn, buf.data(), buf.size(), lo, hi - lo);
         if (got != (int64_t)(hi - lo)) { fprintf(stderr, "[faidx] region decode failed (%lld) for %s\n", (long long)got, r.c_str()); rc = 1; continue; }
         // bases without line ends, then cut at W: runs copied whole (a char at a time was ~1/16 of a region read)
