@@ -116,8 +116,7 @@ namespace misa77
                         uint64_t batch = uint64_t(cp_end - cp);
                         batch = std::min(batch, uint64_t(src_end - lp) / dec_literal_copy);
                         batch = std::min(batch, uint64_t(src_end - op) / offset_load);
-                        batch = std::min(
-                            batch, out < out_lim ? uint64_t(out_lim - out) / max_small_out : 0);
+                        batch = std::min(batch, out < out_lim ? uint64_t(out_lim - out) / max_small_out : 0);
                         // No distance yet (`dis = 0`): the exact step rejects repeat matches until
                         // then, so the batch never has to.
                         if (v + min_dis == 0)
@@ -139,10 +138,9 @@ namespace misa77
                             {
                                 const uint64_t lit = T.full_lit[c];
                                 const uint64_t len = T.full_len[c];
-                                const uint64_t lit_read =
-                                    (lit + vector_width - 1) & ~(vector_width - 1);
-                                if (lit + len > uint64_t(out_lim - out) or
-                                    lit_read > uint64_t(src_end - lp)) [[unlikely]]
+                                const uint64_t lit_read = (lit + vector_width - 1) & ~(vector_width - 1);
+                                if (lit + len > uint64_t(out_lim - out) or lit_read > uint64_t(src_end - lp))
+                                    [[unlikely]]
                                     return 0;
 
                                 for (uint64_t i = 0; i < lit; i += vector_width)
@@ -242,10 +240,8 @@ namespace misa77
     // Returns number of bytes written to `dst`, and 0 on failure.
     // `isa_lib` is ISA-dependent.
     template <class isa_lib>
-    uint64_t heavy_safe_dimpl(const uint8_t* __restrict src,
-                              uint64_t src_size,
-                              uint8_t* __restrict dst,
-                              uint64_t dst_cap)
+    uint64_t
+    heavy_safe_dimpl(const uint8_t* __restrict src, uint64_t src_size, uint8_t* __restrict dst, uint64_t dst_cap)
     {
         using namespace heavy;
 
@@ -278,9 +274,7 @@ namespace misa77
         using namespace heavy_safe_detail;
 
         if (flags == flags_s)
-            return heavy_safe_actual_dimpl<isa_lib, tables_s>(
-                src + header_size, src + src_size, original_size, dst);
-        return heavy_safe_actual_dimpl<isa_lib, tables_a>(
-            src + header_size, src + src_size, original_size, dst);
+            return heavy_safe_actual_dimpl<isa_lib, tables_s>(src + header_size, src + src_size, original_size, dst);
+        return heavy_safe_actual_dimpl<isa_lib, tables_a>(src + header_size, src + src_size, original_size, dst);
     }
 } // namespace misa77

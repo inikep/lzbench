@@ -51,8 +51,7 @@ namespace misa77::heavy
             }
         }
     };
-    static_assert(offsetof(kernel_tables, full_lit) == 2048 and
-                  offsetof(kernel_tables, full_len) == 3072);
+    static_assert(offsetof(kernel_tables, full_lit) == 2048 and offsetof(kernel_tables, full_len) == 3072);
 
     inline constexpr kernel_tables kernel_tables_a{tables_a};
     inline constexpr kernel_tables kernel_tables_s{tables_s};
@@ -66,8 +65,8 @@ namespace misa77::heavy
             if (T.nb[c] & big_flag)
             {
                 // no offset bytes; literals or a match, not both; copied 32 bytes at a time
-                if (ob != 0 or (T.full_lit[c] != 0 and T.full_len[c] != 0) or
-                    T.full_lit[c] % vector_width != 0 or T.full_len[c] % vector_width != 0)
+                if (ob != 0 or (T.full_lit[c] != 0 and T.full_len[c] != 0) or T.full_lit[c] % vector_width != 0 or
+                    T.full_len[c] % vector_width != 0)
                     return false;
             }
             // a new distance always comes with a match

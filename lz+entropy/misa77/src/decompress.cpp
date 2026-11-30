@@ -51,10 +51,7 @@ namespace misa77
     // Resolves the best decode path once per call, depending on the ISA.
     // If the stream in `src` doesn't correspond to a valid misa77 stream, the function terminates
     // gracefully (no UB).
-    uint64_t decompress(const uint8_t* __restrict src,
-                        uint64_t src_size,
-                        uint8_t* __restrict dst,
-                        uint64_t dst_cap)
+    uint64_t decompress(const uint8_t* __restrict src, uint64_t src_size, uint8_t* __restrict dst, uint64_t dst_cap)
     {
         // no valid stream is shorter than 8 bytes (smallest is an empty file's bare header).
         if (src_size < 8)
@@ -62,10 +59,11 @@ namespace misa77
 
 #if defined(__x86_64__)
         // the entropy format's AVX2 kernels also need BMI1, BMI2 and LZCNT
+        // (we cache has_lzcnt() as it runs CPUID, which is slow and traps in a VM)
+        static const bool entropy_avx2 =
+            __builtin_cpu_supports("bmi") and __builtin_cpu_supports("bmi2") and has_lzcnt();
         const bool entropy = (src[7] & format_mask) == format_entropy;
-        if (__builtin_cpu_supports("avx2") and
-            (not entropy or (__builtin_cpu_supports("bmi") and __builtin_cpu_supports("bmi2") and
-                             has_lzcnt())))
+        if (__builtin_cpu_supports("avx2") and (not entropy or entropy_avx2))
             return decompress_avx2(src, src_size, dst, dst_cap);
         return decompress_sse2(src, src_size, dst, dst_cap);
 #elif defined(__aarch64__)

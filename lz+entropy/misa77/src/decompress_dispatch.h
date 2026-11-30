@@ -14,20 +14,12 @@ namespace misa77
     // compiled with that ISA's flags (target_avx2.cpp with -mavx2, target_sse2.cpp /
     // target_portable.cpp at baseline, target_neon.cpp at armv8-a), and selected at runtime
     // by decompress() (see decompress.cpp).
-    uint64_t decompress_avx2(const uint8_t* __restrict src,
-                             uint64_t src_size,
-                             uint8_t* __restrict dst,
-                             uint64_t dst_cap);
-    uint64_t decompress_sse2(const uint8_t* __restrict src,
-                             uint64_t src_size,
-                             uint8_t* __restrict dst,
-                             uint64_t dst_cap);
-    uint64_t decompress_neon(const uint8_t* __restrict src,
-                             uint64_t src_size,
-                             uint8_t* __restrict dst,
-                             uint64_t dst_cap);
-    uint64_t decompress_portable(const uint8_t* __restrict src,
-                                 uint64_t src_size,
-                                 uint8_t* __restrict dst,
-                                 uint64_t dst_cap);
+    uint64_t
+    decompress_avx2(const uint8_t* __restrict src, uint64_t src_size, uint8_t* __restrict dst, uint64_t dst_cap);
+    uint64_t
+    decompress_sse2(const uint8_t* __restrict src, uint64_t src_size, uint8_t* __restrict dst, uint64_t dst_cap);
+    uint64_t
+    decompress_neon(const uint8_t* __restrict src, uint64_t src_size, uint8_t* __restrict dst, uint64_t dst_cap);
+    uint64_t
+    decompress_portable(const uint8_t* __restrict src, uint64_t src_size, uint8_t* __restrict dst, uint64_t dst_cap);
 } // namespace misa77

@@ -8,14 +8,13 @@
 
 // Library version
 #define MISA77_VERSION_MAJOR 0
-#define MISA77_VERSION_MINOR 8
+#define MISA77_VERSION_MINOR 9
 #define MISA77_VERSION_PATCH 0
-#define MISA77_VERSION_NUMBER                                                                      \
-    (MISA77_VERSION_MAJOR * 10000 + MISA77_VERSION_MINOR * 100 + MISA77_VERSION_PATCH)
+#define MISA77_VERSION_NUMBER (MISA77_VERSION_MAJOR * 10000 + MISA77_VERSION_MINOR * 100 + MISA77_VERSION_PATCH)
 #define MISA77_STR_HELPER(x) #x
 #define MISA77_STR(x) MISA77_STR_HELPER(x)
-#define MISA77_VERSION_STR                                                                         \
-    MISA77_STR(MISA77_VERSION_MAJOR)                                                               \
+#define MISA77_VERSION_STR                                                                                             \
+    MISA77_STR(MISA77_VERSION_MAJOR)                                                                                   \
     "." MISA77_STR(MISA77_VERSION_MINOR) "." MISA77_STR(MISA77_VERSION_PATCH)
 
 namespace misa77
@@ -27,16 +26,21 @@ namespace misa77
     class config
     {
     public:
-        // Only integers in [min_level, max_level] are valid levels
-        static constexpr int8_t min_level = -1;
-        static constexpr int8_t max_level = 5;
-        static constexpr int8_t default_level = 1;
-        static_assert(min_level <= default_level and default_level <= max_level);
+        // Only integers in [min_lz_level, max_lz_level] or [min_elz_level, max_elz_level] are valid levels
 
-        // Light levels in [min_level, heavy_lb), heavy levels in [heavy_lb, entropy_lb), entropy
-        // levels in [entropy_lb, max_level]
-        static constexpr int8_t heavy_lb = 4;
-        static constexpr int8_t entropy_lb = 5;
+        // Pure LZ levels in [min_lz_level, max_lz_level]
+        static constexpr int8_t min_lz_level = 1, max_lz_level = 6;
+
+        // LZ + Entropy levels in [min_elz_level, max_elz_level]
+        static constexpr int8_t min_elz_level = 11, max_elz_level = 13;
+
+        static constexpr int8_t default_level = 3;
+        static_assert(min_lz_level <= default_level and default_level <= max_lz_level);
+
+        static constexpr bool valid_level(int l)
+        {
+            return (min_lz_level <= l and l <= max_lz_level) or (min_elz_level <= l and l <= max_elz_level);
+        }
 
         int8_t level;
         config() : level(default_level) {}
@@ -46,15 +50,15 @@ namespace misa77
     // Upper-bound on compressed size (in bytes) for any input of size `src_size` bytes.
     // Use to size destination buffer. The bound depends on the format `cfg.level` emits, so
     // pass the same `cfg` you will pass to `compress`.
+    // Returns 0 if `cfg.level` is not a valid level.
     // PRECONDITION: `src_size <= max_src_size`
     uint64_t compress_bound(uint64_t src_size, config cfg);
 
     // Returns number of bytes written to `dst`, and 0 on failure.
-    // `cfg.level` selects the compressor to be used. Levels below `config::heavy_lb` emit the
-    // light format, levels in [`config::heavy_lb`, `config::entropy_lb`) emit the heavy format,
-    // and levels at or above `config::entropy_lb` emit the entropy format.
-    // PRECONDITION: `src_size <= max_src_size` and
-    // `config::min_level <= cfg.level <= config::max_level`
+    // `cfg.level` selects the compressor to be used. It's a failure if it is not a valid level.
+    // Pure LZ levels emit the light format, except for `config::max_lz_level`, which emits the
+    // heavy format. LZ + Entropy levels emit the entropy format.
+    // PRECONDITION: `src_size <= max_src_size`
     uint64_t compress(const uint8_t* __restrict src,
                       uint64_t src_size,
                       uint8_t* __restrict dst,
@@ -77,8 +81,5 @@ namespace misa77
     // gracefully (no UB).
     // `src_size` must be the exact size of the compressed stream (what `compress` returned), and
     // not just the size of the buffer that holds it.
-    uint64_t decompress(const uint8_t* __restrict src,
-                        uint64_t src_size,
-                        uint8_t* __restrict dst,
-                        uint64_t dst_cap);
+    uint64_t decompress(const uint8_t* __restrict src, uint64_t src_size, uint8_t* __restrict dst, uint64_t dst_cap);
 } // namespace misa77

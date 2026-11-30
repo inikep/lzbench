@@ -65,8 +65,7 @@ namespace misa77
                 // Aligned by hand: an over-aligned request of this size goes to the kernel and
                 // back on every call with glibc, a plain one is reused.
                 constexpr uint64_t align = 64;
-                memory = ::operator new(table_size + cmd_size + lit_size + planes_size + off_size +
-                                            tmp_size + align,
+                memory = ::operator new(table_size + cmd_size + lit_size + planes_size + off_size + tmp_size + align,
                                         std::nothrow);
                 if (memory == nullptr)
                     return false;
@@ -144,11 +143,8 @@ namespace misa77
         // - Returns the smallest entry (= the largest distance, negated).
         // - PRECONDITION: `flags_ok` holds for both flag streams, and one byte is readable after
         //   every plane.
-        inline int64_t merge_offsets(const uint8_t* const* q,
-                                     uint64_t o1_cnt,
-                                     uint64_t o2_cnt,
-                                     uint64_t o3_cnt,
-                                     int32_t* off)
+        inline int64_t
+        merge_offsets(const uint8_t* const* q, uint64_t o1_cnt, uint64_t o2_cnt, uint64_t o3_cnt, int32_t* off)
         {
             const uint64_t wide_cnt = o2_cnt + o3_cnt;
             const uint64_t off_cnt = o1_cnt + wide_cnt;
@@ -185,8 +181,7 @@ namespace misa77
                      wide_cnt,
                      [&](uint64_t i, uint32_t bit)
                      {
-                         const uint32_t narrow = uint32_t(o2l[i - taken]) | uint32_t(o2h[i - taken])
-                                                                                << 8;
+                         const uint32_t narrow = uint32_t(o2l[i - taken]) | uint32_t(o2h[i - taken]) << 8;
                          wide[i] = narrow ^ ((narrow ^ three[taken]) & (0 - bit));
                          taken += bit;
                      });
@@ -240,8 +235,7 @@ namespace misa77
                     return false;
                 // Unchecked commands: each moves `out` by `<= max_cmd_out`, so every one of
                 // these starts at or before `out_end` and writes below `out_end + max_cmd_out`.
-                const uint64_t batch =
-                    std::min(uint64_t(cp_end - cp), uint64_t(out_end - out) / max_cmd_out + 1);
+                const uint64_t batch = std::min(uint64_t(cp_end - cp), uint64_t(out_end - out) / max_cmd_out + 1);
                 const uint8_t* const batch_end = cp + batch;
                 while (cp < batch_end)
                 {
@@ -334,11 +328,12 @@ namespace misa77
 
             const uint64_t wide_cnt = o2_cnt + o3_cnt;
             const uint64_t off_cnt = o1_cnt + wide_cnt;
+
             // If these fail, they also bound every scratch buffer by `len`. If they pass, bad
             // block.
             if (cmd_cnt < 1 or cmd_cnt > len or lit_cnt > len or off_cnt > cmd_cnt or
-                min_new_tok_match_len * off_cnt > len or mode > mode_sub_delta or
-                (coded >> stream_cnt) != 0) [[unlikely]]
+                min_new_tok_match_len * off_cnt > len or mode > mode_sub_delta or (coded >> stream_cnt) != 0)
+                [[unlikely]]
                 return nullptr;
 
             // block start and end
@@ -426,8 +421,8 @@ namespace misa77
                     };
 
                     // huffman failed for some reason
-                    if (not huffman_decoder::decode(
-                            buf, plain_size[s], p, stored_size[s], *S.table, kernel)) [[unlikely]]
+                    if (not huffman_decoder::decode(buf, plain_size[s], p, stored_size[s], *S.table, kernel))
+                        [[unlikely]]
                         return nullptr;
 
                     q[s] = buf;
@@ -439,8 +434,7 @@ namespace misa77
 
             // The offset byte count streams must correspond exactly to the split offset byte
             // streams.
-            if (not flags_ok(q[s_f1], off_cnt, wide_cnt) or not flags_ok(q[s_f2], wide_cnt, o3_cnt))
-                [[unlikely]]
+            if (not flags_ok(q[s_f1], off_cnt, wide_cnt) or not flags_ok(q[s_f2], wide_cnt, o3_cnt)) [[unlikely]]
                 return nullptr;
 
             // Every command of kind N has one corresponding offset
@@ -449,8 +443,7 @@ namespace misa77
 
             // The commands read literals 16 bytes at a time, up to `len` bytes in.
             // We move raw literals too close to the end of the source so we can safely over-read.
-            if (((coded >> s_lit) & 1) == 0 and
-                uint64_t(src_end - q[s_lit]) < len + dec_literal_copy)
+            if (((coded >> s_lit) & 1) == 0 and uint64_t(src_end - q[s_lit]) < len + dec_literal_copy)
             {
                 memcpy(S.lit, q[s_lit], lit_cnt);
                 q[s_lit] = S.lit;
@@ -458,8 +451,7 @@ namespace misa77
 
             // the latter is basically always true, but the kernel needs it at one specific place
             // where it subtracts something from addresses
-            const bool use_kernel =
-                isa_lib::has_entropy_kernel and reinterpret_cast<uintptr_t>(dst) >= kernel_min_addr;
+            const bool use_kernel = isa_lib::has_entropy_kernel and reinterpret_cast<uintptr_t>(dst) >= kernel_min_addr;
 
             // The largest distance to a match for tokens within this block, negated.
             // If we have farthest <= bs, no match of this block can start before `dst`, so we can
@@ -497,19 +489,17 @@ namespace misa77
                 // No match of this block can start before `dst` if none reaches further back than
                 // the block's start. variants: (a) whether block uses SUB or not (b) whether the
                 // kernel should test if every match is from >= dst
-                const uint64_t variant = ((mode & mode_sub) ? kernel_sub : 0) |
-                                         (uint64_t(-farthest) > bs ? kernel_check : 0);
+                const uint64_t variant =
+                    ((mode & mode_sub) ? kernel_sub : 0) | (uint64_t(-farthest) > bs ? kernel_check : 0);
                 ok = false;
                 if constexpr (isa_lib::has_entropy_kernel)
                     ok = isa_lib::entropy_kernel(&io, variant) != 0;
                 lit = io.lit, o = io.out, r0 = io.r0;
             }
             else if (mode & mode_sub)
-                ok = run_commands<isa_lib, true>(
-                    q[s_cmd], q[s_cmd] + cmd_cnt, S.off, lit, o, out_end, dst, r0);
+                ok = run_commands<isa_lib, true>(q[s_cmd], q[s_cmd] + cmd_cnt, S.off, lit, o, out_end, dst, r0);
             else
-                ok = run_commands<isa_lib, false>(
-                    q[s_cmd], q[s_cmd] + cmd_cnt, S.off, lit, o, out_end, dst, r0);
+                ok = run_commands<isa_lib, false>(q[s_cmd], q[s_cmd] + cmd_cnt, S.off, lit, o, out_end, dst, r0);
 
             // the commands must fill the block fully with the literals
             if (not ok or o != out_end or lit != q[s_lit] + lit_cnt) [[unlikely]]
@@ -540,10 +530,8 @@ namespace misa77
     // end.
     // `isa_lib` is ISA-dependent.
     template <class isa_lib>
-    uint64_t entropy_safe_dimpl(const uint8_t* __restrict src,
-                                uint64_t src_size,
-                                uint8_t* __restrict dst,
-                                uint64_t dst_cap)
+    uint64_t
+    entropy_safe_dimpl(const uint8_t* __restrict src, uint64_t src_size, uint8_t* __restrict dst, uint64_t dst_cap)
     {
         using namespace entropy;
         using namespace entropy_safe_detail;
@@ -592,8 +580,7 @@ namespace misa77
         while (out < body_end)
         {
             const uint64_t at = uint64_t(out - dst);
-            const uint64_t len =
-                std::min((at / block_size + 1) * block_size, original_size - suffix_size) - at;
+            const uint64_t len = std::min((at / block_size + 1) * block_size, original_size - suffix_size) - at;
 
             if (p >= pend) [[unlikely]]
                 return 0;
@@ -609,8 +596,7 @@ namespace misa77
             else
             {
                 // something went wrong
-                if (S.memory == nullptr and
-                    not S.allocate(std::min(block_size, original_size - raw_size))) [[unlikely]]
+                if (S.memory == nullptr and not S.allocate(std::min(block_size, original_size - raw_size))) [[unlikely]]
                     return 0;
                 p = decode_coded_block<isa_lib>(p, pend, src_end, out, len, dst, r0, S);
 

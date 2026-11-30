@@ -71,10 +71,8 @@ namespace misa77
     // Returns number of bytes written to `dst`, and 0 on failure.
     // `isa_lib` is ISA-dependent.
     template <class isa_lib>
-    uint64_t light_blitz_cimpl(const uint8_t* __restrict src,
-                               uint64_t src_size,
-                               uint8_t* __restrict dst,
-                               uint64_t dst_cap)
+    uint64_t
+    light_blitz_cimpl(const uint8_t* __restrict src, uint64_t src_size, uint8_t* __restrict dst, uint64_t dst_cap)
     {
         using namespace light;
         using namespace light_blitz_detail;
@@ -179,8 +177,7 @@ namespace misa77
                 if (fire)
                 {
                     // Prefer the one ending later between this position and the last remembered one
-                    if (cand_len != 0 and
-                        (match_len < min_match_len or cand_pos + cand_len >= pos + match_len))
+                    if (cand_len != 0 and (match_len < min_match_len or cand_pos + cand_len >= pos + match_len))
                     {
                         pos = cand_pos;
                         lst = cand_lst;
@@ -191,8 +188,7 @@ namespace misa77
                     // branch
                     accept = (match_len >= min_match_len);
                 }
-                else if (match_len >= min_match_len and
-                         (cand_len == 0 or pos + match_len >= cand_pos + cand_len))
+                else if (match_len >= min_match_len and (cand_len == 0 or pos + match_len >= cand_pos + cand_len))
                 {
                     // This position becomes the new candidate
                     cand_pos = pos;
@@ -207,8 +203,7 @@ namespace misa77
                 // hashtab_lag]` holds).
                 // Extending `pos` backwards here is safe because we're not looking into the
                 // hashtable.
-                while (pos > lit and lst > 0 and match_len < max_match_len and
-                       src[pos - 1] == src[lst - 1])
+                while (pos > lit and lst > 0 and match_len < max_match_len and src[pos - 1] == src[lst - 1])
                 {
                     --pos;
                     --lst;

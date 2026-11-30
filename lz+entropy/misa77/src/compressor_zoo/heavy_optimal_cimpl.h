@@ -92,8 +92,7 @@ namespace misa77
         static_assert(parse_shape_ok(codebook_a) and parse_shape_ok(codebook_s));
 
         // insert (v, c) into the ascending list (vals, codes) of size n
-        template <class V>
-        constexpr void insert(V* vals, uint8_t* codes, uint32_t& n, uint32_t v, uint8_t c)
+        template <class V> constexpr void insert(V* vals, uint8_t* codes, uint32_t& n, uint32_t v, uint8_t c)
         {
             uint32_t j = n++;
             while (j > 0 and vals[j - 1] > v)
@@ -343,9 +342,7 @@ namespace misa77
         // `T` and `B` must come from the same codebook.
         // PRECONDITION: `src_size > small_lim`
         template <class isa_lib, const decode_tables& T, const parse_book& B>
-        uint64_t heavy_optimal_actual_cimpl(const uint8_t* __restrict src,
-                                            uint64_t src_size,
-                                            uint8_t* __restrict dst)
+        uint64_t heavy_optimal_actual_cimpl(const uint8_t* __restrict src, uint64_t src_size, uint8_t* __restrict dst)
         {
             auto lcp_long = [&](const uint8_t* a, const uint8_t* b, uint64_t max_len) -> uint64_t
             {
@@ -470,8 +467,7 @@ namespace misa77
                         int64_t q[2 * window_cnt];
                         for (uint32_t k = 0; k < window_cnt; ++k)
                         {
-                            search[k] = B.has_window[k] and
-                                        win[k].carry < std::max<uint64_t>(limit, reuse_min);
+                            search[k] = B.has_window[k] and win[k].carry < std::max<uint64_t>(limit, reuse_min);
                             q[2 * k] = search[k] ? win[k].live.prev(r) : -1;
                             q[2 * k + 1] = search[k] ? win[k].live.next(r) : -1;
                         }
@@ -505,8 +501,7 @@ namespace misa77
                                 {
                                     // on equal length, take the closer one
                                     const uint32_t d = uint32_t(p - pos[j]);
-                                    if (len[j] > w.carry or
-                                        (len[j] == w.carry and len[j] > 0 and d < w.carry_dis))
+                                    if (len[j] > w.carry or (len[j] == w.carry and len[j] > 0 and d < w.carry_dis))
                                         w.carry = len[j], w.carry_dis = d;
                                 }
                             }
@@ -593,19 +588,16 @@ namespace misa77
                             // byte cheaper, so only the (lit, len) it lacks are worth relaxing.
                             uint32_t same = 0;
                             for (uint32_t v = w + 1; v < window_cnt; ++v)
-                                if (B.has_window[v] and win[v].dis[p] == d and
-                                    win[v].len[p] == win[w].len[p])
+                                if (B.has_window[v] and win[v].dis[p] == d and win[v].len[p] == win[w].len[p])
                                     same |= uint32_t(1) << v;
 
-                            const uint32_t extra = unit + token_cost +
-                                                   offset_bytes(window_kinds[w]) * unit +
+                            const uint32_t extra = unit + token_cost + offset_bytes(window_kinds[w]) * unit +
                                                    (d < near_dis ? near_cost : 0);
 
                             // for shift dominance
                             uint32_t prev_len = 0;
                             if (p > 0 and win[w].dis[p - 1] == d)
-                                prev_len =
-                                    std::min<uint32_t>(win[w].len[p - 1], uint32_t(room) + 1);
+                                prev_len = std::min<uint32_t>(win[w].len[p - 1], uint32_t(room) + 1);
                             const bool prev_cheaper = p > 0 and cost[p - 1] <= cp;
 
                             for (uint32_t j = 0; j < B.m_cnt[w] and B.m_len[w][j] <= ml; ++j)
@@ -616,8 +608,7 @@ namespace misa77
                                     if ((same >> v) & 1)
                                         mask &= ~B.lits[v][len];
                                 if (len + 1 <= prev_len)
-                                    mask &= ~(B.shifted[w][len] |
-                                              (prev_cheaper ? B.shifted0[w][len] : 0));
+                                    mask &= ~(B.shifted[w][len] | (prev_cheaper ? B.shifted0[w][len] : 0));
                                 if (mask == 0)
                                     continue;
 
@@ -633,9 +624,8 @@ namespace misa77
                                         best = c, best_lit = l;
                                 }
                                 if (best < cost_inf)
-                                    relax(p + len,
-                                          best + extra,
-                                          arrival::of(p - best_lit, B.code[w][best_lit][len], d));
+                                    relax(
+                                        p + len, best + extra, arrival::of(p - best_lit, B.code[w][best_lit][len], d));
                             }
                         }
 
@@ -644,9 +634,7 @@ namespace misa77
 
                         // Literal runs
                         for (uint32_t j = 0; j < B.l_cnt and B.l_lit[j] <= room; ++j)
-                            relax(p + B.l_lit[j],
-                                  base + B.l_lit[j] * unit,
-                                  arrival::of(p, B.l_code[j], 0));
+                            relax(p + B.l_lit[j], base + B.l_lit[j] * unit, arrival::of(p, B.l_code[j], 0));
 
                         // Repeats
                         if (r == 0 or not B.has_r)
@@ -667,14 +655,11 @@ namespace misa77
                         const uint32_t rep_base = base + (r < near_dis ? near_cost : 0);
 
                         // only lits whose first match byte matches can have a repeat
-                        const uint64_t room_lits =
-                            room > max_lit ? ~uint64_t(0) : (uint64_t(1) << room) - 1;
-                        for (uint64_t cand = ~miss & B.r_lits & room_lits; cand != 0;
-                             cand &= cand - 1)
+                        const uint64_t room_lits = room > max_lit ? ~uint64_t(0) : (uint64_t(1) << room) - 1;
+                        for (uint64_t cand = ~miss & B.r_lits & room_lits; cand != 0; cand &= cand - 1)
                         {
                             const uint32_t l = uint32_t(__builtin_ctzll(cand));
-                            const uint64_t run =
-                                (miss >> l) ? uint64_t(__builtin_ctzll(miss >> l)) : 48 - l;
+                            const uint64_t run = (miss >> l) ? uint64_t(__builtin_ctzll(miss >> l)) : 48 - l;
                             const uint64_t ml = std::min<uint64_t>(run, room - l);
                             const uint32_t c = rep_base + l * unit;
 
@@ -685,17 +670,13 @@ namespace misa77
 
                             for (uint32_t j = 0; j < B.r_cnt[l] and B.r_len[l][j] <= ml; ++j)
                                 if (((dom >> B.r_len[l][j]) & 1) == 0)
-                                    relax(p + l + B.r_len[l][j],
-                                          c,
-                                          arrival::of(p, B.r_code[l][j], r));
+                                    relax(p + l + B.r_len[l][j], c, arrival::of(p, B.r_code[l][j], r));
                         }
 
                         // big repeats, only if all 48 bytes matched
-                        if (B.big_cnt > 0 and (miss & ((uint64_t(1) << 48) - 1)) == 0 and
-                            room >= B.big_len[0])
+                        if (B.big_cnt > 0 and (miss & ((uint64_t(1) << 48) - 1)) == 0 and room >= B.big_len[0])
                         {
-                            const uint32_t cap =
-                                uint32_t(std::min<uint64_t>(room, B.big_len[B.big_cnt - 1]));
+                            const uint32_t cap = uint32_t(std::min<uint64_t>(room, B.big_len[B.big_cnt - 1]));
                             const uint32_t ml = rep_len(ap, r, cap);
                             for (uint32_t j = 0; j < B.big_cnt and B.big_len[j] <= ml; ++j)
                                 relax(p + B.big_len[j], rep_base, arrival::of(p, B.big_code[j], r));
@@ -707,8 +688,7 @@ namespace misa77
                     uint64_t commit = 0;
                     uint64_t best_total = std::numeric_limits<uint64_t>::max();
                     for (uint64_t x = 0; x <= lim; ++x)
-                        if (cost[x] < cost_inf and
-                            uint64_t(cost[x]) + (blen - x) * unit < best_total)
+                        if (cost[x] < cost_inf and uint64_t(cost[x]) + (blen - x) * unit < best_total)
                         {
                             best_total = uint64_t(cost[x]) + (blen - x) * unit;
                             commit = x;
@@ -785,10 +765,8 @@ namespace misa77
     // Returns number of bytes written to `dst`, and 0 on failure.
     // `isa_lib` is ISA-dependent.
     template <class isa_lib>
-    uint64_t heavy_optimal_cimpl(const uint8_t* __restrict src,
-                                 uint64_t src_size,
-                                 uint8_t* __restrict dst,
-                                 uint64_t dst_cap)
+    uint64_t
+    heavy_optimal_cimpl(const uint8_t* __restrict src, uint64_t src_size, uint8_t* __restrict dst, uint64_t dst_cap)
     {
         using namespace heavy;
 
@@ -808,9 +786,8 @@ namespace misa77
         using namespace heavy_optimal_detail;
 
         if (flags == flags_s)
-            return header_size + heavy_optimal_actual_cimpl<isa_lib, tables_s, book_s>(
-                                     src, src_size, dst + header_size);
-        return header_size + heavy_optimal_actual_cimpl<isa_lib, tables_a, book_a>(
-                                 src, src_size, dst + header_size);
+            return header_size +
+                   heavy_optimal_actual_cimpl<isa_lib, tables_s, book_s>(src, src_size, dst + header_size);
+        return header_size + heavy_optimal_actual_cimpl<isa_lib, tables_a, book_a>(src, src_size, dst + header_size);
     }
 } // namespace misa77

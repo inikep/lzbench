@@ -9,7 +9,7 @@
 #include "util.h"
 
 #include <algorithm>
-#include <array>
+#include <bit>
 #include <cstdint>
 #include <cstring>
 #include <vector>
@@ -20,18 +20,71 @@ namespace misa77
     {
         using namespace light;
 
-        constexpr uint32_t hash_top = 16;
-        constexpr uint32_t hash_siz = 1 << hash_top;
-        constexpr uint32_t hash_mul = 2654435761;
+        // The hashtable has `1 << row_bits` rows of `row_wid` slots each.
+        // `row_bits` is `max_row_bits` (1 MiB in total) unless the input is small.
+        constexpr uint32_t max_row_bits = 14;
+        constexpr uint32_t min_row_bits = 6;
 
-        // Size of ring buffer per hash in the hashtable.
-        inline constexpr uint64_t hashtab_wid = 16;
+        // Small inputs get the smallest table with this many slots per input byte.
+        // Clearing the table would dominate the call for small inputs otherwise.
+        constexpr uint64_t small_scale = 4;
 
-        // Hash 4 bytes to an integer in `[0, 1 << (hash_top))`.
-        [[gnu::always_inline]]
-        inline uint32_t hash4(const uint32_t val)
+        constexpr uint32_t row_wid = 16;
+
+        // Each row is a ring buffer of slots, with all positions in the row having the same hash for their first 4 bytes.
+        // A slot takes the following form:
+        //   bits 12..31 = position mod 2^20
+        //   bits 8..11  = tag4, a hash of the first 4 bytes (bits that the row index does not use)
+        //   bits 4..7   = tag5, a hash of the first 5 bytes
+        //   bits 0..3   = tag7, a hash of the first 7 bytes
+        // The tags let us avoid loading positions that *definitely* have LCP < corresponding number of bytes in the unequal hash.
+        struct alignas(64) row
         {
-            return (val * hash_mul) >> (32 - hash_top);
+            uint32_t slot[row_wid];
+        };
+        static_assert(sizeof(row) == 64);
+
+        constexpr uint32_t pos_shift = 12;
+
+        // `(key - slot) & keep4 == 0` iff the slot lies in the window and tag4 == the key's.
+        // The top 4 bits of the difference are clear iff the positions differ by less than 2^16.
+        constexpr uint32_t keep4 = 0xF0000F00;
+        // Same, for tag4 and tag5
+        constexpr uint32_t keep5 = 0xF0000FF0;
+        // Same, for all three tags
+        constexpr uint32_t keep7 = 0xF0000FFF;
+
+        struct key
+        {
+            // Row index
+            uint32_t bucket;
+            // tag4 << 8 | tag5 << 4 | tag7
+            uint32_t tags;
+        };
+
+        // Computes the row index and the tags for the 7 lower bytes of `v`, with one multiply.
+        [[gnu::always_inline]]
+        inline key make_key(const uint64_t v, const uint32_t row_bits)
+        {
+            constexpr uint64_t hash_mul = 0x9E3779B19E3779B1;
+
+            const uint64_t p = v * hash_mul;
+
+            // DEPEND ONLY ON THE FIRST 4 BYTES:
+            // bucket = bits[32 - row_bits, 32) of hash
+            // tag4 = bits[28 - row_bits, 32 - row_bits)
+
+            // DEPENDS ON THE FIRST 5 BYTES:
+            // tag5 = bits[36, 40)
+
+            // DEPENDS ON THE FIRST 7 BYTES:
+            // tag7 = bits[52, 56)
+
+            const uint32_t lo = uint32_t(p);
+            const uint32_t tag4 = (lo >> (28 - row_bits)) & 0xF;
+            const uint32_t tag5 = uint32_t(p >> 36) & 0xF;
+            const uint32_t tag7 = uint32_t(p >> 52) & 0xF;
+            return {lo >> (32 - row_bits), tag4 << 8 | tag5 << 4 | tag7};
         }
 
         // Assuming that rem contains top 3 bits of the token, emits bytes specifying `n`.
@@ -66,6 +119,14 @@ namespace misa77
         // skip_shift`
         constexpr uint64_t skip_shift = 6;
 
+        // When no slot can reach `accept_len`, we compare at most this many of the weaker ones.
+        constexpr uint32_t weak_tries = 2;
+
+        // After a match of the full length, we try the same distance again before probing the hashtable.
+        // Only for distances from `rep_min_dis`. A chain of full-length copies at a shorter distance
+        // makes the decoder read what it has just written, which decodes a lot slower.
+        constexpr uint64_t rep_min_dis = 128;
+
         // Regime counter: an adaptive value in `[0, regime_cap]`
         // Runs with literal length in `[7, 32]` have a vote of `+2`, others `-1`
         inline constexpr int64_t regime_cap = 64;
@@ -76,10 +137,8 @@ namespace misa77
     // Returns number of bytes written to `dst`, and 0 on failure.
     // `isa_lib` is ISA-dependent.
     template <class isa_lib>
-    uint64_t light_loose_cimpl(const uint8_t* __restrict src,
-                               uint64_t src_size,
-                               uint8_t* __restrict dst,
-                               uint64_t dst_cap)
+    uint64_t
+    light_loose_cimpl(const uint8_t* __restrict src, uint64_t src_size, uint8_t* __restrict dst, uint64_t dst_cap)
     {
         using namespace light;
         using namespace light_loose_detail;
@@ -126,14 +185,23 @@ namespace misa77
 
         uint64_t miss_run = 0;
 
-        std::vector<std::array<uint16_t, hashtab_wid>> hashtab(hash_siz);
-        std::vector<uint8_t> hashtab_idx(hash_siz);
+        uint32_t row_bits = min_row_bits;
+        while (row_bits < max_row_bits and (uint64_t(row_wid) << row_bits) < small_scale * src_size)
+            ++row_bits;
+
+        std::vector<row> hashtab(uint64_t(1) << row_bits);
+
+        // Next slot to overwrite in each row
+        std::vector<uint8_t> hashtab_idx(uint64_t(1) << row_bits);
 
         // Last remembered match
         uint64_t cand_pos = 0, cand_len = 0, cand_lst = 0;
 
         // Adaptive variable that reflects values of lit_len we've been getting for recent sequences
         int64_t regime = 0;
+
+        // Distance of the last match if it had the full length and was at least `rep_min_dis` away, else 0
+        uint64_t rep_dis = 0;
 
         while (pos + max_match_len <= match_end_limit)
         {
@@ -144,39 +212,89 @@ namespace misa77
 #pragma GCC unroll batch
                 for (uint64_t i = 0; i < batch; i++)
                 {
-                    uint32_t hsh = hash4(loadu4(src + hpos + i));
-                    hashtab[hsh][hashtab_idx[hsh]] =
-                        uint16_t(hpos + i); // We just store the lowest 2 bytes
-                    hashtab_idx[hsh] =
-                        (hashtab_idx[hsh] == hashtab_wid - 1
-                             ? uint8_t(0)
-                             : hashtab_idx[hsh] + 1); // Just cycle the pointer in the ring buffer
+                    const key k = make_key(loadu8(src + hpos + i), row_bits);
+                    const uint32_t slot = hashtab_idx[k.bucket];
+
+                    // The shift drops the high bits of the position
+                    hashtab[k.bucket].slot[slot] = uint32_t(hpos + i) << pos_shift | k.tags;
+
+                    // Just cycle the pointer in the ring buffer
+                    hashtab_idx[k.bucket] = uint8_t((slot + 1) % row_wid);
                 }
                 hpos += batch;
             }
 
-            uint32_t val = loadu4(src + pos);
-            uint32_t hsh = hash4(val);
-
             uint64_t lst = 0;
             uint64_t match_len = 0;
 
-            typename isa_lib::vec reg = isa_lib::loadvec(src + pos);
-
             if (pos > hashtab_lag) [[likely]]
             {
-// MLP
-#pragma GCC unroll hashtab_wid
-                for (uint8_t i = 0; i < hashtab_wid; i++)
+                bool rep_hit = false;
+                if (rep_dis != 0)
                 {
-                    uint16_t d = uint16_t(pos - hashtab[hsh][i] - hashtab_lag - 1);
+                    typename isa_lib::vec reg = isa_lib::loadvec(src + pos);
+                    typename isa_lib::vec ireg = isa_lib::loadvec(src + pos - rep_dis);
+                    if (isa_lib::lcp(reg, ireg) == max_match_len)
+                        lst = pos - rep_dis, match_len = max_match_len, rep_hit = true;
+                }
 
-                    // Guaranteed to lie within `[pos - 2^16 - hashtab_lag, pos - hashtab_lag)`
-                    uint64_t ilst = (pos - max_match_len - 1 - d);
-                    typename isa_lib::vec ireg = isa_lib::loadvec(src + ilst);
-                    uint32_t imatch_len = isa_lib::lcp(reg, ireg);
-                    lst = (imatch_len > match_len ? ilst : lst);
-                    match_len = (imatch_len > match_len ? imatch_len : match_len);
+                if (not rep_hit)
+                {
+                    const key k = make_key(loadu8(src + pos), row_bits);
+                    const uint32_t* slots = hashtab[k.bucket].slot;
+
+                    // A slot at distance `hashtab_lag + 1 + d` holds the position `pos - hashtab_lag - 1 - d`
+                    const uint32_t base = uint32_t(pos - hashtab_lag - 1) << pos_shift;
+
+                    // Returns a mask of the slots of the row that pass the test described at `keep4`.
+                    // The tags below the ones we test are set to all ones in `key`, so that they never borrow.
+                    auto test = [&](const uint32_t key, const uint32_t keep) -> uint32_t
+                    { return isa_lib::submask8(slots, key, keep) | isa_lib::submask8(slots + 8, key, keep) << 8; };
+
+                    // Compares the slots in `mask` one by one and keeps the longest match.
+                    // Stops after `tries` slots, or when the match reaches `stop`.
+                    typename isa_lib::vec reg;
+                    auto compare = [&](uint32_t mask, uint32_t tries, const uint64_t stop)
+                    {
+                        while (mask != 0 and tries != 0 and match_len < stop)
+                        {
+                            const uint32_t slot = uint32_t(std::countr_zero(mask));
+                            mask &= mask - 1;
+                            --tries;
+
+                            uint16_t d = uint16_t(pos - hashtab_lag - 1 - (slots[slot] >> pos_shift));
+
+                            // Guaranteed to lie within `[pos - 2^16 - hashtab_lag, pos - hashtab_lag)`
+                            uint64_t ilst = (pos - max_match_len - 1 - d);
+                            typename isa_lib::vec ireg = isa_lib::loadvec(src + ilst);
+                            uint32_t imatch_len = isa_lib::lcp(reg, ireg);
+                            lst = (imatch_len > match_len ? ilst : lst);
+                            match_len = (imatch_len > match_len ? imatch_len : match_len);
+                        }
+                    };
+
+                    const uint32_t mask4 = test(base | k.tags | 0xFF, keep4);
+
+                    // If `mask4` is empty, no slot in the window can match `min_match_len` bytes
+                    if (mask4 != 0)
+                    {
+                        reg = isa_lib::loadvec(src + pos);
+
+                        // Every slot that can reach `accept_len` is in `mask7`, so we compare them all
+                        const uint32_t mask7 = test(base | k.tags, keep7);
+                        compare(mask7, row_wid, max_match_len);
+
+                        // Now the match can only become the remembered candidate or get fired.
+                        // A short one will do, so we only compare a few of the slots with the best tags.
+                        if (match_len < accept_len)
+                        {
+                            const uint32_t mask5 = test(base | k.tags | 0xF, keep5) & ~mask7;
+                            if (mask5 != 0)
+                                compare(mask5, weak_tries, accept_len - 1);
+                            else
+                                compare(mask4 & ~mask7, weak_tries, min_match_len);
+                        }
+                    }
                 }
             }
 
@@ -196,8 +314,7 @@ namespace misa77
                 if (fire)
                 {
                     // Prefer the one ending later between this position and the last remembered one
-                    if (cand_len != 0 and
-                        (match_len < min_match_len or cand_pos + cand_len >= pos + match_len))
+                    if (cand_len != 0 and (match_len < min_match_len or cand_pos + cand_len >= pos + match_len))
                     {
                         pos = cand_pos;
                         lst = cand_lst;
@@ -208,8 +325,7 @@ namespace misa77
                     // branch
                     accept = (match_len >= min_match_len);
                 }
-                else if (match_len >= min_match_len and
-                         (cand_len == 0 or pos + match_len >= cand_pos + cand_len))
+                else if (match_len >= min_match_len and (cand_len == 0 or pos + match_len >= cand_pos + cand_len))
                 {
                     // This position becomes the new candidate
                     cand_pos = pos;
@@ -224,8 +340,7 @@ namespace misa77
                 // hashtab_lag]` holds).
                 // Extending `pos` backwards here is safe because we're not looking into the
                 // hashtable.
-                while (pos > lit and lst > 0 and match_len < max_match_len and
-                       src[pos - 1] == src[lst - 1])
+                while (pos > lit and lst > 0 and match_len < max_match_len and src[pos - 1] == src[lst - 1])
                 {
                     --pos;
                     --lst;
@@ -261,9 +376,16 @@ namespace misa77
                 {
                     uint64_t lit_cnt = pos - lit;
                     drpos -= lit_cnt;
-                    memcpy(dst + drpos, src + lit, lit_cnt);
+
+                    // Fixed 16-byte copy ending at the old drpos.
+                    // The fire rule keeps runs short so the branch is predictable.
+                    if (lit_cnt <= 16) [[likely]]
+                        memcpy(dst + drpos + lit_cnt - 16, src + lit + lit_cnt - 16, 16);
+                    else
+                        memcpy(dst + drpos, src + lit, lit_cnt);
                 }
 
+                rep_dis = (match_len == max_match_len and dis >= rep_min_dis ? dis : 0);
                 pos += match_len;
                 lit = pos;
                 pos = std::max(pos, pos_safe_bound);

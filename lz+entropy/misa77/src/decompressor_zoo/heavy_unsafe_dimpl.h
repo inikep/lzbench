@@ -22,9 +22,8 @@ namespace misa77
         using namespace heavy;
 
         template <class isa_lib, const decode_tables& T>
-        uint64_t heavy_unsafe_actual_dimpl(const uint8_t* __restrict src,
-                                           uint64_t original_size,
-                                           uint8_t* __restrict dst)
+        uint64_t
+        heavy_unsafe_actual_dimpl(const uint8_t* __restrict src, uint64_t original_size, uint8_t* __restrict dst)
         {
             const uint8_t* block = src;
             uint8_t* out = dst;
@@ -145,8 +144,7 @@ namespace misa77
         using namespace heavy_unsafe_detail;
 
         if (flags == flags_s)
-            return heavy_unsafe_actual_dimpl<isa_lib, tables_s>(
-                src + header_size, original_size, dst);
+            return heavy_unsafe_actual_dimpl<isa_lib, tables_s>(src + header_size, original_size, dst);
         return heavy_unsafe_actual_dimpl<isa_lib, tables_a>(src + header_size, original_size, dst);
     }
 } // namespace misa77

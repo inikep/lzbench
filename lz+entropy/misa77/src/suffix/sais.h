@@ -65,13 +65,8 @@ namespace misa77
         // s[i] in [0, k)
         // st, cnt, lms are given offsets so they're disjoint across recursion levels
         // bkt is shared
-        void core(const int32_t* s,
-                  int32_t* sa,
-                  uint32_t n,
-                  uint32_t k,
-                  uint64_t st_off,
-                  uint64_t cnt_off,
-                  uint64_t lms_off)
+        void
+        core(const int32_t* s, int32_t* sa, uint32_t n, uint32_t k, uint64_t st_off, uint64_t cnt_off, uint64_t lms_off)
         {
             if (n == 0)
                 return;
