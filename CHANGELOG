@@ -23,11 +23,12 @@ v2.x.y (work-in-progress)
 - updated lz4 to 1.11.0 (by @data-man)
 - updated lzav to 7.2 (thanks to @avaneev)
 - updated mbrotli to 0.5.23 (by @Mnwa)
-- updated misa77 to 0.9.0 (by @welcome-to-the-sunny-side); levels are renumbered and split into two codecs:
-  misa77 (levels 1-6, LZ77 only; the old levels -1..4, where the old level 4 has used a new stream format
-  since 0.7.0) and the new misa77ec (levels 11-13, LZ77 + Huffman; 13 is the level 5 added in 0.8.0, 11 and 12
-  are new and faster); decompression is always bounds-checked, so the separate "misa77 safe" codec was removed;
-  misa77 moved from lz/ to lz+entropy/, with misa77 in the LZ alias and misa77ec in LZ+ENTROPY
+- updated misa77 to 0.9.0 (by @welcome-to-the-sunny-side); misa77 takes levels 1-6 (was -1..4) and the new
+  misa77ec (levels 11-13) adds Huffman coding; levels 1, 4 and 5 give the output of the old -1, 2 and 3,
+  levels 2 and 3 compress better than the old 0 and 1, and level 6 uses a new stream format (32.34% instead
+  of 35.51% on silesia.tar); decompression is always bounds-checked, so misa77_safe was removed, and uses
+  assembly kernels on x86-64 and AArch64; misa77 moved from lz/ to lz+entropy/, with misa77 in the LZ alias
+  and misa77ec in LZ+ENTROPY
 - updated openzl to 0.3.0; compresses with format version 27, which enables PivCo Huffman in its LZ graph;
                openzl_serial gets levels 1-7 (the LZ graph of 0.2.x had only one, now level 1)
 - updated slz to 1.4.0 (by @wtarreau); text-aware compression is now automatic,
