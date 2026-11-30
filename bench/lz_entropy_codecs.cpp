@@ -620,15 +620,18 @@ int64_t lzbench_mbrotli_decompress(char *inbuf, size_t insize, char *outbuf, siz
 
 int64_t lzbench_misa77_compress(char* inbuf, size_t insize, char* outbuf, size_t outsize, codec_options_t* codec_options)
 {
-    // Levels run -1..5 and are monotone in ratio and (inversely) in compression speed:
-    // -1 and 0 = fast compression, 1 = fastest decompression (the library default),
-    // 2 = better ratio, 3 = optimal parse, 4 = "heavy" format, 5 = Huffman-coded "entropy"
-    // format (best ratio, slowest compression).
+    // Shared by two entries, as misa77's levels are not contiguous: "misa77" = levels 1..6 (LZ
+    // only, fastest decompression) and "misa77ec" = levels 11..13 (LZ + Huffman, the "entropy"
+    // format: better ratio, about half the decompression speed). Both pass the library's own
+    // level number.
+    // 1 and 2 = fast compression, 3 = fastest decompression (the library default), 4 = better
+    // ratio, 5 = optimal parse, 6 = "heavy" format, 11 = fast, 12 = better ratio, 13 = optimal
+    // parse (best ratio, slowest compression).
     return (int64_t)misa77::compress((const uint8_t*)inbuf, insize, (uint8_t*)outbuf, outsize, misa77::config((int8_t)codec_options->level));
 }
 
-// The decompressor detects the format (light for levels -1..3, heavy for level 4, entropy for
-// level 5) from the stream itself; it is always bounds-checked.
+// The decompressor detects the format (light for levels 1..5, heavy for level 6, entropy for
+// levels 11..13) from the stream itself; it is always bounds-checked.
 int64_t lzbench_misa77_decompress(char* inbuf, size_t insize, char* outbuf, size_t outsize, codec_options_t* codec_options)
 {
     return (int64_t)misa77::decompress((const uint8_t*)inbuf, insize, (uint8_t*)outbuf, outsize);

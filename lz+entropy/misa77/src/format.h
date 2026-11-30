@@ -26,7 +26,7 @@ namespace misa77
     // formats.
     inline constexpr uint64_t vector_width = 32;
 
-    // light format, used by levels in [config::min_level, config::heavy_lb)
+    // light format, used by levels in [config::min_lz_level, config::max_lz_level)
     namespace light
     {
         // (`raw file size <= small_lim`) => small mode, we just write the raw bytes.
@@ -94,7 +94,7 @@ namespace misa77
         }
     } // namespace light
 
-    // heavy format, used by levels in [config::heavy_lb, config::entropy_lb)
+    // heavy format, used by level config::max_lz_level
     namespace heavy
     {
         // flags
@@ -120,8 +120,7 @@ namespace misa77
         inline constexpr uint64_t cnt_bytes = 3;
         inline constexpr uint64_t cnt_lim = uint64_t(1) << (8 * cnt_bytes);
         inline constexpr uint64_t block_header_size = lit_cnt_pos + cnt_bytes;
-        static_assert(off_cnt_pos == tok_cnt_pos + cnt_bytes and
-                      lit_cnt_pos == off_cnt_pos + cnt_bytes);
+        static_assert(off_cnt_pos == tok_cnt_pos + cnt_bytes and lit_cnt_pos == off_cnt_pos + cnt_bytes);
         static_assert(block_header_size == 9);
 
         // Upper-bound on the output bytes of one block. Every token outputs >= 1 byte (asserted on
@@ -143,9 +142,8 @@ namespace misa77
 
         constexpr uint64_t max_dis(kind k)
         {
-            return k == kind::S or k == kind::N or k == kind::F
-                       ? min_dis + (uint64_t(1) << (8 * offset_bytes(k))) - 1
-                       : 0;
+            return k == kind::S or k == kind::N or k == kind::F ? min_dis + (uint64_t(1) << (8 * offset_bytes(k))) - 1
+                                                                : 0;
         }
         static_assert(max_dis(kind::S) == 288 and max_dis(kind::N) == 65568);
         static_assert(max_dis(kind::F) == (uint64_t(1) << 24) + 32);
@@ -272,8 +270,7 @@ namespace misa77
         // eh, just so we don't unknowingly waste codes
         static_assert(entries_distinct(codebook_a) and entries_distinct(codebook_s));
 
-        constexpr bool
-        has_entry(const entry (&cb)[codebook_size], kind k, uint32_t lit, uint32_t len)
+        constexpr bool has_entry(const entry (&cb)[codebook_size], kind k, uint32_t lit, uint32_t len)
         {
             for (const entry& e : cb)
                 if (e.k == k and e.lit == lit and e.len == len)
@@ -345,7 +342,7 @@ namespace misa77
         }
     } // namespace heavy
 
-    // entropy format, used by levels in [config::entropy_lb, config::max_level]
+    // entropy format, used by levels in [config::min_elz_level, config::max_elz_level]
     namespace entropy
     {
         // Every other flags bit must be 0, so this is the ONLY valid flags byte here.
@@ -412,11 +409,10 @@ namespace misa77
 
         // mode byte, must be equal to one of the following values
         inline constexpr uint8_t mode_vanilla = 0; // entropy, no sub/delta
-        inline constexpr uint8_t mode_sub = 1; // literals are difference coded (`s[x] = lit + s[x -
-                                               // repeat distance (at the time)]`)
-        inline constexpr uint8_t mode_delta = 2; // strides follow the fixed header
-        inline constexpr uint8_t mode_stored =
-            4; // the block's bytes are stored raw (only valid alone)
+        inline constexpr uint8_t mode_sub = 1;     // literals are difference coded (`s[x] = lit + s[x -
+                                                   // repeat distance (at the time)]`)
+        inline constexpr uint8_t mode_delta = 2;   // strides follow the fixed header
+        inline constexpr uint8_t mode_stored = 4;  // the block's bytes are stored raw (only valid alone)
         inline constexpr uint8_t mode_sub_delta = mode_sub | mode_delta;
 
         // Coded block: [mode][u24 cmd_cnt][u24 lit_cnt][u24 o1_cnt][u24 o2_cnt][u24 o3_cnt]
@@ -428,6 +424,7 @@ namespace misa77
         inline constexpr uint64_t o1_cnt_pos = lit_cnt_pos + cnt_bytes;
         inline constexpr uint64_t o2_cnt_pos = o1_cnt_pos + cnt_bytes;
         inline constexpr uint64_t o3_cnt_pos = o2_cnt_pos + cnt_bytes;
+
         // bit s set <=> stream s is Huffman coded (else raw)
         inline constexpr uint64_t coded_pos = o3_cnt_pos + cnt_bytes;
         inline constexpr uint64_t block_header_size = coded_pos + 2;

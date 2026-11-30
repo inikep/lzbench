@@ -79,6 +79,74 @@ namespace misa77
             return vector_width;
         }
 
+        // `row` = 32 bytes, with 8 u32 lanes
+        // Returns a mask with bit `j` set iff `((j'th lane) >> shift) == v`.
+        [[gnu::always_inline]]
+        static inline uint32_t eqmask8(const uint32_t* row, uint32_t v, uint32_t shift)
+        {
+            uint32_t mask = 0;
+            for (uint32_t j = 0; j < 8; ++j)
+                mask |= uint32_t((row[j] >> shift) == v) << j;
+            return mask;
+        }
+
+        // `row` = 32 bytes, with 8 u32 lanes
+        // Does `row[1..7] = row[0..6]`, `row[0] = v`.
+        [[gnu::always_inline]]
+        static inline void rowpush8(uint32_t* row, uint32_t v)
+        {
+            memmove(row + 1, row, 7 * sizeof(uint32_t));
+            row[0] = v;
+        }
+
+        // `a`, `b` = 32 bytes each, with 8 u32 lanes. `a[j] + add` and `b[j]` must be below 2^31.
+        // Returns a mask with bit `j` set iff `a[j] + add < b[j]`.
+        [[gnu::always_inline]]
+        static inline uint32_t addltmask8(const uint32_t* a, uint32_t add, const uint32_t* b)
+        {
+            uint32_t mask = 0;
+            for (uint32_t j = 0; j < 8; ++j)
+                mask |= uint32_t(a[j] + add < b[j]) << j;
+            return mask;
+        }
+
+        // `a`, `b` = 32 bytes each, with 8 u32 lanes
+        // Returns a mask with bit `j` set iff `a[j] < b[j]`.
+        // CONDITION: every lane is below 2^31.
+        [[gnu::always_inline]]
+        static inline uint32_t ltmask8(const uint32_t* a, const uint32_t* b)
+        {
+            uint32_t mask = 0;
+            for (uint32_t j = 0; j < 8; ++j)
+                mask |= uint32_t(a[j] < b[j]) << j;
+            return mask;
+        }
+
+        // `dst`, `src` = 32 bytes each, with 8 u32 lanes
+        // Does `dst[j] = src[j]` for every `j` that has bit `j` of `mask` set.
+        [[gnu::always_inline]]
+        static inline void blend8(uint32_t* dst, const uint32_t* src, uint32_t mask)
+        {
+            for (uint32_t j = 0; j < 8; ++j)
+            {
+                // all ones iff bit `j` of `mask` is set
+                const uint32_t sel = 0 - ((mask >> j) & 1);
+                dst[j] = (src[j] & sel) | (dst[j] & ~sel);
+            }
+        }
+
+        // `row` = 32 bytes, with 8 u32 lanes
+        // Returns a mask with bit `j` set iff `((v - row[j]) & keep) == 0`.
+        // Only used in light_loose_cimpl as of 0.9.0.
+        [[gnu::always_inline]]
+        static inline uint32_t submask8(const uint32_t* row, uint32_t v, uint32_t keep)
+        {
+            uint32_t mask = 0;
+            for (uint32_t j = 0; j < 8; ++j)
+                mask |= uint32_t(((v - row[j]) & keep) == 0) << j;
+            return mask;
+        }
+
         // no portable kernels duh
         static constexpr bool has_light_kernel = false;
         static constexpr bool has_heavy_kernel = false;

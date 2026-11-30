@@ -139,10 +139,8 @@ namespace misa77
     // Returns number of bytes written to `dst`, and 0 on failure.
     // `isa_lib` is ISA-dependent.
     template <class isa_lib>
-    uint64_t light_optimal_cimpl(const uint8_t* __restrict src,
-                                 uint64_t src_size,
-                                 uint8_t* __restrict dst,
-                                 uint64_t dst_cap)
+    uint64_t
+    light_optimal_cimpl(const uint8_t* __restrict src, uint64_t src_size, uint8_t* __restrict dst, uint64_t dst_cap)
     {
         using namespace light;
         using namespace light_optimal_detail;
@@ -266,8 +264,7 @@ namespace misa77
 
             // Matches must end within the block AND BEFORE the raw suffix
             const uint64_t hard = std::min(be, match_end_limit);
-            const uint32_t init_lim =
-                bs >= min_dis and bs - min_dis >= seg0 ? uint32_t(bs - min_dis - seg0 + 1) : 0;
+            const uint32_t init_lim = bs >= min_dis and bs - min_dis >= seg0 ? uint32_t(bs - min_dis - seg0 + 1) : 0;
             live.build(sa.data(), m, init_lim);
 
             uint64_t carry_len = 0;
@@ -319,9 +316,8 @@ namespace misa77
                     {
                         // Extend past the clamp to seed the carry for upcoming positions
                         const uint64_t room = src_size - (p + limit);
-                        const uint32_t ext = lcp_long(src + p + limit,
-                                                      src + (p - best_dis) + limit,
-                                                      uint32_t(std::min<uint64_t>(room, dis_lim)));
+                        const uint32_t ext = lcp_long(
+                            src + p + limit, src + (p - best_dis) + limit, uint32_t(std::min<uint64_t>(room, dis_lim)));
                         carry_len = uint64_t(limit) + ext - 1;
                         carry_dis = best_dis;
                     }

@@ -87,10 +87,8 @@ namespace misa77
     // Returns number of bytes written to `dst`, and 0 on failure.
     // `isa_lib` is ISA-dependent.
     template <class isa_lib>
-    uint64_t light_keen_cimpl(const uint8_t* __restrict src,
-                              uint64_t src_size,
-                              uint8_t* __restrict dst,
-                              uint64_t dst_cap)
+    uint64_t
+    light_keen_cimpl(const uint8_t* __restrict src, uint64_t src_size, uint8_t* __restrict dst, uint64_t dst_cap)
     {
         using namespace light;
         using namespace light_keen_detail;
@@ -156,12 +154,10 @@ namespace misa77
                 for (uint64_t i = 0; i < batch; i++)
                 {
                     uint32_t hsh = hash4(loadu4(src + hpos + i));
-                    hashtab[hsh][hashtab_idx[hsh]] =
-                        uint16_t(hpos + i); // We just store the lowest 2 bytes
-                    hashtab_idx[hsh] =
-                        (hashtab_idx[hsh] == hashtab_wid - 1
-                             ? uint8_t(0)
-                             : hashtab_idx[hsh] + 1); // Just cycle the pointer in the ring buffer
+                    hashtab[hsh][hashtab_idx[hsh]] = uint16_t(hpos + i); // We just store the lowest 2 bytes
+                    hashtab_idx[hsh] = (hashtab_idx[hsh] == hashtab_wid - 1
+                                            ? uint8_t(0)
+                                            : hashtab_idx[hsh] + 1); // Just cycle the pointer in the ring buffer
                 }
                 hpos += batch;
             }
@@ -197,14 +193,12 @@ namespace misa77
             // important as `pos` is regressed ahead.
             uint64_t pos_safe_bound = pos;
 
-            bool accept =
-                (match_len >= (regime >= regime_threshold ? uint64_t(min_match_len) : accept_len));
+            bool accept = (match_len >= (regime >= regime_threshold ? uint64_t(min_match_len) : accept_len));
 
             if (accept)
             {
                 for (uint64_t npos = pos + 1;
-                     npos <= pos + lookahead and npos + max_match_len <= match_end_limit and
-                     match_len < la_gate;
+                     npos <= pos + lookahead and npos + max_match_len <= match_end_limit and match_len < la_gate;
                      npos++)
                 {
                     uint64_t nlst = 0;
@@ -246,8 +240,7 @@ namespace misa77
                 {
                     // Prefer the one ending later between this position and the last
                     // remembered one
-                    if (cand_len != 0 and
-                        (match_len < min_match_len or cand_pos + cand_len >= pos + match_len))
+                    if (cand_len != 0 and (match_len < min_match_len or cand_pos + cand_len >= pos + match_len))
                     {
                         pos = cand_pos;
                         lst = cand_lst;
@@ -258,8 +251,7 @@ namespace misa77
                     // above branch
                     accept = (match_len >= min_match_len);
                 }
-                else if (match_len >= min_match_len and
-                         (cand_len == 0 or pos + match_len >= cand_pos + cand_len))
+                else if (match_len >= min_match_len and (cand_len == 0 or pos + match_len >= cand_pos + cand_len))
                 {
                     // This position becomes the new candidate
                     cand_pos = pos;
@@ -274,8 +266,7 @@ namespace misa77
                 // hashtab_lag]` holds).
                 // Extending `pos` backwards here is safe because we're not looking into the
                 // hashtable.
-                while (pos > lit and lst > 0 and match_len < max_match_len and
-                       src[pos - 1] == src[lst - 1])
+                while (pos > lit and lst > 0 and match_len < max_match_len and src[pos - 1] == src[lst - 1])
                 {
                     --pos;
                     --lst;

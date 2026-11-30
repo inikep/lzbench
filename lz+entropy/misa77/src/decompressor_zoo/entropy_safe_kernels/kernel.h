@@ -109,10 +109,8 @@ namespace misa77::entropy
 extern "C"
 {
     // Process all commands of one block (the core LZ loop). Return 0 = reject, 1 = done.
-    uint64_t misa77_entropy_safe_kernel_avx2(misa77::entropy::kernel_io* io,
-                                             uint64_t variant) noexcept;
-    uint64_t misa77_entropy_safe_kernel_sse2(misa77::entropy::kernel_io* io,
-                                             uint64_t variant) noexcept;
+    uint64_t misa77_entropy_safe_kernel_avx2(misa77::entropy::kernel_io* io, uint64_t variant) noexcept;
+    uint64_t misa77_entropy_safe_kernel_sse2(misa77::entropy::kernel_io* io, uint64_t variant) noexcept;
     // Whole rounds of Huffman symbols.
     void misa77_entropy_huffman_kernel_avx2(misa77::huffman_decoder::kernel_io* io) noexcept;
     void misa77_entropy_huffman_kernel_sse2(misa77::huffman_decoder::kernel_io* io) noexcept;
@@ -129,8 +127,7 @@ extern "C"
 // Kernels in aarch64.inc; contracts there. ARMv8.0-A + NEON only.
 extern "C"
 {
-    uint64_t misa77_entropy_safe_kernel_neon(misa77::entropy::kernel_io* io,
-                                             uint64_t variant) noexcept;
+    uint64_t misa77_entropy_safe_kernel_neon(misa77::entropy::kernel_io* io, uint64_t variant) noexcept;
     void misa77_entropy_huffman_kernel_neon(misa77::huffman_decoder::kernel_io* io) noexcept;
     void misa77_entropy_delta_kernel_neon(uint8_t* b, uint8_t* e, uint64_t stride) noexcept;
     int64_t misa77_entropy_merge_kernel_neon(misa77::entropy::merge_io* io) noexcept;

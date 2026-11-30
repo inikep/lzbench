@@ -5,6 +5,8 @@
 // Built on every target.
 
 #include "compress_dispatch.h"
+#include "compressor_zoo/entropy_fast_cimpl.h"
+#include "compressor_zoo/entropy_mid_cimpl.h"
 #include "compressor_zoo/entropy_optimal_cimpl.h"
 #include "compressor_zoo/heavy_optimal_cimpl.h"
 #include "compressor_zoo/light_blitz_cimpl.h"
@@ -23,33 +25,32 @@
 
 namespace misa77
 {
-    uint64_t compress_portable(const uint8_t* __restrict src,
-                               uint64_t src_size,
-                               uint8_t* __restrict dst,
-                               uint64_t dst_cap,
-                               config cfg)
+    uint64_t compress_portable(
+        const uint8_t* __restrict src, uint64_t src_size, uint8_t* __restrict dst, uint64_t dst_cap, config cfg)
     {
-        if (cfg.level == -1)
+        if (cfg.level == 1)
             return light_blitz_cimpl<lib_portable>(src, src_size, dst, dst_cap);
-        else if (cfg.level == 0)
-            return light_swift_cimpl<lib_portable>(src, src_size, dst, dst_cap);
-        else if (cfg.level == 1)
-            return light_loose_cimpl<lib_portable>(src, src_size, dst, dst_cap);
         else if (cfg.level == 2)
-            return light_keen_cimpl<lib_portable>(src, src_size, dst, dst_cap);
+            return light_swift_cimpl<lib_portable>(src, src_size, dst, dst_cap);
         else if (cfg.level == 3)
-            return light_optimal_cimpl<lib_portable>(src, src_size, dst, dst_cap);
+            return light_loose_cimpl<lib_portable>(src, src_size, dst, dst_cap);
         else if (cfg.level == 4)
-            return heavy_optimal_cimpl<lib_portable>(src, src_size, dst, dst_cap);
+            return light_keen_cimpl<lib_portable>(src, src_size, dst, dst_cap);
         else if (cfg.level == 5)
+            return light_optimal_cimpl<lib_portable>(src, src_size, dst, dst_cap);
+        else if (cfg.level == 6)
+            return heavy_optimal_cimpl<lib_portable>(src, src_size, dst, dst_cap);
+        else if (cfg.level == 11)
+            return entropy_fast_cimpl<lib_portable>(src, src_size, dst, dst_cap);
+        else if (cfg.level == 12)
+            return entropy_mid_cimpl<lib_portable>(src, src_size, dst, dst_cap);
+        else if (cfg.level == 13)
             return entropy_optimal_cimpl<lib_portable>(src, src_size, dst, dst_cap);
         return 0;
     }
 
-    uint64_t decompress_portable(const uint8_t* __restrict src,
-                                 uint64_t src_size,
-                                 uint8_t* __restrict dst,
-                                 uint64_t dst_cap)
+    uint64_t
+    decompress_portable(const uint8_t* __restrict src, uint64_t src_size, uint8_t* __restrict dst, uint64_t dst_cap)
     {
         const uint8_t format = src[7] & format_mask;
         if (format == format_light)

@@ -82,10 +82,8 @@ namespace misa77
     // Returns number of bytes written to `dst`, and 0 on failure.
     // `isa_lib` is ISA-dependent.
     template <class isa_lib>
-    uint64_t light_swift_cimpl(const uint8_t* __restrict src,
-                               uint64_t src_size,
-                               uint8_t* __restrict dst,
-                               uint64_t dst_cap)
+    uint64_t
+    light_swift_cimpl(const uint8_t* __restrict src, uint64_t src_size, uint8_t* __restrict dst, uint64_t dst_cap)
     {
         using namespace light;
         using namespace light_swift_detail;
@@ -143,6 +141,9 @@ namespace misa77
         // Adaptive variable that reflects values of lit_len we've been getting for recent sequences
         int64_t regime = 0;
 
+        // Distance of the last match if it had the full length, else 0
+        uint64_t rep_dis = 0;
+
         while (pos + max_match_len <= match_end_limit)
         {
             // Reduce branch misses, `batch = 8` performs well empirically
@@ -166,28 +167,41 @@ namespace misa77
 
             if (pos > hashtab_lag) [[likely]]
             {
-                // Exact cheap filter: `lcp >= min_match_len` iff the first 4 bytes agree
-                const uint32_t val4 = loadu4(src + pos);
-                uint16_t d = uint16_t(pos - hashtab6[hash6(loadu8(src + pos))] - hashtab_lag - 1);
-
-                // Guaranteed to lie within `[pos - 2^16 - hashtab_lag, pos - hashtab_lag)`
-                uint64_t ilst = (pos - max_match_len - 1 - d);
-                bool hit = (loadu4(src + ilst) == val4);
-
-                // Only look at the fallback table when the remembered-candidate slot is empty
-                if (!hit and cand_len == 0)
-                {
-                    uint16_t d4 = uint16_t(pos - hashtab4[hash4(val4)] - hashtab_lag - 1);
-                    ilst = (pos - max_match_len - 1 - d4);
-                    hit = (loadu4(src + ilst) == val4);
-                }
-
-                if (hit)
+                // After a match of the full length, the next one often continues at the same distance.
+                bool rep_hit = false;
+                if (rep_dis != 0)
                 {
                     typename isa_lib::vec reg = isa_lib::loadvec(src + pos);
-                    typename isa_lib::vec ireg = isa_lib::loadvec(src + ilst);
-                    lst = ilst;
-                    match_len = isa_lib::lcp(reg, ireg);
+                    typename isa_lib::vec ireg = isa_lib::loadvec(src + pos - rep_dis);
+                    if (isa_lib::lcp(reg, ireg) == max_match_len)
+                        lst = pos - rep_dis, match_len = max_match_len, rep_hit = true;
+                }
+
+                if (not rep_hit)
+                {
+                    // A cheap filter here is that `lcp >= min_match_len` iff the first 4 bytes agree
+                    const uint32_t val4 = loadu4(src + pos);
+                    uint16_t d = uint16_t(pos - hashtab6[hash6(loadu8(src + pos))] - hashtab_lag - 1);
+
+                    // Guaranteed to lie within `[pos - 2^16 - hashtab_lag, pos - hashtab_lag)`
+                    uint64_t ilst = (pos - max_match_len - 1 - d);
+                    bool hit = (loadu4(src + ilst) == val4);
+
+                    // Only look at the fallback table when the remembered-candidate slot is empty
+                    if (!hit and cand_len == 0)
+                    {
+                        uint16_t d4 = uint16_t(pos - hashtab4[hash4(val4)] - hashtab_lag - 1);
+                        ilst = (pos - max_match_len - 1 - d4);
+                        hit = (loadu4(src + ilst) == val4);
+                    }
+
+                    if (hit)
+                    {
+                        typename isa_lib::vec reg = isa_lib::loadvec(src + pos);
+                        typename isa_lib::vec ireg = isa_lib::loadvec(src + ilst);
+                        lst = ilst;
+                        match_len = isa_lib::lcp(reg, ireg);
+                    }
                 }
             }
 
@@ -207,8 +221,7 @@ namespace misa77
                 if (fire)
                 {
                     // Prefer the one ending later between this position and the last remembered one
-                    if (cand_len != 0 and
-                        (match_len < min_match_len or cand_pos + cand_len >= pos + match_len))
+                    if (cand_len != 0 and (match_len < min_match_len or cand_pos + cand_len >= pos + match_len))
                     {
                         pos = cand_pos;
                         lst = cand_lst;
@@ -219,8 +232,7 @@ namespace misa77
                     // branch
                     accept = (match_len >= min_match_len);
                 }
-                else if (match_len >= min_match_len and
-                         (cand_len == 0 or pos + match_len >= cand_pos + cand_len))
+                else if (match_len >= min_match_len and (cand_len == 0 or pos + match_len >= cand_pos + cand_len))
                 {
                     // This position becomes the new candidate
                     cand_pos = pos;
@@ -235,8 +247,7 @@ namespace misa77
                 // hashtab_lag]` holds).
                 // Extending `pos` backwards here is safe because we're not looking into the
                 // hashtables.
-                while (pos > lit and lst > 0 and match_len < max_match_len and
-                       src[pos - 1] == src[lst - 1])
+                while (pos > lit and lst > 0 and match_len < max_match_len and src[pos - 1] == src[lst - 1])
                 {
                     --pos;
                     --lst;
@@ -273,15 +284,15 @@ namespace misa77
                     uint64_t lit_cnt = pos - lit;
                     drpos -= lit_cnt;
 
-                    // Fixed 16-byte copy ending at the old drpos; bytes below the run only clobber
-                    // not-yet-written literal space. The fire rule keeps runs short, so the branch
-                    // is predictable.
+                    // Fixed 16-byte copy ending at the old drpos.
+                    // The fire rule keeps runs short so the branch is predictable.
                     if (lit_cnt <= 16) [[likely]]
                         memcpy(dst + drpos + lit_cnt - 16, src + lit + lit_cnt - 16, 16);
                     else
                         memcpy(dst + drpos, src + lit, lit_cnt);
                 }
 
+                rep_dis = (match_len == max_match_len ? dis : 0);
                 pos += match_len;
                 lit = pos;
                 pos = std::max(pos, pos_safe_bound);

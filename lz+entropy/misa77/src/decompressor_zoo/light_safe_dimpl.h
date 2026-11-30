@@ -16,10 +16,8 @@ namespace misa77
     // Returns number of bytes written to `dst`, and 0 on failure.
     // `isa_lib` is ISA-dependent.
     template <class isa_lib>
-    uint64_t light_safe_dimpl(const uint8_t* __restrict src,
-                              uint64_t src_size,
-                              uint8_t* __restrict dst,
-                              uint64_t dst_cap)
+    uint64_t
+    light_safe_dimpl(const uint8_t* __restrict src, uint64_t src_size, uint8_t* __restrict dst, uint64_t dst_cap)
     {
         using namespace light;
 
@@ -157,8 +155,7 @@ namespace misa77
             // a match code 31 must not advance `out` past one-past-the-end of a dst buffer
             static_assert(6 + (31 + min_match_len - 1) - (red_slack + 1) <= literal_suffix);
 
-            uint8_t* const red =
-                dst + (loop_limit > red_slack ? loop_limit - red_slack : uint64_t(0));
+            uint8_t* const red = dst + (loop_limit > red_slack ? loop_limit - red_slack : uint64_t(0));
 
             // Fast main loop: no per-token guards outside the extras branch.
             while (control < literals and out < red)

@@ -88,8 +88,8 @@ namespace misa77
             const uint8_t* p[payload_split]; //  32
             uint64_t bits[payload_split];    // 128
         };
-        static_assert(offsetof(kernel_io, p) == 32 and offsetof(kernel_io, bits) == 128 and
-                      sizeof(kernel_io) == 224 and payload_split == 12);
+        static_assert(offsetof(kernel_io, p) == 32 and offsetof(kernel_io, bits) == 128 and sizeof(kernel_io) == 224 and
+                      payload_split == 12);
 
         // 8 bytes at `p`, zero-extended where they would cross `end`
         inline uint64_t load_checked(const uint8_t* p, const uint8_t* end)
@@ -245,8 +245,7 @@ namespace misa77
             uint8_t* const out_stop = io->out_stop;
             const uint8_t* const lim = io->lim;
 
-            while (out > out_stop and io->p[payload_split - 2] <= lim and
-                   io->p[payload_split - 1] <= lim)
+            while (out > out_stop and io->p[payload_split - 2] <= lim and io->p[payload_split - 1] <= lim)
             {
                 for (uint32_t g = 0; g < payload_split; g += group)
                 {
@@ -285,12 +284,8 @@ namespace misa77
         // Bit strings + sizes -> `out[0, n)`, given a built table. `kernel` has `kernel_cpp`'s
         // contract. Never reads outside `src[0, size)` or writes outside `out[0, n)`.
         template <class kernel_fn>
-        inline bool decode_streams(uint8_t* out,
-                                   uint64_t n,
-                                   const uint8_t* src,
-                                   uint64_t size,
-                                   const decode_table& T,
-                                   kernel_fn kernel)
+        inline bool decode_streams(
+            uint8_t* out, uint64_t n, const uint8_t* src, uint64_t size, const decode_table& T, kernel_fn kernel)
         {
             if (size < size_fields)
                 return false;
@@ -330,8 +325,7 @@ namespace misa77
                     const uint64_t avail = uint64_t(end - io.p[k]);
                     rounds = std::min(rounds, avail >= 8 ? (avail - 8) / max_refill_advance : 0);
                 }
-                if (rounds == 0 or io.p[payload_split - 2] > io.lim or
-                    io.p[payload_split - 1] > io.lim)
+                if (rounds == 0 or io.p[payload_split - 2] > io.lim or io.p[payload_split - 1] > io.lim)
                     break;
                 io.out_stop = io.out - rounds * round_size;
                 kernel(&io);
@@ -364,12 +358,8 @@ namespace misa77
         // Returns true iff decode goes through in a valid manner.
         // PRECONDITION: `n > 0`
         template <class kernel_fn>
-        inline bool decode(uint8_t* out,
-                           uint64_t n,
-                           const uint8_t* src,
-                           uint64_t size,
-                           decode_table& T,
-                           kernel_fn kernel)
+        inline bool
+        decode(uint8_t* out, uint64_t n, const uint8_t* src, uint64_t size, decode_table& T, kernel_fn kernel)
         {
             uint8_t len[symbol_cnt];
             const uint64_t table_bytes = read_table(src, size, len);
