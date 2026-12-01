@@ -33,6 +33,10 @@ v2.x.y (work-in-progress)
                openzl_serial gets levels 1-7 (the LZ graph of 0.2.x had only one, now level 1)
 - updated slz to 1.4.0 (by @wtarreau); text-aware compression is now automatic,
   so level 5 (the text mode) was removed: slz_deflate, slz_gzip and slz_zlib take levels 1-4
+- updated zstd to 1.6.0 (by @data-man); faster decompression on AArch64, fixes multithreaded compression
+  with large windows on 32-bit and excessive memory use of long distance matching with small windows;
+  only lib/ and the license and documentation files of the release are included (lzbench never built
+  the legacy v0.x decoders or the deprecated zbuff API, and 1.6.0 disables legacy support by default)
 - updated zxc to 1.0.0 (by @hellobertrand)
 - improvement: `make check-updates` (tools/check-updates.py) lists codecs with a newer upstream version, from NAME_UPSTREAM in mk/<codec>.mk
 - improvement: the Makefile describes each codec in its own mk/<codec>.mk (objects, flags,
