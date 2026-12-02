@@ -85,6 +85,8 @@ v2.x.y (work-in-progress)
        inputs whose size is not a multiple of the element width (#339); the 1-7 trailing bytes
        are now stored uncompressed after the OpenZL frame
 - fix: slz_gzip measured the zlib format and slz_zlib the gzip format, since slz was added
+- fix: lizard keeps single-byte compression within Lizard_compressBound() (by @inikep, inikep/lizard@d3becc7)
+       and no longer calls __builtin_clz with a zero repeat-match offset (by @zqb-all, inikep/lizard#42)
 
 v2.4 (Sep 27, 2026)
 - added GPUCompact 1.1 (by @UDPSendToFailed)
