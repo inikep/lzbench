@@ -20,7 +20,9 @@ v2.x.y (work-in-progress)
 - updated kanzi to 2.6.0 (by @flanglet)
 - updated libbsc to 3.4.1; fixes data corruption in multithreaded compression (present since 3.1.0),
   faster LZP, QLFC and multi-block compression and decompression; bsc builds on 32-bit ARM again (lzbench#293)
-  and no longer crashes on RISC-V cores that do not support misaligned vector stores
+  and no longer crashes on RISC-V cores that do not support misaligned vector stores;
+  3.4.1 (by @zqb-all) also fixes an out-of-bounds read on one-byte blocks, a signed integer overflow in the
+  QLFC adaptive coder, a data race in segmentation detection, and the detection of truncated archives
 - updated lz4 to 1.11.0 (by @data-man)
 - updated lzav to 7.2 (thanks to @avaneev)
 - updated mbrotli to 0.5.23 (by @Mnwa)
