@@ -18,8 +18,9 @@ v2.x.y (work-in-progress)
   reach libzstd, and archives that used to decode with success to wrong bytes are refused (a block whose
   tokens end early, an unknown header version, block slices out of order, DNA-pack exceptions without their frames)
 - updated kanzi to 2.6.0 (by @flanglet)
-- updated libbsc to 3.4.0; fixes data corruption in multithreaded compression (present since 3.1.0),
+- updated libbsc to 3.4.1; fixes data corruption in multithreaded compression (present since 3.1.0),
   faster LZP, QLFC and multi-block compression and decompression; bsc builds on 32-bit ARM again (lzbench#293)
+  and no longer crashes on RISC-V cores that do not support misaligned vector stores
 - updated lz4 to 1.11.0 (by @data-man)
 - updated lzav to 7.2 (thanks to @avaneev)
 - updated mbrotli to 0.5.23 (by @Mnwa)
