@@ -23,6 +23,8 @@ v2.x.y (work-in-progress)
   and no longer crashes on RISC-V cores that do not support misaligned vector stores;
   3.4.1 (by @zqb-all) also fixes an out-of-bounds read on one-byte blocks, a signed integer overflow in the
   QLFC adaptive coder, a data race in segmentation detection, and the detection of truncated archives
+- updated lizard to 2.2 (by @zqb-all); fixes a buffer overflow when compressing a single byte and undefined
+  behavior in Lizard_highbit32(0) (__builtin_clz/_BitScanReverse of zero) in repeat-match pricing
 - updated lz4 to 1.11.0 (by @data-man)
 - updated lzav to 7.2 (thanks to @avaneev)
 - updated mbrotli to 0.5.23 (by @Mnwa)
