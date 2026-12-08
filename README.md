@@ -114,7 +114,7 @@ sources, the Notes column says so.
 | [zling 2018-10-12](https://github.com/richox/libzling) | 2018-10-12 | Build fixed in lzbench (missing `<functional>` include). Disabled on big-endian PowerPC; not recommended for production use (per author) |
 | [zpaq 7.15](https://github.com/zpaq/zpaq) | 2016-08-17 | Slower on non-x86 — built with `-DNOJIT` (x86-only JIT, portable interpreter elsewhere) |
 | [zstd 1.6.0](https://github.com/meta/zstd) | 2026-11-23 | |
-| [zxc 1.0.0](https://github.com/hellobertrand/zxc) | 2026-11-11 | |
+| [zxc 1.1.0](https://github.com/hellobertrand/zxc) | 2026-12-15 | |
 
 **Warning**: The compressors listed below have security issues and/or are no longer maintained.
 

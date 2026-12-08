@@ -861,6 +861,7 @@ extern "C"
 
 #ifndef BENCH_REMOVE_ZXC
 char *lzbench_zxc_init(size_t insize, size_t level, size_t);
+char *lzbench_zxc_es_init(size_t insize, size_t level, size_t);
 void lzbench_zxc_deinit(char *workmem);
 int64_t lzbench_zxc_compress(char *inbuf, size_t insize, char *outbuf,
                              size_t outsize, codec_options_t *codec_options);
@@ -868,6 +869,7 @@ int64_t lzbench_zxc_decompress(char *inbuf, size_t insize, char *outbuf,
                                size_t outsize, codec_options_t *codec_options);
 #else
 #define lzbench_zxc_init NULL
+#define lzbench_zxc_es_init NULL
 #define lzbench_zxc_deinit NULL
 #define lzbench_zxc_compress NULL
 #define lzbench_zxc_decompress NULL

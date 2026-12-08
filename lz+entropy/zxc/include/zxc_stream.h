@@ -40,7 +40,6 @@
 
 #include "zxc_buffer.h"
 #include "zxc_export.h"
-#include "zxc_opts.h"
 #include "zxc_seekable.h"
 
 #ifdef __cplusplus
@@ -64,8 +63,9 @@ extern "C" {
  * @param[out] f_out  Output stream, opened in "wb" mode.
  * @param[in]  cfg    Configured compression context, read for its parameters
  *                   (level, block size, threads, checksum, seek table,
- *                   dictionary, progress callback), or NULL for defaults. Its
- *                   buffers are not used: the pipeline carves its own per worker.
+ *                   decode- or encode-speed policy, dictionary, progress
+ *                   callback), or NULL for defaults. Its buffers are not
+ *                   used: the pipeline carves its own per worker.
  *
  * @return Total compressed bytes written, or a negative @ref zxc_error_t
  *         (e.g. @ref ZXC_ERROR_IO).

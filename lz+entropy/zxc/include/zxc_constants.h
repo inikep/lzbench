@@ -25,11 +25,11 @@
 /** @brief Major version number. */
 #define ZXC_VERSION_MAJOR 1
 /** @brief Minor version number. */
-#define ZXC_VERSION_MINOR 0
+#define ZXC_VERSION_MINOR 1
 /** @brief Patch version number. */
 #define ZXC_VERSION_PATCH 0
 /** @brief Release code name. */
-#define ZXC_VERSION_CODENAME "Hydrogen"
+#define ZXC_VERSION_CODENAME "Helium"
 
 /** @cond INTERNAL */
 #define ZXC_STR_HELPER(x) #x
@@ -74,6 +74,12 @@
 /** @brief Maximum allowed block size (2 MB = 2^21). */
 #define ZXC_BLOCK_SIZE_MAX (1U << ZXC_BLOCK_SIZE_MAX_LOG2)
 /** @} */ /* end of block_size */
+
+/** @brief The @ref ZXC_C_FAVOR_DECODE_SPEED budget beyond which decoding barely
+ *         speeds up: what the CLI's bare --favor-decode-speed sets. */
+#define ZXC_FAVOR_DECODE_SPEED_DEFAULT 25
+/** @brief Largest @ref ZXC_C_FAVOR_DECODE_SPEED budget. */
+#define ZXC_FAVOR_DECODE_SPEED_MAX 100
 
 /**
  * @defgroup dictionary Dictionary

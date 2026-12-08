@@ -14,6 +14,8 @@
  * @c ZXC_FUNCTION_SUFFIX to produce per-ISA variants.
  */
 
+#include "zxc_build.h"
+
 // Function Multi-Versioning Support
 // With ZXC_FUNCTION_SUFFIX defined (e.g. _avx2), rename the entry point AND the
 // Huffman decoder this TU consumes. The defines precede zxc_internal.h so the
@@ -26,12 +28,18 @@
     ZXC_CAT(zxc_decompress_chunk_wrapper_dict, ZXC_FUNCTION_SUFFIX)
 #define zxc_decompress_chunk_wrapper_safe \
     ZXC_CAT(zxc_decompress_chunk_wrapper_safe, ZXC_FUNCTION_SUFFIX)
+// ZXC_DISPATCH_ENTROPY: the un-suffixed entry points dispatch per CPU.
+#ifndef ZXC_DISPATCH_ENTROPY
 #define zxc_huf_decode_section ZXC_CAT(zxc_huf_decode_section, ZXC_FUNCTION_SUFFIX)
 #define zxc_huf_decode_section_dict ZXC_CAT(zxc_huf_decode_section_dict, ZXC_FUNCTION_SUFFIX)
+#endif
 #endif
 
 #include "../../include/zxc_error.h"
 #include "zxc_internal.h"
+
+// Never dispatched (universal builds).
+#if defined(ZXC_VARIANT_PRIMARY) || !defined(ZXC_LZ_DECODER_DEFAULT)
 
 #if defined(ZXC_USE_NEON64) || defined(ZXC_USE_NEON32) || defined(ZXC_USE_AVX2) || \
     defined(ZXC_USE_AVX512)
@@ -121,7 +129,7 @@ static const uint8_t zxc_overlap_strides32[32] = {32, 32, 32, 30, 32, 30, 30, 28
 /**
  * @brief Copies an @p ml-byte run of period @p off (2..31) with 32-byte stores.
  *
- * Builds the run's first 32 bytes in a register pair, then stores them
+ * Builds the run's first 32 bytes in registers, then stores them
  * repeatedly. Nothing is re-shuffled: advancing by a multiple of @p off keeps
  * the pattern in phase.
  *
@@ -144,6 +152,8 @@ static ZXC_ALWAYS_INLINE void zxc_decode_copy_overlap_run32(uint8_t* dst, const 
                                                             const uint64_t ml) {
     const size_t stride = zxc_overlap_strides32[off];
     size_t copied = 0;
+    // MSan keeps the shadow of the bytes a shuffle loads but never selects.
+    ZXC_MSAN_UNPOISON(dst, 32 - off);
 #if defined(ZXC_USE_NEON64)
     uint8x16x2_t tbl;
     tbl.val[0] = vld1q_u8(dst - off);
@@ -174,6 +184,16 @@ static ZXC_ALWAYS_INLINE void zxc_decode_copy_overlap_run32(uint8_t* dst, const 
         vst1_u8(dst + copied + 8, p1);
         vst1_u8(dst + copied + 16, p2);
         vst1_u8(dst + copied + 24, p3);
+        copied += stride;
+    } while (copied < ml);
+
+#elif defined(ZXC_USE_AVX512) && defined(__AVX512VBMI__) && defined(__AVX512VL__)
+    // vpermb indexes all 32 bytes, so the table needs no emulation.
+    const __m256i pat =
+        _mm256_permutexvar_epi8(_mm256_load_si256((const __m256i*)zxc_overlap_masks32[off]),
+                                _mm256_loadu_si256((const __m256i*)(dst - off)));
+    do {
+        _mm256_storeu_si256((__m256i*)(dst + copied), pat);
         copied += stride;
     } while (copied < ml);
 
@@ -237,6 +257,7 @@ static ZXC_ALWAYS_INLINE void zxc_decode_copy_overlap_run32(uint8_t* dst, const 
 // codeql[cpp/unused-static-function] : False positive
 static ZXC_ALWAYS_INLINE void zxc_decode_copy_overlap_short(uint8_t* dst, const uint32_t off,
                                                             const uint64_t ml) {
+    ZXC_MSAN_UNPOISON(dst, ml > 16 ? 32 - off : (off < 16 ? 16 - off : 0));
 #if defined(ZXC_USE_NEON64)
     const uint8x16_t s0 = vld1q_u8(dst - off);
     vst1q_u8(dst, vqtbl1q_u8(s0, vld1q_u8(zxc_overlap_masks32[off])));
@@ -469,11 +490,14 @@ static ZXC_ALWAYS_INLINE void zxc_decode_copy_match_short(uint8_t* RESTRICT d_pt
 }
 
 /**
- * @brief SPL match copy: bounded form when the ml nibble did not saturate.
+ * @brief SPL match copy for the 1x loop: bounded form when the ml nibble did not
+ *        saturate.
  *
- * The test is exact (the escape always yields more) and statically decidable
- * from either predecessor, so jump threading folds it away. PAK uses
- * @ref zxc_decode_copy_match directly - its inline ml reaches 259.
+ * The test is exact (the escape always yields more). The 1x loop needs it because
+ * its rollback runs between the escape test and the copy; @ref DECODE_SPL_SEQ picks
+ * the helper in each arm instead, since the offset check of its SAFE form stops
+ * jump threading from folding this test. PAK uses @ref zxc_decode_copy_match
+ * directly - its inline ml reaches 259.
  */
 static ZXC_ALWAYS_INLINE void zxc_decode_copy_match_spl(uint8_t* RESTRICT d_ptr, const uint32_t off,
                                                         const uint64_t ml) {
@@ -575,7 +599,7 @@ static ZXC_NOINLINE void zxc_decode_copy_match_exact(uint8_t* d_ptr, const uint8
             /* An extended ll eats the batch's destination budget, so reserve                   \
              * this sequence's match and the remaining ones too. ml is still                    \
              * the raw nibble here; an escaped one re-checks itself below. */                   \
-            if (UNLIKELY(ll + reserve > (size_t)(l_end - l_ptr) ||                              \
+            if (UNLIKELY((int64_t)(ll + reserve) > (int64_t)(l_end - l_ptr) ||                  \
                          ll + ml + ZXC_LZ_MIN_MATCH_LEN +                                       \
                                  (N_REM) * ZXC_SPL_MAX_INLINE_OUT_PER_SEQ + ZXC_PAD_SIZE >      \
                              (size_t)(d_end - d_ptr)))                                          \
@@ -594,9 +618,13 @@ static ZXC_NOINLINE void zxc_decode_copy_match_exact(uint8_t* d_ptr, const uint8
                              ZXC_PAD_SIZE >                                                     \
                          (size_t)(d_end - d_ptr)))                                              \
                 ON_FAIL;                                                                        \
+            ml += ZXC_LZ_MIN_MATCH_LEN;                                                         \
+            DECODE(ml, OFF, zxc_decode_copy_match);                                             \
+        } else {                                                                                \
+            /* Inline nibble: ml <= ZXC_SPL_MAX_INLINE_ML, so no length ladder. */              \
+            ml += ZXC_LZ_MIN_MATCH_LEN;                                                         \
+            DECODE(ml, OFF, zxc_decode_copy_match_short);                                       \
         }                                                                                       \
-        ml += ZXC_LZ_MIN_MATCH_LEN;                                                             \
-        DECODE(ml, OFF, zxc_decode_copy_match_spl);                                             \
     } while (0)
 
 /**
@@ -650,7 +678,7 @@ static ZXC_NOINLINE void zxc_decode_copy_match_exact(uint8_t* d_ptr, const uint8
             ll += zxc_read_varint(&extras_ptr, extras_end);                                  \
             const uint64_t reserve = (RESERVE);                                              \
             /* Same reservation as the SPL twin; PAK's inline ml reaches 259. */             \
-            if (UNLIKELY(ll + reserve > (size_t)(l_end - l_ptr) ||                           \
+            if (UNLIKELY((int64_t)(ll + reserve) > (int64_t)(l_end - l_ptr) ||               \
                          ll + ml + (N_REM) * ZXC_PAK_MAX_INLINE_OUT_PER_SEQ + ZXC_PAD_SIZE > \
                              (size_t)(d_end - d_ptr)))                                       \
                 ON_FAIL;                                                                     \
@@ -724,6 +752,14 @@ static ZXC_NOINLINE ZXC_COLD int zxc_decode_lit_pivco(const zxc_cctx_t* RESTRICT
                                   ctx->pivco_scratch);
 }
 
+#ifdef ZXC_NO_DICT
+// No dictionary support: error-returning stand-ins (corrupt input reaches them).
+#define zxc_decode_lit_pivco_dict(ctx, payload, psize, required_size) ZXC_ERROR_DICT_REQUIRED
+#define zxc_decode_block_spl_entropy_dict(ctx, src, src_size, dst, dst_capacity) \
+    ZXC_ERROR_DICT_REQUIRED
+#define zxc_decode_block_spl_dict(ctx, src, src_size, dst, dst_capacity) ZXC_ERROR_DICT_REQUIRED
+#define zxc_decode_block_pak_dict(ctx, src, src_size, dst, dst_capacity) ZXC_ERROR_DICT_REQUIRED
+#else
 static ZXC_NOINLINE ZXC_COLD int zxc_decode_lit_pivco_dict(const zxc_cctx_t* RESTRICT ctx,
                                                            const uint8_t* RESTRICT payload,
                                                            const size_t psize,
@@ -737,10 +773,13 @@ static ZXC_NOINLINE ZXC_COLD int zxc_decode_lit_pivco_dict(const zxc_cctx_t* RES
     return zxc_huf_decode_section_dict(payload, psize, ctx->lit_buffer, required_size,
                                        &ctx->dict_huf->tree, ctx->pivco_scratch);
 }
+#endif  // ZXC_NO_DICT
 
 static ZXC_NOINLINE ZXC_COLD int zxc_decode_tok_pivco(const zxc_cctx_t* RESTRICT ctx,
                                                       const uint8_t* RESTRICT payload,
                                                       const size_t psize, const size_t n_tok) {
+    // The core accepts n == 0 for literal sections only.
+    if (UNLIKELY(n_tok == 0)) return ZXC_ERROR_CORRUPT_DATA;
     const int arc = zxc_ensure_entropy_scratch(ctx);
     if (UNLIKELY(arc != ZXC_OK)) return arc;
     if (UNLIKELY(n_tok + ZXC_PAD_SIZE > ctx->tok_buffer_cap ||
@@ -752,14 +791,37 @@ static ZXC_NOINLINE ZXC_COLD int zxc_decode_tok_pivco(const zxc_cctx_t* RESTRICT
 static ZXC_NOINLINE int zxc_decode_block_spl_entropy(const zxc_cctx_t* RESTRICT ctx,
                                                      const uint8_t* RESTRICT src, size_t src_size,
                                                      uint8_t* RESTRICT dst, size_t dst_capacity);
+#ifndef ZXC_NO_DICT
 static ZXC_NOINLINE int zxc_decode_block_spl_entropy_dict(const zxc_cctx_t* RESTRICT ctx,
                                                           const uint8_t* RESTRICT src,
                                                           size_t src_size, uint8_t* RESTRICT dst,
                                                           size_t dst_capacity);
+#endif  // ZXC_NO_DICT
 static ZXC_NOINLINE int zxc_decode_block_spl_entropy_safe(const zxc_cctx_t* RESTRICT ctx,
                                                           const uint8_t* RESTRICT src,
                                                           size_t src_size, uint8_t* RESTRICT dst,
                                                           size_t dst_capacity);
+
+/**
+ * @brief First literal position a 4x batch may not start from, for RAW literals.
+ *
+ * They sit in the payload: a batch may overrun @p l_end into the next sections,
+ * never past @p src_end. The caller rejects a final overrun.
+ *
+ * @param[in] l_ptr   Start of the literals.
+ * @param[in] l_end   End of the literals.
+ * @param[in] src_end End of the payload.
+ * @param[in] take    Literal bytes a batch takes unchecked.
+ * @return @p l_end + 1, less when the payload ends too soon; at least @p l_ptr.
+ */
+static ZXC_ALWAYS_INLINE const uint8_t* zxc_raw_lit_stop(const uint8_t* l_ptr, const uint8_t* l_end,
+                                                         const uint8_t* src_end,
+                                                         const size_t take) {
+    const size_t reach = take + ZXC_PAD_SIZE;  // plus the wild copy
+    if ((size_t)(src_end - l_ptr) < reach) return l_ptr;
+    const uint8_t* const last = src_end - reach;
+    return (last < l_end ? last : l_end) + 1;
+}
 
 /**
  * @brief Unified SPL (split streams) block decoder body, shared by the fast,
@@ -834,20 +896,15 @@ static ZXC_ALWAYS_INLINE int zxc_decode_block_spl_impl(const zxc_cctx_t* RESTRIC
         gh.enc_lit == ZXC_SECTION_ENCODING_HUFFMAN_DICT) {
         if (UNLIKELY(lit_stream_size > (size_t)(src + src_size - p_curr)))
             return ZXC_ERROR_CORRUPT_DATA;
-        if (required_size == 0) {
-            l_ptr = p_curr;
-            l_end = p_curr;
-        } else {
-            if (UNLIKELY(required_size > dst_capacity || required_size > SIZE_MAX - ZXC_PAD_SIZE))
-                return ZXC_ERROR_DST_TOO_SMALL;
-            const int rc =
-                (gh.enc_lit == ZXC_SECTION_ENCODING_HUFFMAN)
-                    ? zxc_decode_lit_pivco(ctx, p_curr, lit_stream_size, required_size)
-                    : zxc_decode_lit_pivco_dict(ctx, p_curr, lit_stream_size, required_size);
-            if (UNLIKELY(rc != ZXC_OK)) return rc;
-            l_ptr = ctx->lit_buffer;
-            l_end = ctx->lit_buffer + required_size;
-        }
+        // Even with n_literals == 0: the table checks live there.
+        if (UNLIKELY(required_size > dst_capacity || required_size > SIZE_MAX - ZXC_PAD_SIZE))
+            return ZXC_ERROR_DST_TOO_SMALL;
+        const int rc = (gh.enc_lit == ZXC_SECTION_ENCODING_HUFFMAN)
+                           ? zxc_decode_lit_pivco(ctx, p_curr, lit_stream_size, required_size)
+                           : zxc_decode_lit_pivco_dict(ctx, p_curr, lit_stream_size, required_size);
+        if (UNLIKELY(rc != ZXC_OK)) return rc;
+        l_ptr = ctx->lit_buffer;
+        l_end = ctx->lit_buffer + required_size;
     } else if (gh.enc_lit == ZXC_SECTION_ENCODING_RLE) {
         if (required_size > 0) {
             if (UNLIKELY(required_size > dst_capacity || required_size > SIZE_MAX - ZXC_PAD_SIZE))
@@ -978,15 +1035,14 @@ static ZXC_ALWAYS_INLINE int zxc_decode_block_spl_impl(const zxc_cctx_t* RESTRIC
     const size_t d_margin_4x = 4 * ZXC_SPL_MAX_INLINE_OUT_PER_SEQ + ZXC_PAD_SIZE + 4;
     const uint8_t* const d_end_safe = (dst_capacity > d_margin_4x) ? d_end - d_margin_4x : dst;
 
-    // Literal margin for the 4x loops: without a varint, ll <= 14 per sequence,
-    // so 4 * 14 = 56. Past that margin only the cold varint path checks l_ptr.
-    const size_t spl_sz_lit = (size_t)(l_end - l_ptr);
+    // Literal bound of the 4x loops: without a varint a batch takes 4 * 14 = 56
+    // bytes unchecked. RAW literals have the rest of the payload behind them, so
+    // a batch may start anywhere up to l_end and is checked after the loops.
     const size_t spl_margin_4x = 4 * (ZXC_TOKEN_LL_MASK - 1);  // 56
-    const size_t spl_margin_1x = ZXC_TOKEN_LL_MASK - 1;        // 14
-    const uint8_t* const l_end_safe_4x =
-        (spl_sz_lit > spl_margin_4x) ? l_end - spl_margin_4x : l_ptr;
-    const uint8_t* const l_end_safe_1x =
-        (spl_sz_lit > spl_margin_1x) ? l_end - spl_margin_1x : l_ptr;
+    const uint8_t* const l_stop_4x =
+        (gh.enc_lit == ZXC_SECTION_ENCODING_RAW)
+            ? zxc_raw_lit_stop(l_ptr, l_end, src + src_size, spl_margin_4x)
+            : ((size_t)(l_end - l_ptr) > spl_margin_4x ? l_end - spl_margin_4x : l_ptr);
 
     uint32_t n_seq = gh.n_sequences;
 
@@ -1001,7 +1057,7 @@ static ZXC_ALWAYS_INLINE int zxc_decode_block_spl_impl(const zxc_cctx_t* RESTRIC
     // --- SAFE Loop: offset validation until d_bounds (4x unroll) ---
     if (safe) {
         // SAFE variant: save per-batch state so overflow can rollback.
-        while (n_seq >= 4 && d_ptr < d_end_safe && l_ptr < l_end_safe_4x && d_ptr < d_bounds) {
+        while (n_seq >= 4 && d_ptr < d_end_safe && l_ptr < l_stop_4x && d_ptr < d_bounds) {
             const uint8_t* const t_save = t_ptr;
             const uint8_t* const o_save = o_ptr;
             const uint8_t* const e_save = e_ptr;
@@ -1019,14 +1075,14 @@ static ZXC_ALWAYS_INLINE int zxc_decode_block_spl_impl(const zxc_cctx_t* RESTRIC
             break;
         }
     } else {
-        while (n_seq >= 4 && d_ptr < d_end_safe && l_ptr < l_end_safe_4x && d_ptr < d_bounds) {
+        while (n_seq >= 4 && d_ptr < d_end_safe && l_ptr < l_stop_4x && d_ptr < d_bounds) {
             DECODE_SPL_BATCH_4X(DECODE_MATCH_SAFE, return ZXC_ERROR_OVERFLOW);
         }
     }
 
     // --- FAST Loop: After threshold, no offset validation needed (4x unroll) ---
     if (safe) {
-        while (n_seq >= 4 && d_ptr < d_end_safe && l_ptr < l_end_safe_4x) {
+        while (n_seq >= 4 && d_ptr < d_end_safe && l_ptr < l_stop_4x) {
             const uint8_t* const t_save = t_ptr;
             const uint8_t* const o_save = o_ptr;
             const uint8_t* const e_save = e_ptr;
@@ -1044,13 +1100,16 @@ static ZXC_ALWAYS_INLINE int zxc_decode_block_spl_impl(const zxc_cctx_t* RESTRIC
             break;
         }
     } else {
-        while (n_seq >= 4 && d_ptr < d_end_safe && l_ptr < l_end_safe_4x) {
+        while (n_seq >= 4 && d_ptr < d_end_safe && l_ptr < l_stop_4x) {
             DECODE_SPL_BATCH_4X(DECODE_MATCH_FAST, return ZXC_ERROR_OVERFLOW);
         }
     }
 
+    // Only corrupt input leaves l_ptr past l_end; the loops below rely on it.
+    if (UNLIKELY(l_ptr > l_end)) return ZXC_ERROR_CORRUPT_DATA;
+
     // --- Remaining 1 sequence (Fast Path) ---
-    while (n_seq > 0 && d_ptr < d_end_safe && l_ptr < l_end_safe_1x) {
+    while (n_seq > 0) {
         // Save pointers before reading (in case we need to fall back to Safe Path)
         const uint8_t* t_save = t_ptr;
         const uint8_t* o_save = o_ptr;
@@ -1067,15 +1126,13 @@ static ZXC_ALWAYS_INLINE int zxc_decode_block_spl_impl(const zxc_cctx_t* RESTRIC
             o_ptr += sizeof(uint16_t);
         }
 
-        if (UNLIKELY(ll == ZXC_TOKEN_LL_MASK)) {
-            ll += zxc_read_varint(&e_ptr, e_end);
-            if (UNLIKELY(ll > (size_t)(l_end - l_ptr))) return ZXC_ERROR_OVERFLOW;
-        }
+        if (UNLIKELY(ll == ZXC_TOKEN_LL_MASK)) ll += zxc_read_varint(&e_ptr, e_end);
         if (UNLIKELY(ml == ZXC_TOKEN_ML_MASK)) ml += zxc_read_varint(&e_ptr, e_end);
         ml += ZXC_LZ_MIN_MATCH_LEN;
 
         // Check bounds before wild copies - if too close to end, fall back to Safe Path
-        if (UNLIKELY(ll + ml + ZXC_PAD_SIZE > (size_t)(d_end - d_ptr))) {
+        if (UNLIKELY(ll + ml + ZXC_PAD_SIZE > (size_t)(d_end - d_ptr) ||
+                     ll > (size_t)(l_end - l_ptr))) {
             t_ptr = t_save;
             o_ptr = o_save;
             e_ptr = e_save;
@@ -1096,7 +1153,7 @@ static ZXC_ALWAYS_INLINE int zxc_decode_block_spl_impl(const zxc_cctx_t* RESTRIC
         if (UNLIKELY(d_ptr < d_bounds && (size_t)(d_ptr - d_floor) < offset))
             return ZXC_ERROR_BAD_OFFSET;
 
-        // The loop entry check guarantees ll + ml + ZXC_PAD_SIZE bytes of
+        // The check above guarantees ll + ml + ZXC_PAD_SIZE bytes of
         // headroom, so the wild-copy ladder (incl. overlap/fill runs) is safe.
         zxc_decode_copy_match_spl(d_ptr, offset, ml);
         d_ptr += ml;
@@ -1136,7 +1193,6 @@ static ZXC_ALWAYS_INLINE int zxc_decode_block_spl_impl(const zxc_cctx_t* RESTRIC
 
     // --- Trailing Literals ---
     // Copy remaining literals from source stream (literal exhaustion)
-    if (UNLIKELY(l_ptr > l_end)) return ZXC_ERROR_CORRUPT_DATA;
     if (UNLIKELY(d_ptr > d_end)) return ZXC_ERROR_OVERFLOW;
 
     const size_t remaining_literals = (size_t)(l_end - l_ptr);
@@ -1211,20 +1267,16 @@ static ZXC_ALWAYS_INLINE int zxc_decode_block_pak_impl(const zxc_cctx_t* RESTRIC
     const uint8_t* const d_end = dst + dst_capacity;
     // Lowest address a match may reach: the dictionary prefix if any, else dst.
     const uint8_t* const d_floor = dst - dict_size;
-    const uint8_t* const d_end_safe =
-        (dst_capacity > ZXC_PAD_SIZE * 4) ? d_end - (ZXC_PAD_SIZE * 4) : dst;  // 128
     // 4x loop margin: four sequences of inline output (ll <= 254, ml <= 254 + 5,
     // longer ones escape and check themselves) plus the wild-copy overshoot:
     // 4 x 513 + 32 = 2084, all of ZXC_DECOMPRESS_TAIL_PAD.
     const uint8_t* const d_end_fast =
         (dst_capacity > ZXC_DECOMPRESS_TAIL_PAD) ? d_end - ZXC_DECOMPRESS_TAIL_PAD : dst;
 
-    // Literal margin for the PAK loops: without a varint, ll <= 254 per sequence,
-    // so 4 * 254 = 1016. Past that only the cold varint path checks l_ptr.
-    const size_t pak_margin_4x = 4 * (ZXC_SEQ_LL_MASK - 1);  // 1016
-    const size_t pak_margin_1x = ZXC_SEQ_LL_MASK - 1;        // 254
-    const uint8_t* const l_end_safe_4x = (sz_lit > pak_margin_4x) ? l_end - pak_margin_4x : l_ptr;
-    const uint8_t* const l_end_safe_1x = (sz_lit > pak_margin_1x) ? l_end - pak_margin_1x : l_ptr;
+    // Literal bound of the 4x loops: without a varint a batch takes 4 * 254 = 1016
+    // bytes unchecked, see the SPL twin.
+    const uint8_t* const l_stop_4x =
+        zxc_raw_lit_stop(l_ptr, l_end, src + src_size, 4 * (ZXC_SEQ_LL_MASK - 1));
 
     uint32_t n_seq = gh.n_sequences;
 
@@ -1239,7 +1291,7 @@ static ZXC_ALWAYS_INLINE int zxc_decode_block_pak_impl(const zxc_cctx_t* RESTRIC
         // SAFE variant: save per-batch state so an OVERFLOW can rollback and
         // hand over to the 1x loop / Safe Path. Wild writes already committed
         // are deterministically overwritten when the 1x loop replays.
-        while (n_seq >= 4 && d_ptr < d_end_fast && l_ptr < l_end_safe_4x && d_ptr < d_bounds) {
+        while (n_seq >= 4 && d_ptr < d_end_fast && l_ptr < l_stop_4x && d_ptr < d_bounds) {
             const uint8_t* const t_save = seq_ptr;
             const uint8_t* const e_save = extras_ptr;
             uint8_t* const d_save = d_ptr;
@@ -1255,14 +1307,49 @@ static ZXC_ALWAYS_INLINE int zxc_decode_block_pak_impl(const zxc_cctx_t* RESTRIC
             break;
         }
     } else {
-        while (n_seq >= 4 && d_ptr < d_end_fast && l_ptr < l_end_safe_4x && d_ptr < d_bounds) {
+        while (n_seq >= 4 && d_ptr < d_end_fast && l_ptr < l_stop_4x && d_ptr < d_bounds) {
             DECODE_PAK_BATCH_4X(DECODE_MATCH_SAFE, return ZXC_ERROR_OVERFLOW, (void)0);
         }
     }
 
-    // --- SAFE Loop tail: remaining sequences with offset validation (1x) ---
-    while (n_seq > 0 && d_ptr < d_end_safe && d_ptr < d_bounds) {
-        uint32_t seq = zxc_le32(seq_ptr);
+    // --- FAST Loop: After threshold, check large margin to avoid individual bounds checks ---
+    if (safe) {
+        // A rollback above can stop short of d_bounds: offsets still need checking.
+        if (d_ptr >= d_bounds) {
+            while (n_seq >= 4 && d_ptr < d_end_fast && l_ptr < l_stop_4x) {
+                const uint8_t* const t_save = seq_ptr;
+                const uint8_t* const e_save = extras_ptr;
+                uint8_t* const d_save = d_ptr;
+                const uint8_t* const l_save = l_ptr;
+                DECODE_PAK_BATCH_4X(DECODE_MATCH_FAST, goto rollback_fast_4x,
+                                    ZXC_PREFETCH_READ(l_ptr + ZXC_CACHE_LINE_SIZE));
+                continue;
+
+            rollback_fast_4x:
+                seq_ptr = t_save;
+                extras_ptr = e_save;
+                d_ptr = d_save;
+                l_ptr = l_save;
+                break;
+            }
+        }
+    } else {
+        while (n_seq >= 4 && d_ptr < d_end_fast && l_ptr < l_stop_4x) {
+            DECODE_PAK_BATCH_4X(DECODE_MATCH_FAST, return ZXC_ERROR_OVERFLOW,
+                                ZXC_PREFETCH_READ(l_ptr + ZXC_CACHE_LINE_SIZE));
+        }
+    }
+
+    // Only corrupt input leaves l_ptr past l_end; the loops below rely on it.
+    if (UNLIKELY(l_ptr > l_end)) return ZXC_ERROR_CORRUPT_DATA;
+
+    // --- Remaining 1 sequence (Fast Path) ---
+    while (n_seq > 0) {
+        // Save state for fallback
+        const uint8_t* seq_save = seq_ptr;
+        const uint8_t* ext_save = extras_ptr;
+
+        const uint32_t seq = zxc_le32(seq_ptr);
         seq_ptr += sizeof(uint32_t);
 
         uint64_t ll = seq >> ZXC_SEQ_LL_SHIFT;
@@ -1272,80 +1359,10 @@ static ZXC_ALWAYS_INLINE int zxc_decode_block_pak_impl(const zxc_cctx_t* RESTRIC
         uint64_t ml = m_bits + ZXC_LZ_MIN_MATCH_LEN;
         if (UNLIKELY(m_bits == ZXC_SEQ_ML_MASK)) ml += zxc_read_varint(&extras_ptr, extras_end);
 
-        uint32_t offset = (seq & ZXC_SEQ_OFF_MASK) + ZXC_LZ_OFFSET_BIAS;
-
-        // Strict bounds check: sequence must fit, AND wild copies must not overshoot
-        // Check both destination (d_ptr) and source literal stream (l_ptr)
+        // Too close to the end for wild copies: fall back to Safe Path. The
+        // literal one reads on into ZXC_BLOCK_LIT_SLACK.
         if (UNLIKELY(ll + ml + ZXC_PAD_SIZE > (size_t)(d_end - d_ptr) ||
-                     ll + ZXC_PAD_SIZE > (size_t)(l_end - l_ptr))) {
-            // Fallback to exact copy (slow but safe)
-            if (UNLIKELY(ll + ml > (size_t)(d_end - d_ptr) || ll > (size_t)(l_end - l_ptr)))
-                return ZXC_ERROR_OVERFLOW;
-            ZXC_MEMCPY(d_ptr, l_ptr, ll);
-            l_ptr += ll;
-            d_ptr += ll;
-
-            if (UNLIKELY((size_t)(d_ptr - d_floor) < offset)) return ZXC_ERROR_BAD_OFFSET;
-            const uint8_t* match_src = d_ptr - offset;
-
-            zxc_decode_copy_match_exact(d_ptr, match_src, offset, ml);
-            d_ptr += ml;
-        } else {
-            zxc_decode_copy_literals(d_ptr, l_ptr, ll);
-            l_ptr += ll;
-            d_ptr += ll;
-            DECODE_MATCH_SAFE(ml, offset, zxc_decode_copy_match);
-        }
-        n_seq--;
-    }
-
-    // --- FAST Loop: After threshold, check large margin to avoid individual bounds checks ---
-    if (safe) {
-        while (n_seq >= 4 && d_ptr < d_end_fast && l_ptr < l_end_safe_4x) {
-            const uint8_t* const t_save = seq_ptr;
-            const uint8_t* const e_save = extras_ptr;
-            uint8_t* const d_save = d_ptr;
-            const uint8_t* const l_save = l_ptr;
-            DECODE_PAK_BATCH_4X(DECODE_MATCH_FAST, goto rollback_fast_4x,
-                                ZXC_PREFETCH_READ(l_ptr + ZXC_CACHE_LINE_SIZE));
-            continue;
-
-        rollback_fast_4x:
-            seq_ptr = t_save;
-            extras_ptr = e_save;
-            d_ptr = d_save;
-            l_ptr = l_save;
-            break;
-        }
-    } else {
-        while (n_seq >= 4 && d_ptr < d_end_fast && l_ptr < l_end_safe_4x) {
-            DECODE_PAK_BATCH_4X(DECODE_MATCH_FAST, return ZXC_ERROR_OVERFLOW,
-                                ZXC_PREFETCH_READ(l_ptr + ZXC_CACHE_LINE_SIZE));
-        }
-    }
-
-    // --- Remaining 1 sequence (Fast Path) ---
-    while (n_seq > 0 && d_ptr < d_end_safe && l_ptr < l_end_safe_1x) {
-        // Save state for fallback
-        const uint8_t* seq_save = seq_ptr;
-        const uint8_t* ext_save = extras_ptr;
-
-        const uint32_t seq = zxc_le32(seq_ptr);
-        seq_ptr += sizeof(uint32_t);
-
-        uint64_t ll = seq >> ZXC_SEQ_LL_SHIFT;
-        if (UNLIKELY(ll == ZXC_SEQ_LL_MASK)) {
-            ll += zxc_read_varint(&extras_ptr, extras_end);
-            if (UNLIKELY(ll > (size_t)(l_end - l_ptr))) return ZXC_ERROR_OVERFLOW;
-        }
-
-        uint32_t m_bits = (seq >> ZXC_SEQ_ML_SHIFT) & ZXC_SEQ_ML_MASK;
-        uint64_t ml = m_bits + ZXC_LZ_MIN_MATCH_LEN;
-        if (UNLIKELY(m_bits == ZXC_SEQ_ML_MASK)) ml += zxc_read_varint(&extras_ptr, extras_end);
-
-        // Strict bounds checks (including wild copy overrun safety)
-        if (UNLIKELY(ll + ml + ZXC_PAD_SIZE > (size_t)(d_end - d_ptr) ||
-                     ll + ZXC_PAD_SIZE > (size_t)(l_end - l_ptr))) {
+                     ll > (size_t)(l_end - l_ptr))) {
             seq_ptr = seq_save;
             extras_ptr = ext_save;
             break;
@@ -1359,7 +1376,7 @@ static ZXC_ALWAYS_INLINE int zxc_decode_block_pak_impl(const zxc_cctx_t* RESTRIC
         if (UNLIKELY(d_ptr < d_bounds && (size_t)(d_ptr - d_floor) < offset))
             return ZXC_ERROR_BAD_OFFSET;
 
-        // The loop entry check guarantees ll + ml + ZXC_PAD_SIZE bytes of
+        // The check above guarantees ll + ml + ZXC_PAD_SIZE bytes of
         // headroom, so the wild-copy ladder (incl. overlap/fill runs) is safe.
         zxc_decode_copy_match(d_ptr, offset, ml);
         d_ptr += ml;
@@ -1395,7 +1412,6 @@ static ZXC_ALWAYS_INLINE int zxc_decode_block_pak_impl(const zxc_cctx_t* RESTRIC
 
     // --- Trailing Literals ---
     // Copy remaining literals from source stream (literal exhaustion)
-    if (UNLIKELY(l_ptr > l_end)) return ZXC_ERROR_CORRUPT_DATA;
     if (UNLIKELY(d_ptr > d_end)) return ZXC_ERROR_OVERFLOW;
 
     const size_t remaining_literals = (size_t)(l_end - l_ptr);
@@ -1418,6 +1434,7 @@ static ZXC_NOINLINE int zxc_decode_block_spl_entropy(const zxc_cctx_t* RESTRICT 
     return zxc_decode_block_spl_impl(ctx, src, src_size, dst, dst_capacity, 0, 0, 1);
 }
 
+#ifndef ZXC_NO_DICT
 static ZXC_NOINLINE int zxc_decode_block_spl_entropy_dict(const zxc_cctx_t* RESTRICT ctx,
                                                           const uint8_t* RESTRICT src,
                                                           const size_t src_size,
@@ -1425,6 +1442,7 @@ static ZXC_NOINLINE int zxc_decode_block_spl_entropy_dict(const zxc_cctx_t* REST
                                                           const size_t dst_capacity) {
     return zxc_decode_block_spl_impl(ctx, src, src_size, dst, dst_capacity, 0, 1, 1);
 }
+#endif  // ZXC_NO_DICT
 
 static ZXC_NOINLINE int zxc_decode_block_spl_entropy_safe(const zxc_cctx_t* RESTRICT ctx,
                                                           const uint8_t* RESTRICT src,
@@ -1471,6 +1489,7 @@ static int zxc_decode_block_pak(const zxc_cctx_t* RESTRICT ctx, const uint8_t* R
     return zxc_decode_block_pak_impl(ctx, src, src_size, dst, dst_capacity, 0, 0);
 }
 
+#ifndef ZXC_NO_DICT
 /**
  * @brief Decode a SPL block against a dictionary prefix (cold path).
  *
@@ -1491,7 +1510,9 @@ static ZXC_NOINLINE int zxc_decode_block_spl_dict(const zxc_cctx_t* RESTRICT ctx
                                                   const size_t dst_capacity) {
     return zxc_decode_block_spl_impl(ctx, src, src_size, dst, dst_capacity, 0, 1, 0);
 }
+#endif  // ZXC_NO_DICT
 
+#ifndef ZXC_NO_DICT
 /**
  * @brief Decode a PAK block against a dictionary prefix (cold path).
  *
@@ -1511,6 +1532,7 @@ static ZXC_NOINLINE int zxc_decode_block_pak_dict(const zxc_cctx_t* RESTRICT ctx
                                                   const size_t dst_capacity) {
     return zxc_decode_block_pak_impl(ctx, src, src_size, dst, dst_capacity, 0, 1);
 }
+#endif  // ZXC_NO_DICT
 
 /**
  * @brief Decode a SPL block with the strict-tail safe loop (no wild copies).
@@ -1587,6 +1609,7 @@ static ZXC_ALWAYS_INLINE int zxc_decompress_chunk_wrapper_body(
     uint8_t* RESTRICT dst, const size_t dst_cap, const uint64_t block_index, const int has_dict,
     const int safe) {
     if (UNLIKELY(src_sz < ZXC_BLOCK_HEADER_SIZE)) return ZXC_ERROR_SRC_TOO_SMALL;
+    if (UNLIKELY(!zxc_block_header_ok(src))) return ZXC_ERROR_BAD_HEADER;
 
     const uint8_t type = src[0];
     const uint32_t comp_sz = zxc_le32(src + 3);
@@ -1655,6 +1678,7 @@ int zxc_decompress_chunk_wrapper(const zxc_cctx_t* RESTRICT ctx, const uint8_t* 
     return zxc_decompress_chunk_wrapper_body(ctx, src, src_sz, dst, dst_cap, block_index, 0, 0);
 }
 
+#ifndef ZXC_NO_DICT
 /**
  * @brief Public dictionary chunk decoder.
  *
@@ -1676,6 +1700,7 @@ int zxc_decompress_chunk_wrapper_dict(const zxc_cctx_t* RESTRICT ctx, const uint
                                       const size_t dst_cap, const uint64_t block_index) {
     return zxc_decompress_chunk_wrapper_body(ctx, src, src_sz, dst, dst_cap, block_index, 1, 0);
 }
+#endif  // ZXC_NO_DICT
 
 /**
  * @brief Public strict-tail safe chunk decoder (dst_cap == exact decoded size).
@@ -1699,3 +1724,5 @@ int zxc_decompress_chunk_wrapper_safe(const zxc_cctx_t* RESTRICT ctx, const uint
                                       const size_t dst_cap, const uint64_t block_index) {
     return zxc_decompress_chunk_wrapper_body(ctx, src, src_sz, dst, dst_cap, block_index, 0, 1);
 }
+
+#endif  // ZXC_VARIANT_PRIMARY || !ZXC_LZ_DECODER_DEFAULT
