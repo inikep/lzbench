@@ -173,6 +173,20 @@ static inline int zxc_popcount64(const uint64_t v) {
 
 /** @} */ /* end of Population Count */
 
+/**
+ * @name 64-bit Division
+ * @brief @c ZXC_DIV_U64(n, d): unsigned 64-bit quotient. Default: the operator,
+ * a libgcc call on 32-bit targets; a kernel, which has none, maps it onto
+ * @c div64_u64.
+ * @{
+ */
+
+#ifndef ZXC_DIV_U64
+#define ZXC_DIV_U64(n, d) ((uint64_t)(n) / (uint64_t)(d))
+#endif
+
+/** @} */ /* end of 64-bit Division */
+
 /** @} */ /* end of addtogroup internal */
 
 #endif /* ZXC_DEPS_H */

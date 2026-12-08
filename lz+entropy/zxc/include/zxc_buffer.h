@@ -41,7 +41,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include "zxc_constants.h"
+#include "zxc_constants.h"  // IWYU pragma: keep
 #include "zxc_export.h"
 #include "zxc_opts.h"
 
@@ -244,9 +244,26 @@ ZXC_EXPORT uint64_t zxc_get_decompressed_size(const void* src, const size_t src_
  *
  * @param[in] src       Compressed buffer.
  * @param[in] src_size  Compressed size in bytes.
- * @return Dictionary ID, or 0 if no dictionary is required or the buffer is invalid.
+ * @return Dictionary ID, or 0 if no dictionary is required, the buffer is too
+ *         small or the magic word is wrong; the rest of the header is not
+ *         checked. 0 is also a valid ID: zxc_requires_dict() tells them apart
+ *         and validates the header.
  */
 ZXC_EXPORT uint32_t zxc_get_dict_id(const void* src, size_t src_size);
+
+/**
+ * @brief Tells whether an archive requires a dictionary, from its header.
+ *
+ * The header's dictionary flag alone decides: a required dictionary may have
+ * ID 0, which zxc_get_dict_id() cannot tell from none. Only the first
+ * @ref ZXC_FILE_HEADER_SIZE bytes are read.
+ *
+ * @param[in] src       Compressed buffer.
+ * @param[in] src_size  Compressed size in bytes.
+ * @return 1 if a dictionary is required, 0 if not, or a negative @ref zxc_error_t
+ *         for an invalid header.
+ */
+ZXC_EXPORT int zxc_requires_dict(const void* src, size_t src_size);
 
 /**
  * @brief What a frame's header and footer declare, read without decoding.
@@ -260,7 +277,7 @@ typedef struct {
     uint64_t compressed_size;   /**< Compressed bytes of the frame, footer included. */
     uint64_t digest;            /**< Archive digest; 0 when @c has_checksum is 0. */
     size_t block_size;          /**< Block size, 4 KB to 2 MB. */
-    uint32_t dict_id;           /**< Dictionary the frame needs; 0 for none. */
+    uint32_t dict_id;           /**< Dictionary ID; 0 is none or ID 0, see zxc_requires_dict(). */
     uint8_t format_version;     /**< Format version of the frame. */
     uint8_t has_checksum;       /**< 1 when blocks carry checksums and the footer a digest. */
     uint8_t has_seek_table;     /**< 1 when a seek table precedes the footer. */
@@ -410,6 +427,41 @@ ZXC_EXPORT int64_t zxc_compress_block(zxc_cctx* cctx, const void* src, size_t sr
                                       size_t dst_capacity);
 
 /**
+ * @brief Compresses as much of @p src as fits in @p dst_capacity bytes into a
+ *        single block: fixed-output compression.
+ *
+ * Same format as zxc_compress_block(); decode with zxc_decompress_block(),
+ * @p *src_size being the decompressed size. A call costs about one
+ * zxc_compress_block() of 3x @p dst_capacity of input (2x at levels 1-2, plus
+ * a level-5 pre-pass at levels 6-7), a few more on highly compressible data,
+ * each window at most 8x the one before.
+ * The output depends only on the arguments and the context's parameters.
+ *
+ * A RAW block is written unless a compressed one holds more input, or as much
+ * in fewer bytes, as with zxc_compress_block(). An enabled checksum counts
+ * within @p dst_capacity. A heap context may grow up to
+ * min(@p *src_size, @ref ZXC_BLOCK_SIZE_MAX) (see zxc_estimate_cctx_memory()).
+ *
+ * @param[in,out] cctx         Reusable compression context; its dictionary applies.
+ * @param[in]     src          Source data.
+ * @param[in,out] src_size     In: bytes available in @p src, clamped to
+ *                             @ref ZXC_BLOCK_SIZE_MAX or a static context's
+ *                             block size. Out, on success: bytes the block holds.
+ * @param[out]    dst          Destination buffer.
+ * @param[in]     dst_capacity Maximum block size.
+ *
+ * @note @p src and @p dst must not overlap (same contract as memcpy).
+ *
+ * @return Compressed block size (> 0, at most @p dst_capacity), or a negative
+ *         @ref zxc_error_t code: @ref ZXC_ERROR_NULL_INPUT on a NULL pointer or a
+ *         zero size; @ref ZXC_ERROR_DST_TOO_SMALL when @p dst_capacity cannot
+ *         hold a block header plus one byte (plus a checksum when enabled);
+ *         @ref ZXC_ERROR_MEMORY when growing the context's buffers fails.
+ */
+ZXC_EXPORT int64_t zxc_compress_block_destsize(zxc_cctx* cctx, const void* src, size_t* src_size,
+                                               void* dst, size_t dst_capacity);
+
+/**
  * @brief Decompresses a single block produced by zxc_compress_block().
  *
  * One format-conformant block per call: @p dst_capacity must not exceed
@@ -431,6 +483,8 @@ ZXC_EXPORT int64_t zxc_compress_block(zxc_cctx* cctx, const void* src, size_t sr
  * @note @p src and @p dst must not overlap (same contract as memcpy).
  *
  * @return Decompressed size (> 0), or a negative @ref zxc_error_t;
+ *         @ref ZXC_ERROR_BAD_HEADER if the block header fails its checksum or
+ *         has non-zero flags or reserved bytes;
  *         @ref ZXC_ERROR_BAD_BLOCK_SIZE if @p dst_capacity exceeds the
  *         per-block limit. Static context: the carved block is the effective
  *         capacity; a larger block is @ref ZXC_ERROR_BAD_BLOCK_SIZE while it
@@ -477,21 +531,32 @@ ZXC_EXPORT int64_t zxc_decompress_block_safe(zxc_dctx* dctx, const void* src, co
                                              void* dst, const size_t dst_capacity);
 
 /**
- * @brief Estimates peak compression memory for a given block size and level.
+ * @brief Estimates peak compression memory for a block size, level and dictionary.
  *
- * Totals everything @ref zxc_compress_block reserves for a @p src_size block:
- * per-chunk working buffers (chain table, literals, sequence/token/offset/extras),
- * the fixed hash tables and match-split histograms, and cache-line padding. At
- * @p level >= 6 it also counts the `opt_scratch` region: ~8.125 x @p src_size for
- * the optimal parser. Lazy-allocated on the first level-6 call, then kept for the cctx's lifetime.
+ * Counts the working buffers, hash tables and padding. Level >= 6 adds the
+ * optimal-parser scratch (~8.125 x the block size). A dictionary carves the
+ * buffers for [dict | block] and adds its copy and the seeded-table snapshot
+ * (~160 KB + 3 x @p dict_size, plus up to 256 KB + 4 x @p dict_size at
+ * level >= 6). Replacing a dictionary briefly holds two copies, not counted.
  *
- * @param[in] src_size Uncompressed block size in bytes.
- * @param[in] level    Compression level (1..7). Levels <= 5 share the same
- *                     persistent footprint; levels >= 6 add the optimal-parser
- *                     scratch.
- * @return Estimated peak cctx memory in bytes, or 0 if @p src_size is 0.
+ * @param[in] src_size  Block size: @ref ZXC_C_BLOCK_SIZE for zxc_compress_cctx();
+ *                      the larger of it and the largest input for
+ *                      zxc_compress_block() or zxc_compress_block_destsize().
+ * @param[in] level     Compression level (1..7).
+ * @param[in] dict_size Size of the attached dictionary, or 0.
+ * @return Estimated peak cctx memory in bytes, or 0 if @p src_size is 0 or too
+ *         large, @p level is outside 1..7, or @p dict_size is too large (or
+ *         not 0 without dictionary support).
  */
-ZXC_EXPORT size_t zxc_estimate_cctx_size(size_t src_size, int level);
+ZXC_EXPORT size_t zxc_estimate_cctx_memory(size_t src_size, int level, size_t dict_size);
+
+/**
+ * @brief Estimates peak compression memory, without a dictionary.
+ *
+ * @deprecated Returns zxc_estimate_cctx_memory(@p src_size, @p level, 0).
+ *             To be removed in 2.0.
+ */
+ZXC_DEPRECATED_EXPORT size_t zxc_estimate_cctx_size(size_t src_size, int level);
 
 /** @} */ /* end of block_api */
 
@@ -573,7 +638,8 @@ ZXC_EXPORT int zxc_cctx_get_param(const zxc_cctx* cctx, zxc_cparam_t param, int6
  * @param[in]     dict_huf  Shared literal table, or NULL.
  * @return @ref ZXC_OK; @ref ZXC_ERROR_DICT_TOO_LARGE above the maximum;
  *         @ref ZXC_ERROR_DICT_UNSUPPORTED on a static context, which has no
- *         room for the dictionary prefix; @ref ZXC_ERROR_MEMORY when the copy
+ *         room for the dictionary prefix, or when the library was built
+ *         without dictionary support; @ref ZXC_ERROR_MEMORY when the copy
  *         cannot be allocated. A refused call leaves the attached dictionary.
  */
 ZXC_EXPORT int zxc_cctx_set_dict(zxc_cctx* cctx, const void* dict, size_t dict_size,
@@ -607,9 +673,10 @@ ZXC_EXPORT int zxc_cctx_reset(zxc_cctx* cctx);
  * @brief Compresses data using a reusable context.
  *
  * Like zxc_compress(), but with the context's parameters (level, block size,
- * checksum, seek table, dictionary) and its buffers, which are re-carved only
- * when the block size or the dictionary changes, or when the level rises into
- * @ref ZXC_LEVEL_DENSITY for the first time. A static (caller-workspace)
+ * checksum, seek table, decode- or encode-speed policy, dictionary) and its
+ * buffers, which are re-carved only when the block size or the dictionary
+ * changes, or when the level rises into @ref ZXC_LEVEL_DENSITY for the first
+ * time. A static (caller-workspace)
  * context cannot grow: such a raise returns @ref ZXC_ERROR_BAD_LEVEL there.
  * @ref ZXC_C_SEEKABLE appends the seek table without allocating, static
  * contexts included.
@@ -682,7 +749,8 @@ ZXC_EXPORT int zxc_dctx_get_param(const zxc_dctx* dctx, zxc_dparam_t param, int6
  * @param[in]     dict_size Size of @p dict in bytes, at most @ref ZXC_DICT_SIZE_MAX.
  * @param[in]     dict_huf  Shared literal table, or NULL.
  * @return @ref ZXC_OK; @ref ZXC_ERROR_DICT_TOO_LARGE above the maximum;
- *         @ref ZXC_ERROR_DICT_UNSUPPORTED on a static context;
+ *         @ref ZXC_ERROR_DICT_UNSUPPORTED on a static context, or when the
+ *         library was built without dictionary support;
  *         @ref ZXC_ERROR_MEMORY when the copy cannot be allocated.
  */
 ZXC_EXPORT int zxc_dctx_set_dict(zxc_dctx* dctx, const void* dict, size_t dict_size,

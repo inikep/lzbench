@@ -267,7 +267,7 @@ zxc_cstream* zxc_cstream_create(const zxc_cctx* cfg) {
     if (cfg) cs->opts = *zxc_cctx_params(cfg);
 
     // Push streams take no dictionary yet (deferred until a need arises): the
-    // header id stays 0, so a dictionary here would produce archives that
+    // header never flags one, so a dictionary here would produce archives that
     // decode wrong elsewhere.
     if (UNLIKELY(cs->opts.dict || cs->opts.dict_size || cs->opts.dict_huf)) {
         ZXC_FREE(cs);
@@ -323,7 +323,7 @@ zxc_cstream* zxc_cstream_create(const zxc_cctx* cfg) {
  */
 static int cs_stage_file_header(zxc_cstream* cs) {
     const int w = zxc_write_file_header(cs->pending, cs->pending_cap, cs->block_size,
-                                        cs->opts.checksum_enabled, 0, 0);
+                                        cs->opts.checksum_enabled, 0, 0, 0);
     if (UNLIKELY(w < 0)) return w;  // LCOV_EXCL_LINE
     cs->pending_len = (size_t)w;
     cs->pending_pos = 0;
@@ -678,8 +678,8 @@ typedef enum {
  * @var zxc_dstream_s::after_frame
  *      Set once a frame is done: a header that follows must open with the magic word.
  * @var zxc_dstream_s::alloc_block_size
- *      Block size the @c payload, @c decoded and @c inner buffers were sized for:
- *      the next frame keeps them when it declares the same.
+ *      Block size the @c payload, @c decoded and @c inner buffers were sized for,
+ *      the largest seen so far: a frame keeps them unless it declares a larger one.
  * @var zxc_dstream_s::state
  *      Current state machine position (see @ref dstream_state_t).
  * @var zxc_dstream_s::error_code
@@ -886,19 +886,19 @@ static int ds_handle_need_file_header(zxc_dstream* ds, zxc_inbuf_t* in) {
     size_t bs = 0;
     int has_csum = 0;
     int has_seek = 0;
-    uint32_t dict_id = 0;
-    const int rc =
-        zxc_read_file_header(ds->scratch, ds->scratch_used, &bs, &has_csum, &dict_id, &has_seek);
+    int has_dict = 0;
+    const int rc = zxc_read_file_header(ds->scratch, ds->scratch_used, &bs, &has_csum, &has_dict,
+                                        NULL, &has_seek);
     if (UNLIKELY(rc != ZXC_OK)) return ds_set_error(ds, rc);  // LCOV_EXCL_LINE
     // Push streams take no dictionary yet, so an archive requiring one is refused.
-    if (UNLIKELY(dict_id != 0)) return ds_set_error(ds, ZXC_ERROR_DICT_REQUIRED);
+    if (UNLIKELY(has_dict)) return ds_set_error(ds, ZXC_ERROR_DICT_REQUIRED);
     ds->block_size = bs;
     ds->file_has_checksum = has_csum;
     ds->file_has_seek = has_seek;
 
-    // Payload + decoded buffers sized from block_size; a frame declaring the
-    // block size of the one before keeps them.
-    if (ds->alloc_block_size != ds->block_size) {
+    // Payload + decoded buffers sized from block_size, grow only: frames
+    // alternating block sizes would otherwise reallocate them at every header.
+    if (ds->alloc_block_size < ds->block_size) {
         ds_free_buffers(ds);
         const size_t pb = zxc_compress_block_bound(ds->block_size);
         // LCOV_EXCL_START
@@ -917,6 +917,8 @@ static int ds_handle_need_file_header(zxc_dstream* ds, zxc_inbuf_t* in) {
         ds->inner_initialized = 1;
         ds->alloc_block_size = ds->block_size;
     }
+    // The frame's geometry: the context may be sized for a larger block.
+    ds->inner.chunk_size = ds->block_size;
     ds->inner.checksum_enabled = ds->file_has_checksum && ds->opts.checksum_enabled;
 
     ds->frame_in = ZXC_FILE_HEADER_SIZE;
@@ -1026,14 +1028,14 @@ int64_t zxc_dstream_decompress(zxc_dstream* ds, zxc_outbuf_t* out, zxc_inbuf_t* 
             case DS_NEED_FILE_HEADER: {
                 const int rc = ds_handle_need_file_header(ds, in);
                 if (rc == 1) return (int64_t)produced;
-                if (rc < 0) return rc;
+                if (UNLIKELY(rc < 0)) return rc;
                 break;
             }
 
             case DS_NEED_BLOCK_HEADER: {
                 const int rc = ds_handle_need_block_header(ds, in);
                 if (rc == 1) return (int64_t)produced;
-                if (rc < 0) return rc;
+                if (UNLIKELY(rc < 0)) return rc;
                 break;
             }
 
@@ -1046,11 +1048,12 @@ int64_t zxc_dstream_decompress(zxc_dstream* ds, zxc_outbuf_t* out, zxc_inbuf_t* 
             }
 
             case DS_DECODE_BLOCK: {
-                const int direct = (out->size - out->pos) >= ds->decoded_cap;
+                // The frame's block plus margin: the kept buffers may be larger.
+                const size_t work_sz = ds->block_size + ZXC_DECOMPRESS_TAIL_PAD;
+                const int direct = (out->size - out->pos) >= work_sz;
                 uint8_t* const ddst = direct ? (uint8_t*)out->dst + out->pos : ds->decoded;
-                const int dsz =
-                    zxc_decompress_chunk_wrapper(&ds->inner, ds->payload, ds->payload_used, ddst,
-                                                 ds->decoded_cap, ds->block_index);
+                const int dsz = zxc_decompress_chunk_wrapper(
+                    &ds->inner, ds->payload, ds->payload_used, ddst, work_sz, ds->block_index);
                 if (UNLIKELY(dsz < 0)) return ds_set_error(ds, dsz);
                 ds->block_index++;
                 // Folded only when DS_VALIDATE_FOOTER will compare it.

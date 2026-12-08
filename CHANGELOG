@@ -42,7 +42,7 @@ v2.x.y (work-in-progress)
   with large windows on 32-bit and excessive memory use of long distance matching with small windows;
   only lib/ and the license and documentation files of the release are included (lzbench never built
   the legacy v0.x decoders or the deprecated zbuff API, and 1.6.0 disables legacy support by default)
-- updated zxc to 1.0.0 (by @hellobertrand)
+- updated zxc to 1.1.0 (by @hellobertrand)
 - improvement: `make check-updates` (tools/check-updates.py) lists codecs with a newer upstream version, from NAME_UPSTREAM in mk/<codec>.mk
 - improvement: the Makefile describes each codec in its own mk/<codec>.mk (objects, flags,
                platform checks) instead of spreading it over the 1,400-line Makefile;
