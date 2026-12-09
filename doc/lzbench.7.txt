@@ -15,6 +15,11 @@ SYNOPSIS
 
 OPTIONS
 
+   -Bf
+          append per-block (chunk) call times (ns) of every other iteration to CSV file f (not with -T)
+          columns: algname,filename,phase,pass,chunk,nanosec
+          every second iteration (pass 1, 3, ...) times every block, until 1M blocks are recorded
+          per phase; the results come from the untimed iterations (at least 2 iterations are run)
    -b#
           set block/chunk size to # KB {default: filesize} (max 1.7GB)
    -c#

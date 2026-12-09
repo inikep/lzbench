@@ -285,6 +285,46 @@ void print_time(lzbench_params_t *params, string_table_t& row)
 }
 
 
+/* -B samples of the current codec, kept in memory until print_stats(). */
+struct block_time_t { uint32_t chunk; uint64_t ns; };
+static std::vector<block_time_t> g_block_ctime, g_block_dtime;
+static const size_t MAX_BLOCK_TIMES = 1 << 20; // per phase; no further pass is timed once reached
+
+// Grows before a pass, so that no reallocation happens between its timed calls.
+static void reserve_block_times(std::vector<block_time_t>& v, size_t count)
+{
+    if (v.capacity() - v.size() < count)
+        v.reserve(MAX(2 * v.capacity(), v.size() + count));
+}
+
+/* Appends the -B samples of the current codec to the CSV file; a new file gets a header first. */
+static void write_block_times(lzbench_params_t *params, const char* algname)
+{
+    FILE* f = fopen(params->dump_block_file, "a");
+    if (!f) {
+        LZBENCH_PRINT(0, "ERROR: cannot open dump file %s\n", params->dump_block_file);
+        return;
+    }
+    fseek(f, 0, SEEK_END); // the initial position of an "a" stream is implementation-defined
+    if (ftell(f) == 0)
+        fprintf(f, "algname,filename,phase,pass,chunk,nanosec\n");
+
+    const std::vector<block_time_t>* sets[2] = { &g_block_ctime, &g_block_dtime };
+    for (int s = 0; s < 2; s++)
+    {
+        long pass = -1; // block times are recorded on odd passes only
+        for (const block_time_t& b : *sets[s])
+        {
+            if (b.chunk == 0) pass += 2;
+            fprintf(f, "%s,%s,%c,%ld,%u,%llu\n", algname, params->in_filename, "cd"[s], pass, (unsigned)b.chunk, (uint64)b.ns);
+        }
+    }
+
+    int err = ferror(f);
+    if (fclose(f) != 0 || err)
+        LZBENCH_PRINT(0, "ERROR: cannot write dump file %s\n", params->dump_block_file);
+}
+
 void print_stats(lzbench_params_t *params, const compressor_desc_t* desc, int level, std::vector<uint64_t> &ctime, std::vector<uint64_t> &dtime, size_t insize, size_t outsize, bool comp_error, bool decomp_error, int used_comp_threads, int used_decomp_threads, int used_codec_threads)
 {
     std::string col1_algname;
@@ -313,6 +353,9 @@ void print_stats(lzbench_params_t *params, const compressor_desc_t* desc, int le
         format(col1_algname, "%s", desc->name_version);
     else
         format(col1_algname, "%s -%d", desc->name_version, level);
+
+    if (params->dump_block_file)
+        write_block_times(params, col1_algname.c_str());
 
     LZBENCH_PRINT(9, "ALL best_ctime=%llu best_dtime=%llu\n", (uint64)((comp_error)?0:best_ctime), (uint64)((decomp_error)?0:best_dtime));
     params->results.push_back(string_table_t(col1_algname, (comp_error)?0:best_ctime, (decomp_error)?0:best_dtime, outsize, insize, params->in_filename, used_comp_threads, used_decomp_threads, used_codec_threads));
@@ -443,7 +486,9 @@ inline int64_t lzbench_decompress_mt(ThreadPool& pool, lzbench_params_t *params,
 }
 #endif // #ifndef DISABLE_THREADING
 
-inline int64_t lzbench_compress(lzbench_params_t *params, const std::vector<size_t>& chunk_sizes, compress_func compress, std::vector<size_t> &compr_sizes, uint8_t *inbuf, uint8_t *outbuf, size_t outsize, codec_options_t *codec_options)
+// time_blocks (-B) is a template parameter so the default loop is free of per-chunk checks
+template <bool time_blocks>
+inline int64_t lzbench_compress(lzbench_params_t *params, const std::vector<size_t>& chunk_sizes, compress_func compress, std::vector<size_t> &compr_sizes, uint8_t *inbuf, uint8_t *outbuf, size_t outsize, codec_options_t *codec_options, bench_rate_t rate)
 {
     int64_t clen;
     size_t outpart, part, sum = 0;
@@ -451,6 +496,7 @@ inline int64_t lzbench_compress(lzbench_params_t *params, const std::vector<size
     size_t cscount = chunk_sizes.size();
 
     compr_sizes.resize(cscount);
+    if (time_blocks) reserve_block_times(g_block_ctime, cscount);
 
     for (size_t i=0; i<cscount; i++)
     {
@@ -458,7 +504,16 @@ inline int64_t lzbench_compress(lzbench_params_t *params, const std::vector<size
         outpart = GET_COMPRESS_BOUND(part);
         if (outpart > outsize) outpart = outsize;
 
-        clen = compress((char*)inbuf, part, (char*)outbuf, outpart, codec_options);
+        if (time_blocks)
+        {
+            bench_timer_t t0, t1;
+            GetTime(t0);
+            clen = compress((char*)inbuf, part, (char*)outbuf, outpart, codec_options);
+            GetTime(t1);
+            g_block_ctime.push_back({ (uint32_t)i, (uint64_t)GetDiffTime(rate, t0, t1) });
+        }
+        else
+            clen = compress((char*)inbuf, part, (char*)outbuf, outpart, codec_options);
 
         if (clen <= 0)
         {
@@ -478,12 +533,15 @@ inline int64_t lzbench_compress(lzbench_params_t *params, const std::vector<size
 }
 
 
-inline int64_t lzbench_decompress(lzbench_params_t *params, const std::vector<size_t>& chunk_sizes, compress_func decompress, std::vector<size_t> &compr_sizes, uint8_t *inbuf, uint8_t *outbuf, codec_options_t *codec_options)
+template <bool time_blocks>
+inline int64_t lzbench_decompress(lzbench_params_t *params, const std::vector<size_t>& chunk_sizes, compress_func decompress, std::vector<size_t> &compr_sizes, uint8_t *inbuf, uint8_t *outbuf, codec_options_t *codec_options, bench_rate_t rate)
 {
     int64_t dlen;
     size_t part, sum = 0;
     uint8_t *outstart = outbuf;
     int cscount = compr_sizes.size();
+
+    if (time_blocks) reserve_block_times(g_block_dtime, cscount);
 
     for (int i=0; i<cscount; i++)
     {
@@ -496,7 +554,16 @@ inline int64_t lzbench_decompress(lzbench_params_t *params, const std::vector<si
         }
 #endif
 
-        dlen = decompress((char*)inbuf, part, (char*)outbuf, chunk_sizes[i], codec_options);
+        if (time_blocks)
+        {
+            bench_timer_t t0, t1;
+            GetTime(t0);
+            dlen = decompress((char*)inbuf, part, (char*)outbuf, chunk_sizes[i], codec_options);
+            GetTime(t1);
+            g_block_dtime.push_back({ (uint32_t)i, (uint64_t)GetDiffTime(rate, t0, t1) });
+        }
+        else
+            dlen = decompress((char*)inbuf, part, (char*)outbuf, chunk_sizes[i], codec_options);
 
         if (dlen <= 0) {
             LZBENCH_PRINT(9, "DEC part=%zu dlen=%lld out=%llu\n",part, (int64)dlen, (uint64)(outbuf - outstart));
@@ -538,7 +605,9 @@ void lzbench_process_single_codec(ThreadPool& pool, int numThreads, lzbench_para
     int i, total_c_iters, total_d_iters;
     bench_timer_t loop_ticks, start_ticks, end_ticks, timer_ticks;
     int64_t complen=0, decomplen;
-    uint64_t nanosec, total_nanosec;
+    uint64_t nanosec, total_nanosec, timed_nanosec;
+    int timed_iters;
+    uint32_t c_iters = params->c_iters, d_iters = params->d_iters;
     std::vector<uint64_t> ctime, dtime;
     std::vector<size_t> compr_sizes;
     bool comp_error = false, decomp_error = false;
@@ -591,16 +660,29 @@ void lzbench_process_single_codec(ThreadPool& pool, int numThreads, lzbench_para
 
     LZBENCH_PRINT(5, "%s chunk_sizes=%d\n", desc->name, (int)effective_chunk_sizes->size());
 
+    // Cleared here, not in print_stats(), as early returns skip print_stats().
+    g_block_ctime.clear();
+    g_block_dtime.clear();
+    if (params->dump_block_file)
+    {
+        // Odd passes record block times, up to MAX_BLOCK_TIMES; the others are untimed and give the results.
+        c_iters = MAX(c_iters, 2);
+        d_iters = MAX(d_iters, 2);
+    }
+
     total_c_iters = 0;
     GetTime(timer_ticks);
 
     do
     {
         i = 0;
+        timed_iters = 0;
+        timed_nanosec = 0;
         std::this_thread::yield(); // give processor to other processes
         GetTime(loop_ticks);
         do
         {
+            const bool timed = params->dump_block_file && ((total_c_iters + i) & 1) && g_block_ctime.size() < MAX_BLOCK_TIMES;
             GetTime(start_ticks);
 
 #ifndef DISABLE_THREADING
@@ -609,8 +691,13 @@ void lzbench_process_single_codec(ThreadPool& pool, int numThreads, lzbench_para
             }
             else
 #endif // #ifndef DISABLE_THREADING
+            if (timed)
             {
-                complen = lzbench_compress(params, *effective_chunk_sizes, desc->compress, compr_sizes, inbuf, compbuf, comprsize, &codec_options);
+                complen = lzbench_compress<true>(params, *effective_chunk_sizes, desc->compress, compr_sizes, inbuf, compbuf, comprsize, &codec_options, rate);
+            }
+            else
+            {
+                complen = lzbench_compress<false>(params, *effective_chunk_sizes, desc->compress, compr_sizes, inbuf, compbuf, comprsize, &codec_options, rate);
             }
             if (complen == 0) {
                comp_error = true;
@@ -620,21 +707,25 @@ void lzbench_process_single_codec(ThreadPool& pool, int numThreads, lzbench_para
 
             GetTime(end_ticks);
             nanosec = GetDiffTime(rate, start_ticks, end_ticks);
-            if (nanosec >= 10000) ctime.push_back(nanosec);
+            if (timed) { timed_nanosec += nanosec; timed_iters++; }
+            else if (nanosec >= 10000) ctime.push_back(nanosec);
             i++;
         }
         while (GetDiffTime(rate, loop_ticks, end_ticks) < params->cloop_time);
 
         nanosec = GetDiffTime(rate, loop_ticks, end_ticks);
-        ctime.push_back(nanosec/i);
-        speed = (float)insize*i*1000/nanosec;
+        if (i > timed_iters) { // only the untimed passes count
+            ctime.push_back((nanosec - timed_nanosec)/(i - timed_iters));
+            speed = (float)insize*(i - timed_iters)*1000/(nanosec - timed_nanosec);
+        }
+        else speed = (float)insize*i*1000/nanosec;
 
-        if ((uint32_t)speed < params->cspeed) { LZBENCH_PRINT(7, "%s slower than %llu MB/s\n", desc->name, (uint64)speed); return; }
+        if (i > timed_iters && (uint32_t)speed < params->cspeed) { LZBENCH_PRINT(7, "%s slower than %llu MB/s\n", desc->name, (uint64)speed); return; }
 
         total_nanosec = GetDiffTime(rate, timer_ticks, end_ticks);
         total_c_iters += i;
-        LZBENCH_PRINT(8, "ENC %s nanosec=%llu iters=%d/%d\n", desc->name, (uint64)nanosec, total_c_iters, params->c_iters);
-        if ((total_c_iters >= params->c_iters) && (total_nanosec > ((uint64_t)params->cmintime*1000000))) break;
+        LZBENCH_PRINT(8, "ENC %s nanosec=%llu iters=%d/%d\n", desc->name, (uint64)nanosec, total_c_iters, c_iters);
+        if ((total_c_iters >= c_iters) && (total_nanosec > ((uint64_t)params->cmintime*1000000))) break;
         LZBENCH_STDERR(2, "%s compr iter=%d time=%.2fs speed=%.2f MB/s     \r", desc->name, total_c_iters, total_nanosec/1000000000.0, speed);
     }
     while (true);
@@ -646,10 +737,13 @@ void lzbench_process_single_codec(ThreadPool& pool, int numThreads, lzbench_para
     do
     {
         i = 0;
+        timed_iters = 0;
+        timed_nanosec = 0;
         std::this_thread::yield(); // give processor to other processes
         GetTime(loop_ticks);
         do
         {
+            const bool timed = params->dump_block_file && ((total_d_iters + i) & 1) && g_block_dtime.size() < MAX_BLOCK_TIMES;
             GetTime(start_ticks);
 #ifndef DISABLE_THREADING
             if (numThreads > 1) {
@@ -657,18 +751,28 @@ void lzbench_process_single_codec(ThreadPool& pool, int numThreads, lzbench_para
             }
             else
 #endif // #ifndef DISABLE_THREADING
+            if (timed)
             {
-                decomplen = lzbench_decompress(params, *effective_chunk_sizes, desc->decompress, compr_sizes, compbuf, decomp, &codec_options);
+                decomplen = lzbench_decompress<true>(params, *effective_chunk_sizes, desc->decompress, compr_sizes, compbuf, decomp, &codec_options, rate);
+            }
+            else
+            {
+                decomplen = lzbench_decompress<false>(params, *effective_chunk_sizes, desc->decompress, compr_sizes, compbuf, decomp, &codec_options, rate);
             }
             GetTime(end_ticks);
             nanosec = GetDiffTime(rate, start_ticks, end_ticks);
-            if (nanosec >= 10000) dtime.push_back(nanosec);
+            if (timed) { timed_nanosec += nanosec; timed_iters++; }
+            else if (nanosec >= 10000) dtime.push_back(nanosec);
             i++;
         }
         while (GetDiffTime(rate, loop_ticks, end_ticks) < params->dloop_time);
 
         nanosec = GetDiffTime(rate, loop_ticks, end_ticks);
-        dtime.push_back(nanosec/i);
+        if (i > timed_iters) { // only the untimed passes count
+            dtime.push_back((nanosec - timed_nanosec)/(i - timed_iters));
+            speed = (float)insize*(i - timed_iters)*1000/(nanosec - timed_nanosec);
+        }
+        else speed = (float)insize*i*1000/nanosec;
 
         if (insize != decomplen)
         {
@@ -706,9 +810,9 @@ void lzbench_process_single_codec(ThreadPool& pool, int numThreads, lzbench_para
 
         total_nanosec = GetDiffTime(rate, timer_ticks, end_ticks);
         total_d_iters += i;
-        LZBENCH_PRINT(9, "DEC %s dnanosec=%llu iters=%d/%d\n", desc->name, (uint64)nanosec, i, params->d_iters);
-        if ((total_d_iters >= params->d_iters) && (total_nanosec > ((uint64_t)params->dmintime*1000000))) break;
-        LZBENCH_STDERR(2, "%s decompr iter=%d time=%.2fs speed=%.2f MB/s     \r", desc->name, total_d_iters, total_nanosec/1000000000.0, (float)insize*i*1000/nanosec);
+        LZBENCH_PRINT(9, "DEC %s dnanosec=%llu iters=%d/%d\n", desc->name, (uint64)nanosec, i, d_iters);
+        if ((total_d_iters >= d_iters) && (total_nanosec > ((uint64_t)params->dmintime*1000000))) break;
+        LZBENCH_STDERR(2, "%s decompr iter=%d time=%.2fs speed=%.2f MB/s     \r", desc->name, total_d_iters, total_nanosec/1000000000.0, speed);
     }
     while (true);
 
@@ -1021,6 +1125,7 @@ void usage(lzbench_params_t* params)
 {
     fprintf(stdout, "lzbench - in-memory benchmark of open-source compressors\n\n");
     fprintf(stdout, "usage: " PROGNAME " [options] [input]\n\nwhere [input] is a file/s or a directory and [options] are:\n");
+    fprintf(stdout, "  -Bf   append per-block (chunk) call times (ns) of every other iteration to CSV file f (not with -T)\n");
     fprintf(stdout, "  -b#   set block/chunk size to # KB, 0=disabled {default: %llu}\n", (uint64)(params->chunk_size>>10));
     fprintf(stdout, "  -c#   sort results by column # (1=algname, 2=ctime, 3=dtime, 4=comprsize)\n");
     fprintf(stdout, "  -e#   #=compressors separated by '/' with parameters specified after ',' {fast}\n");
@@ -1165,6 +1270,14 @@ int main( int argc, char** argv)
             break;
         case 'c':
             sort_col = number;
+            break;
+        case 'B':
+            if (argument[1] == 0) {
+                fprintf(stderr, "missing file name: %s\n", argv[1]);
+                result = 1; goto _clean;
+            }
+            params->dump_block_file = argument + 1;
+            numPtr += strlen(numPtr);
             break;
         case 'e':
             encoder_list = strdup(argument + 1);
@@ -1322,6 +1435,20 @@ int main( int argc, char** argv)
     LZBENCH_PRINT(5, "params: chunk_size=%llu c_iters=%d d_iters=%d cspeed=%d cmintime=%d dmintime=%d encoder_list=%s\n", (uint64)params->chunk_size, params->c_iters, params->d_iters, params->cspeed, params->cmintime, params->dmintime, encoder_list);
 
     if (ifnIdx < 1)  { usage(params); goto _clean; }
+
+    if (params->dump_block_file) {
+        if (params->threads > 1) {
+            fprintf(stderr, "-B is not supported with -T\n");
+            result = 1; goto _clean;
+        }
+        // fail before benchmarking rather than after
+        FILE* f = fopen(params->dump_block_file, "a");
+        if (!f) {
+            fprintf(stderr, "cannot open dump file: %s\n", params->dump_block_file);
+            result = 1; goto _clean;
+        }
+        fclose(f);
+    }
 
     if (real_time)
     {

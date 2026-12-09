@@ -121,6 +121,7 @@ typedef struct
     uint32_t c_iters, d_iters, cspeed, verbose, cmintime, dmintime, cloop_time, dloop_time;
     size_t mem_limit;
     int random_read;
+    const char* dump_block_file; /* -B: append per-block (chunk) times (ns) as CSV */
     std::vector<string_table_t> results;
     const char* in_filename;
 } lzbench_params_t;
