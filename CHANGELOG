@@ -76,6 +76,13 @@ v2.x.y (work-in-progress)
 - improvement: release builds use -U_FORTIFY_SOURCE, so the results no longer depend on the
                distribution's hardening defaults: e.g. Ubuntu's gcc 12+ defines _FORTIFY_SOURCE=3,
                which made lzav -2 about 30% slower (#360); MOREFLAGS="-D_FORTIFY_SOURCE=3" restores it
+- improvement: -B<file> appends the time of every block (chunk) call in nanoseconds to a CSV file,
+               for per-call latency and percentile analysis; the blocks of every other iteration
+               are timed (up to 1M blocks per phase) and the results come from the untimed ones
+- improvement: the decompressed output is compared with the input and cleared only after the
+               first and last decompression loop instead of after every loop (the size is still
+               checked every loop), so runs are shorter and wall-clock measurements around
+               lzbench no longer include these full-buffer passes
 - fix: "make ENABLE_CUDA=1" failed to parse with GNU make 3.81, the version on macOS
 - fix: the C++ sources of csc, gipfeli, lzham and yappy were compiled with USER_CFLAGS instead of
        USER_CXXFLAGS
