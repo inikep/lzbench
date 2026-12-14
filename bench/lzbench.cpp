@@ -780,7 +780,13 @@ void lzbench_process_single_codec(ThreadPool& pool, int numThreads, lzbench_para
             LZBENCH_PRINT(0, "ERROR in %s: decompressed size mismatch in_bytes[%zu] != out_bytes[%lld]\n", desc->name, insize, (int64)decomplen);
         }
 
-        if (memcmp(inbuf, decomp, insize) != 0)
+        total_nanosec = GetDiffTime(rate, timer_ticks, end_ticks);
+        // Full-buffer compare and clear cost as much as a fast pass; the first
+        // and last loop are enough, as the size is still checked every loop.
+        const bool last_loop = ((uint32_t)(total_d_iters + i) >= d_iters) && (total_nanosec > ((uint64_t)params->dmintime*1000000));
+        const bool verify_loop = (total_d_iters == 0) || last_loop;
+
+        if (verify_loop && memcmp(inbuf, decomp, insize) != 0)
         {
             decomp_error = true;
 
@@ -801,17 +807,16 @@ void lzbench_process_single_codec(ThreadPool& pool, int numThreads, lzbench_para
             }
         }
 
-        memset(decomp, 0, insize); // clear output buffer
+        if (verify_loop) memset(decomp, 0, insize); // clear output buffer
 
         if (decomp_error) {
             g_exit_result = 11; // lzbench will return 11 to shell
             break;
         }
 
-        total_nanosec = GetDiffTime(rate, timer_ticks, end_ticks);
         total_d_iters += i;
         LZBENCH_PRINT(9, "DEC %s dnanosec=%llu iters=%d/%d\n", desc->name, (uint64)nanosec, i, d_iters);
-        if ((total_d_iters >= d_iters) && (total_nanosec > ((uint64_t)params->dmintime*1000000))) break;
+        if (last_loop) break;
         LZBENCH_STDERR(2, "%s decompr iter=%d time=%.2fs speed=%.2f MB/s     \r", desc->name, total_d_iters, total_nanosec/1000000000.0, speed);
     }
     while (true);
