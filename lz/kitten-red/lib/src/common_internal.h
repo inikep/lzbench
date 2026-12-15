@@ -31,7 +31,7 @@
 #include <stdio.h>
 #include <string.h>
 
-#if defined(__SSE__)
+#if defined(__x86_64__) || defined(__i386__)
 	#include <x86intrin.h>
 #endif
 

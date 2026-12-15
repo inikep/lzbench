@@ -231,7 +231,7 @@ static const compressor_desc_t comp_desc[] =
 #endif
     { "indexed_bzip2", "indexed_bzip2 2.0.0",  "BWT + Huffman",               1,   9,    0,  FULL_THREADING, lzbench_indexed_bzip2_compress, lzbench_indexed_bzip2_decompress, NULL,               NULL },
     { "kanzi",      "kanzi 2.6.0",             "LZ77, ROLZ, BWT or CM",       1,   9,    0, FULL_THREADING, lzbench_kanzi_compress,      lzbench_kanzi_decompress,      NULL,                    NULL },
-    { "kitten-red", "kitten-red 1.0.0",        "LZ77",                        1,  22,    0,  NO_THREADING,  lzbench_kitten_red_compress, lzbench_kitten_red_decompress, NULL,                    NULL },
+    { "kitten-red", "kitten-red 1.0.1",        "LZ77",                        1,  22,    0,  NO_THREADING,  lzbench_kitten_red_compress, lzbench_kitten_red_decompress, NULL,                    NULL },
     { "lbzip2",     "lbzip2 2.6.5",            "BWT + Huffman",               1,   9,    0,  BENCH_POOL_MT, lzbench_lbzip2_compress,     lzbench_lbzip2_decompress,     NULL,                    NULL },
     { "libdeflate", "libdeflate 1.26",         "LZ77 + Huffman",              1,  12,    0,  BENCH_POOL_MT, lzbench_libdeflate_compress, lzbench_libdeflate_decompress, NULL,                    NULL },
     { "lizard",     "lizard 2.2",              "LZ77 (+ Huffman)",            10,  49,    0,  BENCH_POOL_MT, lzbench_lizard_compress,     lzbench_lizard_decompress,     NULL,                    NULL },
