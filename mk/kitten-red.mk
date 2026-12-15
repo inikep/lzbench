@@ -6,7 +6,13 @@ KITTEN_RED_UPSTREAM := git-tags https://github.com/FedNazar/KittenRed
 ifeq (,$(filter x86_64% amd64% i386% i486% i586% i686%,$(TARGET_ARCH)))
     DONT_BUILD_KITTEN_RED ?= 1
 endif
+
 ifeq ($(TARGET_BIG_ENDIAN),1)
+    DONT_BUILD_KITTEN_RED ?= 1
+endif
+
+# The slowest decoder needs SSE2
+ifneq ($(shell echo|$(CC) $(CODE_FLAGS) -dM -E - -march=native 2>/dev/null|grep -c '__SSE2__'), 1)
     DONT_BUILD_KITTEN_RED ?= 1
 endif
 
