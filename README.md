@@ -76,6 +76,7 @@ sources, the Notes column says so.
 | [gpucompact 1.1](https://github.com/UDPSendToFailed/gpucompact) | 2026-08-14 | CUDA only |
 | [indexed_bzip2 2.0.0](https://github.com/mxmlnkn/librapidarchive) | 2026-11-18 | Patched in lzbench: `bz2_prefix.h` and `libsais_prefix.h` (included from `libsais.h`) prefix the symbols of the vendored modified bzip2 and libsais, so they don't clash with the bzip2 and bsc codecs |
 | [kanzi 2.6.0](https://github.com/flanglet/kanzi-cpp) | 2026-09-26 | |
+| [kitten-red 1.0.1](https://github.com/FedNazar/KittenRed) | 2026-12-15 | x86 only, 32-bit and 64-bit (SSE2, SSSE3, AVX, AVX2); benchmarked single-threaded |
 | [lbzip2 2.6.5](https://github.com/caius72/lbzip2) | 2026-08-18 | bzip2 format; benchmarked single-threaded |
 | [libdeflate v1.26](https://github.com/ebiggers/libdeflate) | 2026-08-22 | |
 | [lizard v2.2](https://github.com/inikep/lizard) | 2026-12-03 | |

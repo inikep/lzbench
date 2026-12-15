@@ -1,0 +1,6 @@
+1.0.1 (15.12.2026):
+- Change macro guards for x86intrin.h include in lib/src/common_internal.h
+- Add stdlib.h include to lib/src/compressor.c
+
+1.0.0 (14.12.2026):
+- Initial release
