@@ -382,7 +382,7 @@ static const alias_desc_t alias_desc[] =
     // CI uses LZ + LZ+ENTROPY + SYMMETRIC for single-threaded testing
     // LZ: LZ codecs, or levels of them, without an entropy coder
     { "LZ",   "Represents LZ-based compressors without an entropy coder.",
-              "memcpy/aceapex_fast,1,2,3,4/brieflz,1,3,6,8/crush,0,2/fastlz,1,2/kanzi,1/kitten-red,1,5,9/lizard,10,12,15,19,20,22,25,29/lz4fast,17,9,3/lz4/lz4frame,1,12/lz4hc,1,4,9,12/lzav/" \
+              "memcpy/aceapex_fast,1,2,3,4/brieflz,1,3,6,8/crush,0,2/fastlz,1,2/kanzi,1/kitten-red,1/lizard,10,12,15,19,20,22,25,29/lz4fast,17,9,3/lz4/lz4frame,1,12/lz4hc,1,4,9,12/lzav/" \
               "lzf,0,1/lzg,1,4,6,8/lzjb/lzo1/lzo1a/lzo1b,1,3,6,9,99,999/lzo1c,1,3,6,9,99,999/lzo1f/lzo1x/lzo1y/lzo1z/lzo2a/" \
               "lzsse2,1,6,12,16/lzsse4fast/lzsse4,1,6,12,16/lzsse8,1,6,12,16/lzvn/memlz/misa77,1,2,3,4,5,6/quicklz,1,2,3/" \
               "snappy/tamp,8,12,15/tornado,2/ucl_nrv2b,1,6,9/ucl_nrv2d,1,6,9/ucl_nrv2e,1,6,9/wlz4fast,17,9,3/wlz4/wlz4hc,0,2,6,10,12/" \
@@ -399,6 +399,8 @@ static const alias_desc_t alias_desc[] =
               "LZ/LZ+ENTROPY/SYMMETRIC" },
     // CI uses FASTEST for multi-threaded testing (except Tornado, which is disabled as it has issues with incompressible data)
     // lzg is left out too: its fast mode is very slow on small files (0.16 MB/s with -T2 -jr on 468 files of lz/lzo and lz/lz4)
+    // kitten-red is left out as well: its fastest level compresses at 3.4 MB/s (about 65 s with -T2 -jr on the build tree)
+    // and, being NO_THREADING, it gets nothing from -T2
     { "FASTEST", "All LZ/LZ+ENTROPY/SYMMETRIC compressors, each at only its fastest level.",
        /* LZ */ "memcpy/aceapex_fast,1/brieflz,1/crush,0/fastlz,1/kanzi,1/lizard,10/lz4fast,99/lz4/lz4frame,1/lz4hc,1/lzav,1/lzf,0/lzjb/" \
               "lzo1,1/lzo1a,1/lzo1b,1/lzo1c,1/lzo1f,1/lzo1x,1/lzo1y,1/lzo1z/lzo2a/lzsse2,1/lzsse4fast/lzsse4,1/lzsse8,1/lzvn/memlz/misa77,1/" \
@@ -419,8 +421,9 @@ static const alias_desc_t alias_desc[] =
     { "INT_MT", "Covers all compressors supporting internal multi-threading with -I option.",
               "memcpy/aceapex,1,2/aceapex_fast,1/bsc0/bsc1/bsc4/bsc5/bsc6/fastlzma2,1,5,10/kanzi,1,2,3,4,5,6,7/lz4frame,1,9,12/lzham,1,4/lzma,0,4,9/xz,0,4,9/zlib-turbo,4,6,9/zstd,1,5,9,14,18,22" },
     // OPT: levels that use an optimal (dynamic programming) parser, from each codec's source: brieflz leparse/btparse,
-    // brotli zopfli (quality 10-11), fast-lzma2 FL2_opt/ultra, libdeflate near-optimal, lizard optimalPrice, lz4hc
-    // LZ4HC_CLEVEL_OPT_MIN, lzham, lzlib and 7-zip/xz LZMA normal mode, zstd btopt/btultra, kitten-red
+    // brotli zopfli (quality 10-11), fast-lzma2 FL2_opt/ultra, kitten-red KittenRed_ParseBlock (every level), libdeflate
+    // near-optimal, lizard optimalPrice, lz4hc LZ4HC_CLEVEL_OPT_MIN, lzham, lzlib and 7-zip/xz LZMA normal mode,
+    // zstd btopt/btultra
     { "OPT", "Includes compressors that use optimal parsing (slow compression, fast decompression).",
               "memcpy/brieflz,5,6,7,8,9/brotli,10,11/fastlzma2,3,4,5,6,7,8,9,10/kitten-red,1,5,9/libdeflate,10,11,12/" \
               "lizard,18,19,26,27,28,29,39,46,47,48,49/lz4hc,10,11,12/" \

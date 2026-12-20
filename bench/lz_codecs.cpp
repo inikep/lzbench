@@ -121,7 +121,7 @@ int64_t lzbench_kitten_red_decompress(char *inbuf, size_t insize, char *outbuf, 
 {
     if (KittenRed_Decompress((unsigned char*)inbuf, (unsigned char*)outbuf, insize, outsize) != KITTEN_RED_SUCCESS)
         return 0;
-        
+
     return outsize;
 }
 
