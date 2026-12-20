@@ -321,6 +321,15 @@ void lzbench_aocl_zstd_deinit(char* workmem);
 #endif // BENCH_REMOVE_KANZI
 
 
+#ifndef BENCH_REMOVE_KITTEN_RED
+    int64_t lzbench_kitten_red_compress(char *inbuf, size_t insize, char *outbuf, size_t outsize, codec_options_t *codec_options);
+    int64_t lzbench_kitten_red_decompress(char *inbuf, size_t insize, char *outbuf, size_t outsize, codec_options_t *codec_options);
+#else
+    #define lzbench_kitten_red_compress NULL
+    #define lzbench_kitten_red_decompress NULL
+#endif // BENCH_REMOVE_KITTEN_RED
+
+
 #ifndef BENCH_REMOVE_LBZIP2
     int64_t lzbench_lbzip2_compress(char *inbuf, size_t insize, char *outbuf, size_t outsize, codec_options_t *codec_options);
     int64_t lzbench_lbzip2_decompress(char *inbuf, size_t insize, char *outbuf, size_t outsize, codec_options_t *codec_options);

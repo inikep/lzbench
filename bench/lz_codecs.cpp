@@ -94,6 +94,41 @@ int64_t lzbench_fastlz_decompress(char *inbuf, size_t insize, char *outbuf, size
 
 
 
+#ifndef BENCH_REMOVE_KITTEN_RED
+extern "C"
+{
+    #include "lz/kitten-red/lib/include/KittenRed/compressor.h"
+    #include "lz/kitten-red/lib/include/KittenRed/decompressor.h"
+}
+
+int64_t lzbench_kitten_red_compress(char *inbuf, size_t insize, char *outbuf, size_t outsize, codec_options_t *codec_options)
+{
+    if (outsize < KittenRed_BufferSize(insize)) return 0;
+
+    KittenRed_CompressorSettings settings;
+    KittenRed_InitCompressorSettings(&settings);
+    settings.memoryUsageLevel = KITTEN_RED_COMPRESSOR_MEMORY_USAGE_LEVELS - 1;
+
+    uint64_t compressedSize;
+    if (KittenRed_Compress((unsigned char*)inbuf, (unsigned char*)outbuf, insize, (uint32_t)codec_options->level,
+            &settings, &compressedSize) != KITTEN_RED_SUCCESS)
+        return 0;
+
+    return compressedSize;
+}
+
+int64_t lzbench_kitten_red_decompress(char *inbuf, size_t insize, char *outbuf, size_t outsize, codec_options_t *codec_options)
+{
+    if (KittenRed_Decompress((unsigned char*)inbuf, (unsigned char*)outbuf, insize, outsize) != KITTEN_RED_SUCCESS)
+        return 0;
+        
+    return outsize;
+}
+
+#endif // BENCH_REMOVE_KITTEN_RED
+
+
+
 #ifndef BENCH_REMOVE_LZ4
 #include "lz/lz4/lib/lz4.h"
 #include "lz/lz4/lib/lz4hc.h"
