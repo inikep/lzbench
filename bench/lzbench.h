@@ -389,7 +389,7 @@ static const alias_desc_t alias_desc[] =
               "memcpy/aceapex,1,2/brotli,0,2,5,8,11/fastlzma2,1,3,5,8,10/gobrrr,0,2,5,8,11/kanzi,2,3,4/libdeflate,1,3,6,9,12/" \
               "lizard,30,32,35,39,40,42,45,49/lzfse/lzham,0,1/lzlib,0,3,6,9/lzma,0,2,4,6,9/mbrotli,0,2,5,8,11/misa77ec,11,12,13/" \
               "mzstd_fast,-5,-3,-1/mzstd,1,2,5,8,11,15,18,22/slz_deflate/slz_gzip/tornado,6,11,16/wzip,0,1,3,5,9,11,13/xz,1,3,5,7,9/" \
-              "zlib,1,6,9/zlib-ng,1,6,9/zlib-turbo,1,6,9,12/zling,0,2,4/zstd_fast,-5,-3,-1/zstd,1,2,5,8,11,15,18,22/zxc,1,3,6" },
+              "zlib,1,6,9/zlib-ng,1,6,9/zlib-turbo,1,6,9,12/zling,0,2,4/zstd_fast,-5,-3,-1/zstd,1,2,5,8,11,15,18,22/zxc,1,3,6/zxc_ds,3,6/zxc_es,3,6" },
     { "SYMMETRIC", "Includes compressors with similar compression and decompression speeds.",
               "memcpy/bsc1/bsc4/bsc5/bzip2,1,5,9/bzip3,1,5,9/density,1,2,3/indexed_bzip2,1,5,9/kanzi,5,6,7,8,9/lbzip2,1,5,9/ppmd8,1,4,9/pulsar/skim/zpaq,5" },
     { "ALL",  "Represents all major compressors.",
