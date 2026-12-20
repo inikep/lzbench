@@ -111,7 +111,7 @@ static const uint8_t KITTEN_RED_PACKED_TOKEN_TYPES_INDICES[KITTEN_RED_PACKED_TOK
 };
 
 __attribute__((target("avx")))
-inline __m128i KittenRed_PackTokenTypesIntoBytes(__m128i tokenTypes)
+static inline __m128i KittenRed_PackTokenTypesIntoBytes(__m128i tokenTypes)
 {	
     __m128i shifted1 = _mm_srli_epi32(tokenTypes, 6);
     __m128i shifted2 = _mm_srli_epi32(tokenTypes, 12);
@@ -125,21 +125,21 @@ inline __m128i KittenRed_PackTokenTypesIntoBytes(__m128i tokenTypes)
 }
 
 __attribute__((target("avx")))
-inline __m128i KittenRed_GetTokenTypeFromPackedTokens(__m128i tokens, __m128i tokenTypeMasks)
+static inline __m128i KittenRed_GetTokenTypeFromPackedTokens(__m128i tokens, __m128i tokenTypeMasks)
 {
     __m128i shifted = _mm_srli_epi16(tokens, 6);
     return _mm_and_si128(shifted, tokenTypeMasks);
 }
 
 __attribute__((target("avx")))
-inline __m128i KittenRed_GetLowOffsetBitsFromPackedTokens(__m128i tokens, __m128i lowOffsetBitsMasks)
+static inline __m128i KittenRed_GetLowOffsetBitsFromPackedTokens(__m128i tokens, __m128i lowOffsetBitsMasks)
 {
     __m128i shifted = _mm_srli_epi16(tokens, 4);
     return _mm_and_si128(shifted, lowOffsetBitsMasks);
 }
 
 __attribute__((target("avx")))
-inline void KittenRed_GenerateInputPosShiftMask(__m128i dataSliceLengths, uint8_t* maskAddr, __m128i matchMask)
+static inline void KittenRed_GenerateInputPosShiftMask(__m128i dataSliceLengths, uint8_t* maskAddr, __m128i matchMask)
 {
     __m128i mask = _mm_andnot_si128(matchMask, dataSliceLengths);
     _mm_store_si128((__m128i*)maskAddr, mask);

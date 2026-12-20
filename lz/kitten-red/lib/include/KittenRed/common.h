@@ -28,7 +28,7 @@
 
 #include <stdint.h>
 
-#define KITTEN_RED_VERSION "1.0.1"
+#define KITTEN_RED_VERSION "1.0.2"
 
 /*
 	Adds 1024 bytes of additional safe distance memory to provided buffer size.
