@@ -39,6 +39,15 @@ jobs:
         ARTIFACT_SLUG: clang-x86_64-macos
 
       # clang-6 and newer compilers
+      clang-23 [Ubuntu 24.04 Noble]:
+        imageName: 'ubuntu-24.04'
+        UBUNTU_CODE_NAME: noble
+        SOURCE_LINE: 'deb https://apt.llvm.org/$(UBUNTU_CODE_NAME)/ llvm-toolchain-$(UBUNTU_CODE_NAME)-23 main'
+        SELECTED_CC: clang-23
+        SELECTED_CXX: clang++-23
+        PACKAGES: 'clang-23 llvm-23-dev libomp-23-dev'
+        ARTIFACT_SLUG: clang-23-x86_64
+
       clang-22 [Ubuntu 24.04 Noble]:
         imageName: 'ubuntu-24.04'
         UBUNTU_CODE_NAME: noble
