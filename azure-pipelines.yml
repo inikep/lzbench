@@ -32,8 +32,8 @@ jobs:
 
   strategy:
     matrix:
-      clang [macOS 14]:
-        imageName: 'macOS-14'
+      clang [macOS 15]:
+        imageName: 'macOS-15'
         SELECTED_CC: clang
         SELECTED_CXX: clang++
         ARTIFACT_SLUG: clang-x86_64-macos
