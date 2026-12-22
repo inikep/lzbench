@@ -675,7 +675,7 @@ pub(crate) fn compress_block_ext_dict(
 ///
 /// When `history` is shorter than four bytes.
 #[inline(always)]
-fn segment_matches(history: &[u8], at: u32, word: u32) -> bool {
+pub(crate) fn segment_matches(history: &[u8], at: u32, word: u32) -> bool {
     let at = at as usize;
     let clamped = at.min(history.len().wrapping_sub(4));
     let differs = load32(history, clamped) ^ word;

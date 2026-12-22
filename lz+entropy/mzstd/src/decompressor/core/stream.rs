@@ -416,16 +416,27 @@ impl Stream {
                     self.state = State::BlockContent(block);
                 }
                 State::BlockContent(block) => {
-                    if !fill(&mut self.scratch, input, block.content_size()) {
-                        return Ok(DecoderStatus::NeedsInput);
-                    }
+                    // A block that is all in this call's input is decoded
+                    // where it lies; only one that arrives in pieces is
+                    // gathered in the scratch.
+                    let size = block.content_size();
+                    let content = if self.scratch.is_empty() && input.len() >= size {
+                        let (content, rest) = input.split_at(size);
+                        *input = rest;
+                        content
+                    } else {
+                        if !fill(&mut self.scratch, input, size) {
+                            return Ok(DecoderStatus::NeedsInput);
+                        }
+                        &self.scratch
+                    };
                     let window = self.window_size().ok_or(DecodeError::InvalidState)?;
                     let (mut buffer, start) =
                         self.history.prepare(window, self.frame.block_max())?;
                     let end = self.frame.decode_block(
                         self.backend,
                         &block,
-                        &self.scratch,
+                        content,
                         &mut buffer,
                         0..start,
                         dictionary,
@@ -1097,6 +1108,74 @@ mod tests {
         let mut stream = Stream::new(DecoderConfig::DEFAULT, Backend::default());
         stream.reset(config);
         stream
+    }
+
+    /// A single-segment frame of `content` as raw blocks of `block` bytes,
+    /// the last one possibly shorter, without a checksum.
+    fn raw_frame(content: &[u8], block: usize) -> Vec<u8> {
+        let mut frame = Vec::from([0x28, 0xb5, 0x2f, 0xfd, 0x20, content.len() as u8]);
+        let blocks = content.chunks(block).count();
+        for (index, piece) in content.chunks(block).enumerate() {
+            let last = u32::from(index + 1 == blocks);
+            let header = ((piece.len() as u32) << 3) | last;
+            frame.extend_from_slice(&header.to_le_bytes()[..3]);
+            frame.extend_from_slice(piece);
+        }
+        frame
+    }
+
+    #[test]
+    fn blocks_decode_alike_from_the_input_and_from_the_scratch() {
+        // Three blocks, cut in two at every byte: a block that is all in
+        // one call's input is decoded where it lies, one that the cut
+        // divides, or whose header it divides, by way of the scratch.
+        let content: Vec<u8> = (0..100u8).map(|i| i.wrapping_mul(7) ^ 0x21).collect();
+        let frame = raw_frame(&content, 40);
+        for cut in 0..=frame.len() {
+            let mut stream = stream(DecoderConfig::DEFAULT);
+            let mut out = [0u8; 128];
+            let first = stream
+                .process(&frame[..cut], &mut out, DecodeOperation::Process, None)
+                .expect("valid");
+            assert_eq!(first.consumed, cut, "cut at {cut}");
+            let second = stream
+                .process(
+                    &frame[cut..],
+                    &mut out[first.produced..],
+                    DecodeOperation::Finish,
+                    None,
+                )
+                .expect("valid");
+            assert_eq!(second.consumed, frame.len() - cut, "cut at {cut}");
+            assert_eq!(second.status, DecoderStatus::Finished, "cut at {cut}");
+            assert_eq!(
+                out[..first.produced + second.produced],
+                content[..],
+                "cut at {cut}"
+            );
+            assert_eq!(stream.total_in(), frame.len() as u64);
+        }
+        // A block that is missing its last byte when the input ends: all of
+        // the input is consumed, in one call or in two, and it is an error.
+        let short = &frame[..frame.len() - 1];
+        for cut in [0, short.len() - 20] {
+            let mut stream = stream(DecoderConfig::DEFAULT);
+            let mut out = [0u8; 128];
+            let first = stream
+                .process(&short[..cut], &mut out, DecodeOperation::Process, None)
+                .expect("valid");
+            let failure = stream
+                .process(
+                    &short[cut..],
+                    &mut out[first.produced..],
+                    DecodeOperation::Finish,
+                    None,
+                )
+                .expect_err("truncated");
+            assert!(matches!(failure.error, DecodeError::UnexpectedEndOfInput));
+            assert_eq!(first.consumed + failure.consumed, short.len());
+            assert_eq!(first.produced + failure.produced, 80);
+        }
     }
 
     #[test]

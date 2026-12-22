@@ -135,7 +135,7 @@ pub enum MzstdResult {
 /// misaligned `output_len`, which is left untouched. An output of
 /// [`mzstd_compress_bound`]`(input_len)` bytes is always large enough.
 ///
-/// The frame is byte-identical to the one zstd 1.5.7's `ZSTD_compress`
+/// The frame is byte-identical to the one zstd 1.6.0's `ZSTD_compress`
 /// writes at the same level: content size recorded, no checksum. A smaller
 /// output fails exactly when `ZSTD_compress` fails: the encoder needs room
 /// for the largest frame header (18 bytes) and some slack past the frame, so
@@ -208,8 +208,9 @@ pub unsafe extern "C" fn mzstd_compress(
 /// their content size, but nothing requires it; the caller must know or
 /// bound the result.
 ///
-/// Every window size the format allows, up to 2 GiB, is accepted: the output
-/// buffer bounds the memory the call uses. `output` may be uninitialized;
+/// Every window size the format allows, up to 3.75 GiB (a window exponent
+/// of 31), is accepted, as `ZSTD_decompress` accepts it: the output buffer
+/// bounds the memory the call uses. `output` may be uninitialized;
 /// on success no byte after the result is written.
 ///
 /// # Errors

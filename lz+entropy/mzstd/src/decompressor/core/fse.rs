@@ -24,6 +24,23 @@ const MIN_TABLE_LOG: u32 = 5;
 const MAX_TABLE_LOG_DESCRIBED: u32 = 15;
 /// Largest accuracy log of a Huffman weight table.
 const WEIGHT_TABLE_LOG_MAX: u32 = 6;
+/// Weight symbols the reference sizes its weight decoder's workspace for:
+/// `HUF_TABLELOG_MAX`, so symbols `0..=11`.
+const WEIGHT_WORKSPACE_SYMBOLS: usize = 12;
+/// 32-bit words of the workspace `HUF_readStats` lends `FSE_decompress_wksp`,
+/// `HUF_READ_STATS_WORKSPACE_SIZE_U32`.
+const WEIGHT_WORKSPACE_WORDS: usize =
+    decompress_workspace_words(WEIGHT_TABLE_LOG_MAX, WEIGHT_WORKSPACE_SYMBOLS);
+
+/// 32-bit words `FSE_decompress_wksp` needs for a table of `table_log` over
+/// `symbols` symbols, the reference's `FSE_DECOMPRESS_WKSP_SIZE_U32`: the
+/// decoding table and its header, the spreading workspace and the
+/// normalized counts.
+const fn decompress_workspace_words(table_log: u32, symbols: usize) -> usize {
+    let table = 1 + (1usize << table_log);
+    let spread_bytes = 2 * symbols + (1usize << table_log) + 8;
+    table + 1 + spread_bytes.div_ceil(4) + MAX_SYMBOLS / 2 + 1
+}
 /// Weights a compressed Huffman description can produce: every literal but
 /// the implied last one.
 pub(crate) const MAX_WEIGHTS: usize = MAX_LIT as usize;
@@ -413,7 +430,9 @@ pub(crate) fn read_distribution(
 
 impl FseTable {
     /// Builds the decoding table of a distribution whose probabilities sum
-    /// to `1 << table_log`, at most `1 << 6`.
+    /// to `1 << table_log`, at most `1 << 6`. In line, as [`decode_weights`]
+    /// is and for its reason.
+    #[inline(always)]
     pub(crate) fn from_distribution(counts: &[i16], table_log: u32) -> Self {
         debug_assert!(table_log <= FSE_TABLE_LOG_MAX);
         let size = 1usize << table_log;
@@ -642,13 +661,22 @@ impl SeqTable {}
 /// each symbol is followed by a refill, and decoding stops once a state
 /// update read past the stream start, after emitting the other state's
 /// symbol, exactly as the reference does.
+///
+/// In line, so that it is compiled for the instruction set of
+/// `HuffmanTable::read_on`.
+#[inline(always)]
 pub(crate) fn decode_weights(
     src: &[u8],
     weights: &mut [u8; MAX_WEIGHTS + 1],
 ) -> Result<usize, InvalidDataKind> {
     let invalid = InvalidDataKind::HuffmanTable;
     let (distribution, used) = read_distribution(src, MAX_LIT).map_err(|_| invalid)?;
-    if distribution.table_log > WEIGHT_TABLE_LOG_MAX {
+    // The reference also rejects a table its fixed workspace cannot hold:
+    // at log 6, one that describes a symbol above 11.
+    if distribution.table_log > WEIGHT_TABLE_LOG_MAX
+        || decompress_workspace_words(distribution.table_log, distribution.counts().len())
+            > WEIGHT_WORKSPACE_WORDS
+    {
         return Err(invalid);
     }
     let table = FseTable::from_distribution(distribution.counts(), distribution.table_log);
@@ -662,26 +690,30 @@ pub(crate) fn decode_weights(
     bits.reload(stream);
     let capacity = MAX_WEIGHTS;
     let mut count = 0;
-    // `&`, not `&&`: the reference refills before it tests the room.
-    while bits.reload(stream) & (count + 3 < capacity) {
+    // `&`, not `&&`: the reference refills before it tests the room. The
+    // refills are in line: a description is a few dozen bytes, so that a
+    // good half of them are within a word of its start.
+    while bits.reload_in_line(stream) & (count + 3 < capacity) {
         for (turn, weight) in [0, 1, 0, 1].into_iter().zip(&mut weights[count..count + 4]) {
             *weight = table.decode(&mut states[turn], &mut bits);
         }
         count += 4;
     }
-    let mut turn = 0;
+    // The two states by name from here on, swapped after each symbol: as
+    // an array indexed by the turn they would live in memory.
+    let [mut state, mut other] = states;
     loop {
         if count + 2 > capacity {
             return Err(invalid);
         }
-        weights[count] = table.decode(&mut states[turn], &mut bits);
+        weights[count] = table.decode(&mut state, &mut bits);
         count += 1;
-        bits.reload(stream);
+        bits.reload_in_line(stream);
         if bits.overflowed() {
-            weights[count] = table.entry(states[1 - turn]).symbol;
+            weights[count] = table.entry(other).symbol;
             return Ok(count + 1);
         }
-        turn = 1 - turn;
+        ::core::mem::swap(&mut state, &mut other);
     }
 }
 
@@ -957,6 +989,254 @@ mod tests {
             decode_weights(&wide, &mut weights),
             Err(InvalidDataKind::HuffmanTable)
         );
+    }
+
+    /// The description of a distribution without zero counts: its accuracy
+    /// log and each count, in the fewest bits (RFC 8878 section 4.1.1).
+    fn distribution_header(table_log: u32, counts: &[i16]) -> Vec<u8> {
+        let mut fields = Vec::from([(table_log - 5, 4)]);
+        let mut remaining = (1i32 << table_log) + 1;
+        let mut threshold = 1i32 << table_log;
+        let mut nb_bits = table_log + 1;
+        for &count in counts {
+            let value = i32::from(count) + 1;
+            let max = 2 * threshold - 1 - remaining;
+            if value < max {
+                fields.push((value as u32, nb_bits - 1));
+            } else if value < threshold {
+                fields.push((value as u32, nb_bits));
+            } else {
+                fields.push(((value + max) as u32, nb_bits));
+            }
+            remaining -= i32::from(count).abs();
+            if remaining > 1 && remaining < threshold {
+                nb_bits = highbit32(remaining as u32) + 1;
+                threshold = 1 << (nb_bits - 1);
+            }
+        }
+        assert_eq!(remaining, 1, "the counts fill the table");
+        pack(&fields)
+    }
+
+    /// The reference's backward bit reader (`BIT_DStream_t`) with nothing
+    /// of a container: it reads the stream a bit at a time, and keeps the
+    /// position of the reference's word only to answer as
+    /// `BIT_reloadDStream` does.
+    struct SlowBits<'a> {
+        src: &'a [u8],
+        /// Bits below the end marker.
+        valid: usize,
+        /// Bits read, which may exceed `valid`.
+        read: usize,
+        /// The first byte of the reference's word.
+        ptr: usize,
+    }
+
+    impl<'a> SlowBits<'a> {
+        fn new(src: &'a [u8]) -> Option<Self> {
+            let &last = src.last().filter(|&&last| last != 0)?;
+            Some(Self {
+                src,
+                valid: (src.len() - 1) * 8 + highbit32(u32::from(last)) as usize,
+                read: 0,
+                ptr: src.len().saturating_sub(8),
+            })
+        }
+
+        /// The next `count` bits, the first one read the most significant;
+        /// zeros past the start.
+        fn take(&mut self, count: u8) -> usize {
+            (0..count).fold(0, |value, _| {
+                self.read += 1;
+                let bit = self
+                    .valid
+                    .checked_sub(self.read)
+                    .map_or(0, |at| usize::from(self.src[at / 8] >> (at % 8)) & 1);
+                (value << 1) | bit
+            })
+        }
+
+        fn overflowed(&self) -> bool {
+            self.read > self.valid
+        }
+
+        /// `BIT_reloadDStream`: whether it answers `BIT_DStream_unfinished`.
+        fn reload(&mut self) -> bool {
+            if self.overflowed() || self.src.len() < 8 || self.ptr == 0 {
+                return false;
+            }
+            let consumed = (self.ptr + 8) * 8 - (self.valid - self.read);
+            let wanted = consumed / 8;
+            if self.ptr >= 8 {
+                self.ptr -= wanted;
+                return true;
+            }
+            let step = wanted.min(self.ptr);
+            self.ptr -= step;
+            step == wanted
+        }
+    }
+
+    /// `FSE_decompress_usingDTable_generic` as it is written, over
+    /// [`SlowBits`], with its check that the initial states were not read
+    /// past the start.
+    fn reference_weights(table: &FseTable, stream: &[u8]) -> Result<Vec<u8>, InvalidDataKind> {
+        let invalid = InvalidDataKind::HuffmanTable;
+        let mut bits = SlowBits::new(stream).ok_or(invalid)?;
+        let log = table.log() as u8;
+        let mut state1 = bits.take(log);
+        bits.reload();
+        let mut state2 = bits.take(log);
+        bits.reload();
+        if bits.overflowed() {
+            return Err(invalid);
+        }
+        let mut out = Vec::new();
+        let symbol = |state: &mut usize, bits: &mut SlowBits, out: &mut Vec<u8>| {
+            let entry = table.entry(*state);
+            out.push(entry.symbol);
+            *state = usize::from(entry.new_state) + bits.take(entry.nb_bits);
+        };
+        while bits.reload() & (out.len() + 3 < MAX_WEIGHTS) {
+            symbol(&mut state1, &mut bits, &mut out);
+            symbol(&mut state2, &mut bits, &mut out);
+            symbol(&mut state1, &mut bits, &mut out);
+            symbol(&mut state2, &mut bits, &mut out);
+        }
+        loop {
+            if out.len() + 2 > MAX_WEIGHTS {
+                return Err(invalid);
+            }
+            symbol(&mut state1, &mut bits, &mut out);
+            bits.reload();
+            if bits.overflowed() {
+                out.push(table.entry(state2).symbol);
+                return Ok(out);
+            }
+            if out.len() + 2 > MAX_WEIGHTS {
+                return Err(invalid);
+            }
+            symbol(&mut state2, &mut bits, &mut out);
+            bits.reload();
+            if bits.overflowed() {
+                out.push(table.entry(state1).symbol);
+                return Ok(out);
+            }
+        }
+    }
+
+    #[test]
+    fn weights_decode_as_the_reference_loop_reads_them_bit_by_bit() {
+        // Streams of 1 to 72 bytes of noise behind five distributions:
+        // every one decodes to something or to an error. One-bit symbols
+        // run out of room in the output from 33 bytes on, the others end
+        // in the stream; the four-symbol loop refills far from the start,
+        // within a word of it and at it, and the loop after it ends on
+        // either state.
+        let distributions: [(u32, &[i16]); 5] = [
+            (5, &[16, 16]),
+            (5, &[20, 6, 3, 2, 1]),
+            (5, &[9, -1, 11, 7, 2, -1, 1]),
+            (6, &[30, 14, 9, 5, 3, 2, 1]),
+            (6, &[40, 12, 6, -1, 3, -1, -1]),
+        ];
+        let mut state = 0x5eed_u64;
+        let mut noise = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as u8
+        };
+        let (mut decoded, mut failed) = (0, 0);
+        for (table_log, counts) in distributions {
+            let header = distribution_header(table_log, counts);
+            let table = FseTable::from_distribution(counts, table_log);
+            for len in 1..=72 {
+                for _ in 0..24 {
+                    let mut src = header.clone();
+                    src.extend((0..len).map(|_| noise()));
+                    // An end marker under one to eight bits.
+                    *src.last_mut().expect("a stream") |= 1 << (noise() % 8);
+                    let mut weights = [0u8; MAX_WEIGHTS + 1];
+                    let ours =
+                        decode_weights(&src, &mut weights).map(|count| weights[..count].to_vec());
+                    let expected = reference_weights(&table, &src[header.len()..]);
+                    assert_eq!(ours, expected, "log {table_log}, {len} bytes");
+                    match expected {
+                        Ok(_) => decoded += 1,
+                        Err(_) => failed += 1,
+                    }
+                }
+            }
+        }
+        assert!(decoded > 4_000 && failed > 500, "{decoded} and {failed}");
+    }
+
+    #[test]
+    fn weight_workspace_matches_the_reference_macros() {
+        // HUF_READ_STATS_WORKSPACE_SIZE_U32 and FSE_DECOMPRESS_WKSP_SIZE_U32
+        // as the vendored reference computes them.
+        assert_eq!(WEIGHT_WORKSPACE_WORDS, 219);
+        assert_eq!(decompress_workspace_words(6, 13), 220);
+        assert_eq!(decompress_workspace_words(5, 92), 219);
+        assert_eq!(decompress_workspace_words(5, 93), 220);
+    }
+
+    /// A weight description at `log` (5 or 6): `symbols - 1` symbols of
+    /// probability "less than one", then the last symbol takes the rest,
+    /// followed by a short weight stream.
+    fn weight_description(log: u32, symbols: u32) -> Vec<u8> {
+        let size = 1u32 << log;
+        let mut fields = alloc::vec![(log - MIN_TABLE_LOG, 4)];
+        let mut remaining = size + 1;
+        let mut nb_bits = log + 1;
+        for _ in 1..symbols {
+            // A zero is short unless `max` is zero, which leaves no short
+            // values.
+            let max = (2u32 << (nb_bits - 1)) - 1 - remaining;
+            fields.push((0, if max > 0 { nb_bits - 1 } else { nb_bits }));
+            remaining -= 1;
+            if remaining < 1 << (nb_bits - 1) {
+                nb_bits = highbit32(remaining) + 1;
+            }
+        }
+        // The last count is `remaining - 1`, sent as `remaining`, at least
+        // the threshold, in the long form `value + max`.
+        let threshold = 1u32 << (nb_bits - 1);
+        let max = 2 * threshold - 1 - remaining;
+        assert!(remaining >= threshold && remaining >= max);
+        fields.push((remaining + max, nb_bits));
+        let mut src = pack(&fields);
+        src.extend_from_slice(&[0xff, 0xff, 0xff, 0x01]);
+        src
+    }
+
+    #[test]
+    fn weight_tables_too_wide_for_the_reference_workspace_fail() {
+        let mut weights = [0u8; MAX_WEIGHTS + 1];
+        let (distribution, _) = read_distribution(&weight_description(6, 12), MAX_LIT).unwrap();
+        assert_eq!(
+            (distribution.table_log, distribution.counts().len()),
+            (6, 12)
+        );
+        assert!(decode_weights(&weight_description(6, 12), &mut weights).is_ok());
+        // Symbol 12 at log 6 overflows HUF_READ_STATS_WORKSPACE_SIZE.
+        let (distribution, _) = read_distribution(&weight_description(6, 13), MAX_LIT).unwrap();
+        assert_eq!(
+            (distribution.table_log, distribution.counts().len()),
+            (6, 13)
+        );
+        assert_eq!(
+            decode_weights(&weight_description(6, 13), &mut weights),
+            Err(InvalidDataKind::HuffmanTable)
+        );
+        // A 5-bit table leaves room for symbols past 11.
+        let (distribution, _) = read_distribution(&weight_description(5, 13), MAX_LIT).unwrap();
+        assert_eq!(
+            (distribution.table_log, distribution.counts().len()),
+            (5, 13)
+        );
+        assert!(decode_weights(&weight_description(5, 13), &mut weights).is_ok());
     }
 
     #[test]
