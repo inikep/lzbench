@@ -1148,6 +1148,25 @@ impl HuffmanTable {
     /// returning the bytes the description occupies. On error the table is
     /// left unusable and must be read again.
     pub(crate) fn read(&mut self, src: &[u8]) -> Result<usize, InvalidDataKind> {
+        self.read_in_line(src)
+    }
+
+    /// [`Self::read`] compiled for `simd`'s instruction set, for a block's
+    /// own description: the weights' bit reads and the rows' stores are
+    /// then the ones the level has.
+    #[fearless_simd_macros::simd]
+    #[inline(never)]
+    pub(crate) fn read_on<S: fearless_simd::Simd>(
+        &mut self,
+        simd: S,
+        src: &[u8],
+    ) -> Result<usize, InvalidDataKind> {
+        self.read_in_line(src)
+    }
+
+    /// The body of [`Self::read`] and [`Self::read_on`].
+    #[inline(always)]
+    fn read_in_line(&mut self, src: &[u8]) -> Result<usize, InvalidDataKind> {
         let invalid = InvalidDataKind::HuffmanTable;
         let (&header, body) = src.split_first().ok_or(invalid)?;
         let mut weights = [0u8; MAX_WEIGHTS + 1];
@@ -1175,6 +1194,7 @@ impl HuffmanTable {
 
     /// Completes the implied last weight of `weights[..count]` and builds
     /// the single-symbol rows.
+    #[inline(always)]
     fn fill(
         &mut self,
         weights: &mut [u8; MAX_WEIGHTS + 1],
@@ -2037,6 +2057,56 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn descriptions_are_read_alike_on_every_backend() {
+        // Direct descriptions of a shallow and of the deepest tree, then
+        // compressed ones: 2 to 60 bytes of noise as the weights' stream,
+        // behind a distribution of two symbols, weights 0 and 1, with 16
+        // cells each (the two bytes after the size). A good part of them
+        // describe a complete code; the others are errors, alike. Bytes
+        // after a description are not its own.
+        let mut descriptions: alloc::vec::Vec<alloc::vec::Vec<u8>> = alloc::vec::Vec::from([
+            alloc::vec::Vec::from([132u8, 0x43, 0x20, 0x10]),
+            alloc::vec::Vec::from([139u8, 0xcb, 0xa9, 0x87, 0x65, 0x43, 0x21]),
+            alloc::vec::Vec::from([129u8, 0xcc]),
+        ]);
+        let mut state = 0x5eed_u64;
+        let mut noise = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as u8
+        };
+        for len in 2..=60u8 {
+            for _ in 0..12 {
+                let mut src = alloc::vec::Vec::from([len + 2, 0x10, 0x3f]);
+                src.extend((0..len).map(|_| noise()));
+                *src.last_mut().expect("a stream") |= 1 << (noise() % 8);
+                src.extend([0xa5, 0x5a]);
+                descriptions.push(src);
+            }
+        }
+        let mut valid = 0;
+        for src in &descriptions {
+            let expected = read(src);
+            valid += usize::from(expected.is_ok());
+            for backend in crate::Backend::available() {
+                let mut table = HuffmanTable::default();
+                let used = fearless_simd::dispatch!(backend.0, simd => table.read_on(simd, src));
+                match (&expected, used) {
+                    (Ok((expected, expected_used)), Ok(used)) => {
+                        assert_eq!(used, *expected_used, "{backend}");
+                        assert_eq!(table.log, expected.log, "{backend}");
+                        assert!(table.rows == expected.rows, "{backend}");
+                    }
+                    (Err(expected), Err(error)) => assert_eq!(error, *expected, "{backend}"),
+                    (expected, used) => panic!("{backend}: {used:?} for {:?}", expected.is_ok()),
+                }
+            }
+        }
+        assert!(valid > 50, "{valid} of {}", descriptions.len());
     }
 
     #[test]

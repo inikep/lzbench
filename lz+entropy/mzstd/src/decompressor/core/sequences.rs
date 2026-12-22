@@ -30,7 +30,7 @@ use super::ahead::prefetch_write;
 use super::bits::BitContainer;
 use super::block::Target;
 use super::copy::{
-    INDEX_LIMIT, MatchCopy, WILDCOPY_OVERLENGTH, exact_match, idx, wildcopy_literals,
+    INDEX_LIMIT, MatchCopy, WILDCOPY_OVERLENGTH, copy_short, exact_match, idx, wildcopy_literals,
     wildcopy_match,
 };
 use super::dictionary::DecoderEntropy;
@@ -97,12 +97,11 @@ const _: () = assert!(
 );
 
 // The output is indexed with 32-bit masks (`copy::idx`): a block's offsets
-// reach at most a window back, windows are at most `2^MAX_WINDOW_LOG`
+// reach at most a window back, windows are at most `UNBOUNDED_WINDOW_SIZE`
 // bytes, and a sequence's lengths come from baselines plus at most 16 extra
-// bits, so every index stays far below `INDEX_LIMIT`.
-const _: () = assert!(
-    (1u64 << DecodeLimits::MAX_WINDOW_LOG) + 8 * (BLOCK_SIZE_MAX as u64) < INDEX_LIMIT as u64
-);
+// bits, so every index stays below `INDEX_LIMIT`.
+const _: () =
+    assert!(DecodeLimits::UNBOUNDED_WINDOW_SIZE + 8 * (BLOCK_SIZE_MAX as u64) < INDEX_LIMIT as u64);
 const _: () = assert!(
     LL_BASE[MAX_LL as usize] < (1 << 17)
         && ML_BASE[MAX_ML as usize] < (1 << 17)
@@ -401,6 +400,15 @@ struct Sequence {
     offset: u32,
 }
 
+/// Sequences decoded one at a time after [`Executor::run_stretch`]
+/// declined one, before the next stretch: the ones that reach into a
+/// dictionary come together, and each would end a stretch at once.
+const STRETCH_PAUSE: usize = 8;
+
+/// The fewest sequences before a block's last one that are decoded as a
+/// stretch ([`Executor::run_stretch`]); fewer do not repay its call.
+const STRETCH_MIN: usize = 16;
+
 /// The decoding half of the sequence loop: the bitstream, the three FSE
 /// states and the repeat offsets.
 struct SequenceDecoder<'a> {
@@ -414,76 +422,126 @@ struct SequenceDecoder<'a> {
 }
 
 impl SequenceDecoder<'_> {
-    /// Decodes the next sequence, the reference's `ZSTD_decodeSequence`;
-    /// the states advance unless it is the block's `last`. Fails on a
-    /// repeat offset of zero.
+    /// Decodes the next sequence; the states advance unless it is the
+    /// block's `last`. Fails on a repeat offset of zero.
     #[inline(always)]
     fn decode(&mut self, last: bool) -> Result<Sequence, InvalidDataKind> {
-        let [ll_rows, of_rows, ml_rows] = self.rows;
-        let [ll_state, of_state, ml_state] = self.states;
-        let ll_row = seq_row(ll_rows, ll_state);
-        let of_row = seq_row(of_rows, of_state);
-        let ml_row = seq_row(ml_rows, ml_state);
-        let bits = &mut self.bits;
-        let repeat = &mut self.repeat;
-
-        let of_bits = of_row.extra_bits();
-        let offset = if of_bits > 1 {
-            let offset = of_row.base().wrapping_add(bits.read(of_bits) as u32);
-            *repeat = [offset, repeat[0], repeat[1]];
-            offset
-        } else {
-            let ll_zero = ll_row.base() == 0;
-            if of_bits == 0 {
-                if ll_zero {
-                    repeat.swap(0, 1);
-                }
-                repeat[0]
-            } else {
-                let index = 1 + usize::from(ll_zero) + bits.read(1) as usize;
-                let offset = if index == REP_NUM {
-                    repeat[0].wrapping_sub(1)
-                } else {
-                    repeat[index]
-                };
-                if offset == 0 {
-                    return Err(InvalidDataKind::Offset);
-                }
-                if index != 1 {
-                    repeat[2] = repeat[1];
-                }
-                repeat[1] = repeat[0];
-                repeat[0] = offset;
-                offset
-            }
-        };
-        let ml_bits = ml_row.extra_bits();
-        let mut match_length = ml_row.base();
-        if ml_bits != 0 {
-            match_length = match_length.wrapping_add(bits.read(ml_bits) as u32);
-        }
-        let ll_bits = ll_row.extra_bits();
-        if ll_bits + ml_bits + of_bits > MID_RELOAD_THRESHOLD {
-            bits.reload(self.stream);
-        }
-        let mut literal_length = ll_row.base();
-        if ll_bits != 0 {
-            literal_length = literal_length.wrapping_add(bits.read(ll_bits) as u32);
-        }
-        if !last {
-            // The format's order: literal length, match length, offset.
-            let ll_state = ll_row.next_state() + bits.read(ll_row.nb_bits()) as usize;
-            let ml_state = ml_row.next_state() + bits.read(ml_row.nb_bits()) as usize;
-            let of_state = of_row.next_state() + bits.read(of_row.nb_bits()) as usize;
-            self.states = [ll_state, of_state, ml_state];
-            bits.reload(self.stream);
-        }
-        Ok(Sequence {
-            literal_length,
-            match_length,
-            offset,
-        })
+        let mut current = current_rows(self.rows, self.states);
+        decode_sequence(
+            &mut self.bits,
+            (&mut current, &mut self.states),
+            &mut self.repeat,
+            self.rows,
+            self.stream,
+            last,
+        )
     }
+}
+
+/// The rows the `states` stand on, literal length, offset and match
+/// length.
+#[inline(always)]
+fn current_rows(rows: [&[SeqRow; SEQ_TABLE_SIZE]; 3], states: [usize; 3]) -> [&SeqRow; 3] {
+    [
+        seq_row(rows[0], states[0]),
+        seq_row(rows[1], states[1]),
+        seq_row(rows[2], states[2]),
+    ]
+}
+
+/// The states whose rows `current` are: each row's index in its table.
+#[inline(always)]
+fn states_of(rows: [&[SeqRow; SEQ_TABLE_SIZE]; 3], current: [&SeqRow; 3]) -> [usize; 3] {
+    let index = |table: &[SeqRow; SEQ_TABLE_SIZE], row: &SeqRow| {
+        let offset = ::core::ptr::from_ref(row)
+            .addr()
+            .wrapping_sub(table.as_ptr().addr());
+        (offset / size_of::<SeqRow>()) & (SEQ_TABLE_SIZE - 1)
+    };
+    [
+        index(rows[0], current[0]),
+        index(rows[1], current[1]),
+        index(rows[2], current[2]),
+    ]
+}
+
+/// Decodes the next sequence, the reference's `ZSTD_decodeSequence`, from
+/// the rows `state.0`, which a loop carries from one sequence to the next
+/// in place of the states: a row is one pointer where a state and its
+/// table are two, and the table is then read once, for the next row. The
+/// states `state.1` follow, for whoever goes on from them.
+/// The block's `last` sequence leaves the states alone. The refills hold
+/// no call ([`BitContainer::reload_in_line`]). Fails on a repeat offset of
+/// zero.
+#[inline(always)]
+fn decode_sequence<'t>(
+    bits: &mut BitContainer,
+    state: (&mut [&'t SeqRow; 3], &mut [usize; 3]),
+    repeat: &mut [u32; REP_NUM],
+    rows: [&'t [SeqRow; SEQ_TABLE_SIZE]; 3],
+    stream: &[u8],
+    last: bool,
+) -> Result<Sequence, InvalidDataKind> {
+    let (current, states) = state;
+    let [ll_row, of_row, ml_row] = *current;
+
+    let of_bits = of_row.extra_bits();
+    let offset = if of_bits > 1 {
+        let offset = of_row.base().wrapping_add(bits.read(of_bits) as u32);
+        *repeat = [offset, repeat[0], repeat[1]];
+        offset
+    } else {
+        let ll_zero = ll_row.base() == 0;
+        if of_bits == 0 {
+            if ll_zero {
+                repeat.swap(0, 1);
+            }
+            repeat[0]
+        } else {
+            let index = 1 + usize::from(ll_zero) + bits.read(1) as usize;
+            let offset = if index == REP_NUM {
+                repeat[0].wrapping_sub(1)
+            } else {
+                repeat[index]
+            };
+            if offset == 0 {
+                return Err(InvalidDataKind::Offset);
+            }
+            if index != 1 {
+                repeat[2] = repeat[1];
+            }
+            repeat[1] = repeat[0];
+            repeat[0] = offset;
+            offset
+        }
+    };
+    let ml_bits = ml_row.extra_bits();
+    let mut match_length = ml_row.base();
+    if ml_bits != 0 {
+        match_length = match_length.wrapping_add(bits.read(ml_bits) as u32);
+    }
+    let ll_bits = ll_row.extra_bits();
+    if ll_bits + ml_bits + of_bits > MID_RELOAD_THRESHOLD {
+        bits.reload_in_line(stream);
+    }
+    let mut literal_length = ll_row.base();
+    if ll_bits != 0 {
+        literal_length = literal_length.wrapping_add(bits.read(ll_bits) as u32);
+    }
+    if !last {
+        // The format's order: literal length, match length, offset.
+        let ll_state = ll_row.next_state() + bits.read(ll_row.nb_bits()) as usize;
+        let ml_state = ml_row.next_state() + bits.read(ml_row.nb_bits()) as usize;
+        let of_state = of_row.next_state() + bits.read(of_row.nb_bits()) as usize;
+        *states = [ll_state, of_state, ml_state];
+        *current = current_rows(rows, *states);
+        bits.reload_in_line(stream);
+    }
+    Ok(Sequence {
+        literal_length,
+        match_length,
+        offset,
+    })
 }
 
 /// The executing half of the sequence loop: literals and matches copied
@@ -529,26 +587,229 @@ impl<const GROW: bool, const AHEAD: bool> Executor<'_, '_, GROW, AHEAD> {
         pending: Option<Sequence>,
     ) -> Result<Option<Sequence>, BlockError> {
         if let Some(sequence) = pending
-            && !self.execute(simd, copy, sequence)?
+            && !self.execute_here(simd, copy, sequence)?
         {
             return Ok(Some(sequence));
         }
+        // Sequences to decode one at a time before the next stretch.
+        let mut wait = 0usize;
         // The last sequence leaves the states alone; peeling it keeps that
         // test out of the loop.
         while *left != 0 {
+            if wait == 0 && *left >= STRETCH_MIN {
+                // A stretch of sequences in a loop of its own.
+                let Some(sequence) = self.run_stretch(simd, copy, decoder, left)? else {
+                    continue;
+                };
+                // It declined this one, which the copies from a
+                // dictionary may still take.
+                if !self.execute_here(simd, copy, sequence)? {
+                    return Ok(Some(sequence));
+                }
+                // Sequences that reach into a dictionary come together.
+                wait = STRETCH_PAUSE;
+                continue;
+            }
+            wait = wait.saturating_sub(1);
             let sequence = decoder.decode(false)?;
             *left -= 1;
-            if !self.execute(simd, copy, sequence)? {
+            if !self.execute_here(simd, copy, sequence)? {
                 return Ok(Some(sequence));
             }
         }
         if ::core::mem::take(last) {
             let sequence = decoder.decode(true)?;
-            if !self.execute(simd, copy, sequence)? {
+            if !self.execute_here(simd, copy, sequence)? {
                 return Ok(Some(sequence));
             }
         }
         Ok(None)
+    }
+
+    /// Decodes and executes the `left` sequences before the block's last
+    /// one while the chunked copies can execute them: nearly all of a
+    /// block. Returns the sequence that stopped it, decoded, counted and
+    /// not executed, or `None` when none is left.
+    ///
+    /// A function of its own, working on copies of the decoder's state and
+    /// of its own positions, and with no call inside:
+    ///
+    /// - Inlined into [`SequenceTables::execute`], the loop shared its
+    ///   registers with everything else there, and what the allocator did
+    ///   with it changed with code that never runs in it.
+    /// - Through `decoder`, the container and the states were stored for
+    ///   every sequence. They share a struct with the repeat offsets, which
+    ///   are indexed by a value read from the stream, and an aggregate
+    ///   indexed like that stays in memory as a whole. Here the offsets
+    ///   are a variable of their own.
+    /// - A call in a loop, however cold, leaves what lives across the loop
+    ///   only the six registers a call preserves. So the refills hold none,
+    ///   near the stream's start either
+    ///   ([`BitContainer::reload_in_line`]), and a sequence the copies
+    ///   decline ends the loop.
+    #[fearless_simd_macros::simd]
+    #[inline(never)]
+    fn run_stretch<S: Simd>(
+        &mut self,
+        simd: S,
+        copy: MatchCopy,
+        decoder: &mut SequenceDecoder<'_>,
+        left: &mut usize,
+    ) -> Result<Option<Sequence>, BlockError> {
+        let mut bits = decoder.bits;
+        let mut current = current_rows(decoder.rows, decoder.states);
+        // Written by each sequence and never read: the loop carries the
+        // rows alone, and the states are taken from them where it ends.
+        let mut states = decoder.states;
+        let mut repeat = decoder.repeat;
+        let (rows, stream) = (decoder.rows, decoder.stream);
+        let mut executor = Executor::<true, AHEAD> {
+            out: &mut *self.out,
+            op: self.op,
+            lits: self.lits,
+            lp: self.lp,
+            block_limit: self.block_limit,
+            window: self.window,
+            dictionary: self.dictionary,
+        };
+        let mut remaining = *left;
+        let outcome = 'stretch: {
+            while remaining != 0 {
+                let sequence = match decode_sequence(
+                    &mut bits,
+                    (&mut current, &mut states),
+                    &mut repeat,
+                    rows,
+                    stream,
+                    false,
+                ) {
+                    Ok(sequence) => sequence,
+                    Err(error) => break 'stretch Err(error.into()),
+                };
+                remaining -= 1;
+                match executor.execute(simd, copy, sequence) {
+                    Ok(true) => {}
+                    Ok(false) => break 'stretch Ok(Some(sequence)),
+                    Err(error) => break 'stretch Err(error),
+                }
+            }
+            Ok(None)
+        };
+        (self.op, self.lp) = (executor.op, executor.lp);
+        decoder.bits = bits;
+        decoder.states = states_of(rows, current);
+        decoder.repeat = repeat;
+        *left = remaining;
+        outcome
+    }
+
+    /// [`Self::execute`] for the loop of [`Self::run`], which also copies
+    /// a match out of a dictionary in chunks.
+    ///
+    /// Apart from `execute` so that the stretch, which declines such a
+    /// match, compiles as if this did not exist: with the test inside
+    /// `execute` and compiled out of the stretch, the stretch still ran 8%
+    /// more instructions.
+    #[inline(always)]
+    fn execute_here<S: Simd>(
+        &mut self,
+        simd: S,
+        copy: MatchCopy,
+        sequence: Sequence,
+    ) -> Result<bool, BlockError> {
+        if !self.dictionary.is_empty() && self.copy_from_dictionary(sequence) {
+            return Ok(true);
+        }
+        if !GROW && self.copy_at_the_end(sequence) {
+            return Ok(true);
+        }
+        self.execute(simd, copy, sequence)
+    }
+
+    /// Executes a sequence that ends within the overlength of the end of
+    /// an output that does not grow, as the last sequences of every frame
+    /// do, when its match does not overlap what it writes: the bytes
+    /// themselves, in line ([`copy_short`]). Returns whether it was one;
+    /// any other is left to [`Self::execute`], with nothing written.
+    ///
+    /// A frame of a hundred bytes has two or three of them, and
+    /// `execute_exactly` with its two `memcpy` calls took 130 instructions
+    /// for each.
+    #[inline(always)]
+    fn copy_at_the_end(&mut self, sequence: Sequence) -> bool {
+        let literal_length = sequence.literal_length as usize;
+        let match_length = sequence.match_length as usize;
+        let offset = sequence.offset as usize;
+        let (op, lp) = (idx(self.op), idx(self.lp));
+        let lit_stop = lp + literal_length;
+        let lit_end = op + literal_length;
+        let match_end = lit_end + match_length;
+        if match_end + WILDCOPY_OVERLENGTH <= self.out.len()
+            || match_end > self.out.len()
+            || match_end > self.block_limit
+            || lit_stop + WILDCOPY_OVERLENGTH > self.lits.len()
+            || offset < match_length
+        {
+            return false;
+        }
+        if offset > lit_end {
+            // All of the match in the dictionary, or not here.
+            let before = offset - lit_end;
+            if before > self.dictionary.len() || match_length > before {
+                return false;
+            }
+            let from = self.dictionary.len() - before;
+            copy_short(&mut self.out[op..lit_end], &self.lits[lp..lit_stop]);
+            copy_short(
+                &mut self.out[lit_end..match_end],
+                &self.dictionary[from..from + match_length],
+            );
+        } else {
+            if offset > self.window {
+                return false;
+            }
+            copy_short(&mut self.out[op..lit_end], &self.lits[lp..lit_stop]);
+            let (history, tail) = self.out[..match_end].split_at_mut(lit_end);
+            let from = lit_end - offset;
+            copy_short(tail, &history[from..from + match_length]);
+        }
+        self.op = match_end;
+        self.lp = lit_stop;
+        true
+    }
+
+    /// Executes a sequence whose match lies in the dictionary and ends the
+    /// overlength short of its end at least, where output and literals
+    /// have room for the overlength: chunks from the dictionary, as the
+    /// literals are chunks from theirs. Returns whether it was one; any
+    /// other is left to [`Self::execute`], with nothing written.
+    ///
+    /// Small frames with a dictionary hold little else, and the exact
+    /// copies took a third of their sequences' time.
+    #[inline(always)]
+    fn copy_from_dictionary(&mut self, sequence: Sequence) -> bool {
+        let literal_length = sequence.literal_length as usize;
+        let match_length = sequence.match_length as usize;
+        let offset = sequence.offset as usize;
+        let (op, lp) = (idx(self.op), idx(self.lp));
+        let lit_stop = lp + literal_length;
+        let lit_end = op + literal_length;
+        let match_end = lit_end + match_length;
+        let before = offset.wrapping_sub(lit_end);
+        if offset <= lit_end
+            || before > self.dictionary.len()
+            || match_length + WILDCOPY_OVERLENGTH > before
+            || match_end + WILDCOPY_OVERLENGTH > self.out.len()
+            || lit_stop + WILDCOPY_OVERLENGTH > self.lits.len()
+        {
+            return false;
+        }
+        let from = self.dictionary.len() - before;
+        wildcopy_literals(self.out, op, self.lits, lp, literal_length);
+        wildcopy_literals(self.out, lit_end, self.dictionary, from, match_length);
+        self.op = match_end;
+        self.lp = lit_stop;
+        true
     }
 
     /// Executes one sequence, checking it as the reference does. Returns
@@ -821,7 +1082,7 @@ impl SequenceTables {
         } = target;
         // Valid matches never reach before `base`: offsets are bounded by
         // the history and by the window. Cutting the buffer there keeps
-        // every index below 2^32 (windows are at most 2^31 bytes), which
+        // every index below 2^32 (windows are at most 3.75 GiB), which
         // the copies' index masks rely on.
         let window = usize::try_from(context.window).unwrap_or(usize::MAX);
         let base = context.history_start.max(op.saturating_sub(window));
@@ -1245,6 +1506,309 @@ mod tests {
                 small
             ),
             Err(InvalidDataKind::BlockSize)
+        );
+    }
+
+    /// [`backward_stream`] for a stream of any length.
+    fn long_backward_stream(fields: &[(u64, u32)]) -> Vec<u8> {
+        // The marker bit first, then every field from its top bit down:
+        // the order in which the decoder meets them.
+        let mut bits = Vec::from([true]);
+        for &(field, width) in fields {
+            bits.extend((0..width).rev().map(|bit| (field >> bit) & 1 == 1));
+        }
+        bits.reverse();
+        bits.chunks(8)
+            .map(|chunk| {
+                chunk
+                    .iter()
+                    .enumerate()
+                    .fold(0, |byte, (i, &bit)| byte | (u8::from(bit) << i))
+            })
+            .collect()
+    }
+
+    /// What a byte by byte execution of a [`stretch_case`] writes and
+    /// leaves as repeat offsets.
+    type Executed = (Vec<u8>, [u32; REP_NUM]);
+
+    /// Sequences of one literal length, offset and match length code each
+    /// (RLE tables), `count` of them, with the extra bits drawn from `seed`:
+    /// the bitstream, and what a byte by byte execution after `history`
+    /// writes for them and leaves as repeat offsets, or `None` when an
+    /// offset reaches before `history`.
+    fn stretch_case(
+        codes: [u8; 3],
+        count: usize,
+        seed: u64,
+        history: &[u8],
+        literals: &[u8],
+    ) -> (Vec<u8>, Option<Executed>) {
+        let [ll_code, of_code, ml_code] = codes.map(usize::from);
+        let mut state = seed;
+        let mut draw = |width: u8| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) & ((1 << width) - 1)
+        };
+        let mut fields = Vec::new();
+        let mut all = history.to_vec();
+        let mut valid = true;
+        let mut reps = REP_START;
+        let mut lp = 0;
+        for _ in 0..count {
+            let of_extra = draw(of_code as u8);
+            let ml_extra = draw(ML_BITS[ml_code]);
+            let ll_extra = draw(LL_BITS[ll_code]);
+            fields.extend([
+                (of_extra, of_code as u32),
+                (ml_extra, u32::from(ML_BITS[ml_code])),
+                (ll_extra, u32::from(LL_BITS[ll_code])),
+            ]);
+            let ll = LL_BASE[ll_code] as usize + ll_extra as usize;
+            let ml = ML_BASE[ml_code] as usize + ml_extra as usize;
+            let value = (1u32 << of_code) + of_extra as u32;
+            let offset = if value > 3 {
+                reps = [value - 3, reps[0], reps[1]];
+                value - 3
+            } else {
+                // The cases keep the literal length above zero, where the
+                // value is the repeat offset's number.
+                let index = value as usize - 1;
+                let offset = reps[index];
+                reps.copy_within(0..index, 1);
+                reps[0] = offset;
+                offset
+            } as usize;
+            if !valid {
+                continue;
+            }
+            all.extend_from_slice(&literals[lp..lp + ll]);
+            lp += ll;
+            if offset > all.len() {
+                valid = false;
+                continue;
+            }
+            for _ in 0..ml {
+                all.push(all[all.len() - offset]);
+            }
+        }
+        all.extend_from_slice(&literals[lp..]);
+        let expected = valid.then(|| (all[history.len()..].to_vec(), reps));
+        (long_backward_stream(&fields), expected)
+    }
+
+    #[test]
+    fn stretches_of_sequences_execute_like_single_ones() {
+        // Blocks of `STRETCH_MIN` sequences and more are decoded in
+        // stretches (`Executor::run_stretch`), to the first bytes of their
+        // bitstreams, where the refills move less than a word. The outputs
+        // that grow leave a stretch for every sequence they have no room
+        // for yet.
+        let literals: Vec<u8> = (0..40_000u32).map(|i| (i % 249) as u8).collect();
+        // Sixteen or seventeen literals and a match of 35 or 36 bytes at
+        // offset 1 to 4; three literals and eight bytes at one of the two
+        // older repeat offsets; the same at offsets 61 to 124.
+        for (codes, count) in [([16, 2, 32], 220), ([3, 1, 5], 900), ([3, 6, 5], 150)] {
+            let count = if cfg!(miri) { count / 3 } else { count * 4 };
+            let history = b"0123456789abcdef".repeat(8);
+            let (stream, expected) = stretch_case(codes, count, 5, &history, &literals);
+            assert!(stream.len() >= 32, "{codes:?}: {} bytes", stream.len());
+            let (expected, expected_reps) = expected.expect("offsets inside the history");
+            let tables = rle_tables(codes[0], codes[1], codes[2]);
+            let mut reps = REP_START;
+            let mut out = history.clone();
+            run(
+                &tables, count, &stream, &literals, &mut reps, &mut out, CONTEXT,
+            )
+            .expect("valid");
+            assert!(out[history.len()..] == expected, "{codes:?}");
+            assert_eq!(reps, expected_reps, "{codes:?}");
+        }
+    }
+
+    #[test]
+    fn matches_into_a_dictionary_are_copied_in_chunks_or_exactly() {
+        // Three literals and an eight-byte match at a time, in a block that
+        // the stretch starts and, at the first match that leaves the
+        // output, hands back. Offsets of 1021 to 2044 with 2048 bytes of
+        // dictionary, in an output that reaches 1650 bytes: matches in the
+        // dictionary clear of its end (`Executor::copy_from_dictionary`),
+        // within the overlength of its end and across it (the exact copy),
+        // and inside the output, in any order. Then offsets of 4093 to 8188
+        // with 8192 bytes, to 6600 bytes of output.
+        let cases: &[(u8, usize, usize)] = if cfg!(miri) {
+            &[(10, 2048, 150)]
+        } else {
+            &[(10, 2048, 150), (12, 8192, 600)]
+        };
+        for &(of_code, dictionary_len, count) in cases {
+            let dictionary: Vec<u8> = (0..dictionary_len as u32)
+                .map(|i| (i * 7 % 253) as u8)
+                .collect();
+            let literals: Vec<u8> = (0..2_000u32).map(|i| (i % 241) as u8).collect();
+            let codes = [3, of_code, 5];
+            let (stream, expected) = stretch_case(codes, count, 9, &dictionary, &literals);
+            let (expected, expected_reps) = expected.expect("offsets inside the dictionary");
+            let tables = rle_tables(codes[0], codes[1], codes[2]);
+            let context = BlockContext {
+                dictionary: &dictionary,
+                ..CONTEXT
+            };
+            let mut reps = REP_START;
+            let mut out = Vec::new();
+            run(
+                &tables, count, &stream, &literals, &mut reps, &mut out, context,
+            )
+            .expect("valid");
+            assert!(out == expected, "offset code {of_code}");
+            assert_eq!(reps, expected_reps, "offset code {of_code}");
+        }
+    }
+
+    #[test]
+    fn sequences_at_the_end_of_a_fixed_output_are_copied_exactly() {
+        // One to five sequences in an output that ends where they do, or a
+        // few literals after: all of them within the overlength of its
+        // end. Literal runs of 1 to 47 bytes and matches of 3 to 46 take
+        // `copy_short` through every size it has. Offsets of 1 to 124 put
+        // a match inside the output, clear of what it writes or
+        // overlapping it; or, with nothing in the output yet, inside a
+        // dictionary of 100 bytes, across its end, or before it, which is
+        // an error.
+        let history: Vec<u8> = (0..100u32).map(|i| (i * 11 % 251) as u8).collect();
+        let thin = cfg!(miri);
+        let ll_codes: &[u8] = if thin {
+            &[2, 22]
+        } else {
+            &[1, 2, 5, 9, 15, 17, 20, 22, 23]
+        };
+        let of_codes: &[u8] = if thin {
+            &[1, 4, 6]
+        } else {
+            &[1, 2, 3, 4, 5, 6]
+        };
+        let ml_codes: &[u8] = if thin {
+            &[2, 36]
+        } else {
+            &[0, 2, 6, 14, 30, 36]
+        };
+        let counts: &[usize] = if thin { &[2] } else { &[1, 2, 5] };
+        let (mut executed, mut refused) = (0, 0);
+        for with_dictionary in [false, true] {
+            for (&ll, &of, &ml, &count) in ll_codes.iter().flat_map(|ll| {
+                of_codes.iter().flat_map(move |of| {
+                    ml_codes
+                        .iter()
+                        .flat_map(move |ml| counts.iter().map(move |count| (ll, of, ml, count)))
+                })
+            }) {
+                let codes = [ll, of, ml];
+                let longest = LL_BASE[usize::from(ll)] as usize + (1 << LL_BITS[usize::from(ll)]);
+                let literals: Vec<u8> = (0..(count * longest) as u32)
+                    .map(|i| (i % 239) as u8 ^ 0x80)
+                    .collect();
+                let seed = u64::from(ll) * 64 + u64::from(of) * 8 + count as u64;
+                let (stream, expected) = stretch_case(codes, count, seed, &history, &literals);
+                let tables = rle_tables(ll, of, ml);
+                let mut bytes = literals.clone();
+                bytes.resize(literals.len() + WILDCOPY_OVERLENGTH, 0xaa);
+                let section = SequenceSection {
+                    count,
+                    stream: &stream,
+                    literals: Literals {
+                        bytes: &bytes,
+                        len: literals.len(),
+                    },
+                };
+                let (start, context) = if with_dictionary {
+                    let context = BlockContext {
+                        dictionary: &history,
+                        ..CONTEXT
+                    };
+                    (0, context)
+                } else {
+                    (history.len(), CONTEXT)
+                };
+                // The output ends with the block; one that failed has room.
+                let len = expected.as_ref().map_or(4096, |(bytes, _)| bytes.len());
+                for backend in Backend::available() {
+                    for copy in [MatchCopy::Scalar, MatchCopy::Shuffle] {
+                        let mut buffer = Vec::from(&history[..start]);
+                        buffer.resize(start + len, 0x55);
+                        let mut repeat = REP_START;
+                        let target = Target {
+                            out: &mut buffer.as_mut_slice(),
+                            op: start,
+                            context,
+                        };
+                        let result = fearless_simd::dispatch!(backend.0, simd => tables.execute(
+                            simd, copy, section, &mut repeat, target
+                        ));
+                        let case = (codes, count, with_dictionary);
+                        match &expected {
+                            Some((expected, expected_reps)) => {
+                                assert_eq!(result, Ok(start + len), "{backend} {case:?}");
+                                assert!(buffer[start..] == expected[..], "{backend} {case:?}");
+                                assert_eq!(repeat, *expected_reps, "{backend} {case:?}");
+                                executed += 1;
+                            }
+                            None => {
+                                assert_eq!(
+                                    result,
+                                    Err(BlockError::Invalid(InvalidDataKind::Offset)),
+                                    "{backend} {case:?}"
+                                );
+                                refused += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(executed > 0 && refused > 0, "{executed} and {refused}");
+    }
+
+    #[test]
+    fn stretches_report_bad_offsets_and_missing_literals() {
+        let literals: Vec<u8> = (0..4_000u32).map(|i| (i % 241) as u8).collect();
+        // The dictionary case without its dictionary: an offset before the
+        // output's first byte.
+        let codes = [3, 12, 5];
+        let (stream, expected) = stretch_case(codes, 300, 9, &[], &literals);
+        assert_eq!(expected, None);
+        let tables = rle_tables(codes[0], codes[1], codes[2]);
+        assert_eq!(
+            run(
+                &tables,
+                300,
+                &stream,
+                &literals,
+                &mut REP_START.clone(),
+                &mut Vec::new(),
+                CONTEXT,
+            ),
+            Err(InvalidDataKind::Offset)
+        );
+        // Offsets of 61 to 124 after 128 bytes of history are fine, but the
+        // literals end after 100 of the 300 sequences.
+        let codes = [3, 6, 5];
+        let history = [7u8; 128];
+        let (stream, expected) = stretch_case(codes, 300, 9, &history, &literals);
+        assert!(expected.is_some());
+        let tables = rle_tables(codes[0], codes[1], codes[2]);
+        assert_eq!(
+            run(
+                &tables,
+                300,
+                &stream,
+                &literals[..300],
+                &mut REP_START.clone(),
+                &mut history.to_vec(),
+                CONTEXT,
+            ),
+            Err(InvalidDataKind::LiteralsOverrun)
         );
     }
 

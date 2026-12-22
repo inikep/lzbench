@@ -222,7 +222,7 @@ impl LiteralsDecoder {
                 let streams = if kind == EncodingType::Compressed {
                     self.tree = TreeSource::Missing;
                     let table = self.huffman.get_or_insert_with(Box::default);
-                    let used = table.read(section)?;
+                    let used = table.read_on(simd, section)?;
                     table.set_kind(TableKind::for_block(four_streams, size, compressed));
                     self.tree = TreeSource::Own;
                     section.get(used..).ok_or(invalid)?

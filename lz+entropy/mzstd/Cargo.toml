@@ -3,11 +3,11 @@
 # not vendored). The library sources in src/ are unmodified.
 [package]
 name = "mzstd"
-version = "0.2.15"
+version = "0.2.19"
 edition = "2024"
 rust-version = "1.89"
 license = "MIT OR Apache-2.0"
-description = "Zstandard (RFC 8878) compression and decompression in safe Rust; single-threaded encoding is byte-identical to zstd 1.5.7"
+description = "Zstandard (RFC 8878) compression and decompression in safe Rust; single-threaded encoding is byte-identical to zstd 1.6.0"
 repository = "https://github.com/M-Compressors/mzstd"
 homepage = "https://m-compressors.github.io/mzstd/"
 documentation = "https://docs.rs/mzstd"

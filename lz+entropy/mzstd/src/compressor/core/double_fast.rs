@@ -7,10 +7,10 @@ use fearless_simd::Simd;
 use fearless_simd_macros::simd;
 
 use super::cdict::TableLoad;
-use super::fast::{DictBytes, rep_index_ok, tags_match, write_tagged_index};
+use super::fast::{DictBytes, rep_index_ok, segment_matches, tags_match, write_tagged_index};
 use super::match_state::{BlockInput, DictMatchState, MatchState};
 use super::mem::{
-    count_at_simd, count_slices_simd, hash_ptr, hash_word, load32, load64, matches32,
+    Window, count_at_simd, count_behind_simd, hash_ptr, hash_word, load32, load64, matches32,
     matches32_branchy, matches64, matches64_branchy, prefetch_l1, try_load64,
 };
 use super::params::SHORT_CACHE_TAG_BITS;
@@ -173,7 +173,11 @@ fn compress_block_mls<S: Simd, const MLS: u32>(
     // bounds.
     let in_prefix =
         block.start >= prefix_lowest_index && offset_1.max(offset_2) <= ip - prefix_lowest_index;
-    let branchy = takes_branches(cparams.window_log, cparams.hash_log);
+    let branchy = takes_branches(
+        cparams.window_log,
+        cparams.hash_log,
+        block.start.saturating_sub(prefix_lowest_index),
+    );
     let (literals, [rep_1, rep_2]) = if in_prefix {
         let scan = scan(prefix_lowest_index);
         let ip = (ip - prefix_lowest_index) as usize;
@@ -240,17 +244,32 @@ fn compress_block_mls<S: Simd, const MLS: u32>(
     literals
 }
 
-/// Whether a `dfast` block tests its candidates with branches rather than
-/// selects. A long-table slot goes stale only when nothing overwrites it for
-/// a whole window, which is rare once the window spans sixteen times the
-/// table (level 3 above 1 MiB): the range tests then predict well. With
-/// smaller windows, or tables about as large as the window (level 4), many
-/// entries are stale and a select spares the mispredictions. ClickHouse's
-/// zstd makes the same choice (`useCmov = windowLog < hashLog + 4`); both
-/// forms accept the same candidates, so the output does not change.
-const fn takes_branches(window_log: u32, hash_log: u32) -> bool {
-    window_log >= hash_log + 4
+/// Whether a `dfast` block with `history` bytes of prefix before it tests
+/// its candidates with branches rather than selects. A long-table slot goes
+/// stale only when nothing overwrites it for a whole window, which is rare
+/// once the window spans sixteen times the table (level 3 above 1 MiB): the
+/// range tests then predict well. With smaller windows, or tables about as
+/// large as the window (level 4), many entries are stale and a select
+/// spares the mispredictions. ClickHouse's zstd makes the same choice
+/// (`useCmov = windowLog < hashLog + 4`).
+///
+/// The window's size alone says what a block may reach, not what is there:
+/// a stream of unknown size has the level's whole window from its first
+/// byte, and until the history spans eight times the long table
+/// ([`BRANCH_HISTORY_TABLES`]) many slots are still empty or left by an
+/// earlier frame, and the range tests mispredict. Such blocks select.
+///
+/// Both forms accept the same candidates, so the output does not change.
+const fn takes_branches(window_log: u32, hash_log: u32, history: u32) -> bool {
+    window_log >= hash_log + 4 && history as u64 >= BRANCH_HISTORY_TABLES << hash_log
 }
+
+/// The history a `dfast` block needs before it to take branches, in sizes
+/// of the long table ([`takes_branches`]); 1 MiB at level 3. On 6 MB pieces
+/// of seven Silesia files the level 3 total was 113.7 ms with no minimum,
+/// 112.8 with two tables, 111.8 with four, 111.1 with eight, 111.4 with
+/// twelve and 111.5 with selects alone (i9-13900K, 2026-12-15).
+const BRANCH_HISTORY_TABLES: u64 = 8;
 
 /// The two hash tables a `dfast` block reads and fills.
 struct Tables<'a> {
@@ -276,6 +295,30 @@ struct Scan<'a> {
     h_bits_l: u32,
     /// `chainLog`, the short table's hash width.
     h_bits_s: u32,
+}
+
+/// The most history and block, in bytes, for which a match's end does not
+/// hint at its candidates ([`Slots::ahead`]): that little was read moments
+/// ago and is still in the cache, so the hints only cost their
+/// instructions. Frames of 64 KiB with a sequence every eight bytes
+/// (columns of integers) took 5% longer with them.
+const PREFETCH_MIN_HISTORY: usize = 1 << 17;
+
+/// The offset in `src` (`len` bytes from window index `base` on) that a
+/// match's end hints at for the table entry `index`: the candidate's, or
+/// `fallback` when the candidate is not inside `src`.
+///
+/// A context that is reused keeps its tables while indices continue, so an
+/// entry may be an index below `base`, left by an earlier frame. Such an
+/// entry wraps to an offset near 4 GiB, and a hint at it walks the page
+/// tables for an address that is rarely mapped: with one frame per 64 KiB
+/// buffer most entries are stale, and the `dfast` search took 20% longer.
+/// The caller passes the position it is about to read as `fallback`, which
+/// costs a select and hints at nothing new.
+#[inline(always)]
+fn hint_offset(index: u32, base: u32, len: usize, fallback: usize) -> usize {
+    let at = index.wrapping_sub(base) as usize;
+    core::hint::select_unpredictable(at < len, at, fallback)
 }
 
 /// The two hash tables of a `dfast` search as cells, with their widths:
@@ -323,17 +366,20 @@ impl<'t, const MLS: u32, const HL: u32, const HS: u32> Slots<'t, MLS, HL, HS> {
     /// After a match the search goes on from where it ends: these are loaded
     /// there before the match's backward extension and its store, so the
     /// next search's loads wait neither for the catch-up loop nor for the
-    /// store's branches (2-3% less time on text).
+    /// store's branches (2-3% less time on text). The hints go to
+    /// candidates inside `src` only ([`hint_offset`]), and only past
+    /// [`PREFETCH_MIN_HISTORY`].
     #[inline(always)]
     fn ahead(self, src: &[u8], base: u32, p: usize) -> Option<(u64, &'t Cell<u32>)> {
         let word = try_load64(src, p)?;
         let slot = self.long(word);
         // Only with the default widths: the run-time widths serve the
         // small inputs, whose tables stay in L1 (tiny text at level 3 took
-        // 4% longer with the prefetches).
-        if HL != 0 {
-            prefetch_l1(src, slot.get().wrapping_sub(base) as usize);
-            prefetch_l1(src, self.small(word).get().wrapping_sub(base) as usize);
+        // 4% longer with the prefetches). The default widths also serve
+        // inputs of one block or less, which stay in the cache as well.
+        if HL != 0 && src.len() > PREFETCH_MIN_HISTORY {
+            prefetch_l1(src, hint_offset(slot.get(), base, src.len(), p));
+            prefetch_l1(src, hint_offset(self.small(word).get(), base, src.len(), p));
         }
         Some((word, slot))
     }
@@ -411,12 +457,16 @@ fn compress_scan<
 
     let index = |p: usize| p as u32 + base;
     let read32 = |p: usize| load32(src, p);
-    // The first word is compared inline (`count_at_simd`), without the two
-    // slices the full count builds. With the loop inlined into
-    // `compress_block_mls` this took 3-6% longer on text; since the
-    // compiled-in widths moved the loop into its own function it saves
-    // 1-3% (i7-13700KF, 2026-10-18).
-    let count = |a: usize, b: usize| count_at_simd(simd, src, a, b);
+    // The first two words are compared inline (`count_behind_simd`: every
+    // match here lies behind its position), without the two slices the
+    // full count builds. With the loop inlined into `compress_block_mls`
+    // one inline word took 3-6% longer on text; since the compiled-in
+    // widths moved the loop into its own function it saves 1-3%
+    // (i7-13700KF, 2026-10-18). The second word keeps matches of 9 to 16
+    // bytes, which columns of integers and decimals are made of, out of
+    // the out-of-line scan: 3-5% less time on them, 1% on text
+    // (Threadripper PRO 3975WX, 2026-12-04).
+    let count = |a: usize, b: usize| count_behind_simd(simd, src, a, b);
     let long_matches = |history: &[u8], at: u32, word: u64| {
         if BRANCHY {
             matches64_branchy(history, at, word)
@@ -745,31 +795,58 @@ fn compress_block_ext_dict_mls<S: Simd, const MLS: u32>(
     let iend = src.len();
     // A block shorter than eight bytes never enters the search.
     let ilimit = iend.saturating_sub(8);
-    let index = |p: usize| p as u32 + base;
+    // The closures below hold copies of what they use (`move`): borrowed,
+    // those values lived in memory once one closure stayed out of line,
+    // and the search loop read them back at every position.
+    let index = move |p: usize| p as u32 + base;
     // Hashes are below the table sizes; the masks prove the indices in
     // bounds once the tables are known to be non-empty.
     assert!(!ms.hash_table.is_empty() && !ms.chain_table.is_empty());
     let (mask_l, mask_s) = (ms.hash_table.len() - 1, ms.chain_table.len() - 1);
-    let hash_l = |p: usize| hash_word::<8>(load64(src, p), h_bits_l) & mask_l;
-    let hash_s = |p: usize| hash_word::<MLS>(load64(src, p), h_bits_s) & mask_s;
-    let read32 = |p: usize| load32(src, p);
-    let read64 = |p: usize| load64(src, p);
-    let in_dict = |idx: u32| idx < prefix_start_index;
-    let any32 = |idx: u32| {
+    let hash_l = move |p: usize| hash_word::<8>(load64(src, p), h_bits_l) & mask_l;
+    let hash_s = move |p: usize| hash_word::<MLS>(load64(src, p), h_bits_s) & mask_s;
+    let read32 = move |p: usize| load32(src, p);
+    let read64 = move |p: usize| load64(src, p);
+    let in_dict = move |idx: u32| idx < prefix_start_index;
+    let any32 = move |idx: u32| {
         if in_dict(idx) {
             ext.read32(idx)
         } else {
             load32(src, (idx - base) as usize)
         }
     };
-    let any64 = |idx: u32| {
-        if in_dict(idx) {
-            ext.read64(idx)
-        } else {
-            load64(src, (idx - base) as usize)
-        }
+    // A table entry is looked up in the segment that holds it, picked with
+    // a select as in fast's extDict search (`fast::compress_block_ext_dict_mls`
+    // explains `locate`): the external segment from the first index a
+    // candidate may have, `dict_start_index + 1`, up to the prefix, or
+    // `src`. An entry at or below `dict_start_index` becomes an offset out
+    // of range, which the candidate tests reject like the reference's
+    // `matchIndex > dictStartIndex`. A segment too short for a long word
+    // holds no candidate (no position is entered in the tables without the
+    // eight bytes that follow it) and is replaced by `src` addressed from
+    // the prefix start, where every index below the prefix is out of range.
+    let ext_history = ext.slice(dict_start_index + 1, prefix_start_index);
+    let (ext_segment, ext_origin) = if ext_history.len() >= 8 {
+        (ext_history, dict_start_index + 1)
+    } else {
+        (src, prefix_start_index)
     };
-    let any_byte = |idx: u32| {
+    let ext_shift = base.wrapping_sub(ext_origin);
+    let locate = move |idx: u32| {
+        let in_ext = idx < prefix_start_index;
+        let history = core::hint::select_unpredictable(in_ext, ext_segment, src);
+        let shift = ext_shift & 0u32.wrapping_sub(u32::from(in_ext));
+        (history, idx.wrapping_sub(base).wrapping_add(shift))
+    };
+    let long_matches = move |idx: u32, word: u64| {
+        let (history, at) = locate(idx);
+        segment_matches64(history, at, word)
+    };
+    let short_matches = move |idx: u32, word: u32| {
+        let (history, at) = locate(idx);
+        segment_matches(history, at, word)
+    };
+    let any_byte = move |idx: u32| {
         if in_dict(idx) {
             ext.byte(idx)
         } else {
@@ -777,28 +854,25 @@ fn compress_block_ext_dict_mls<S: Simd, const MLS: u32>(
         }
     };
     // Forward match length of offset `ip` against window index `m`, across
-    // the segment boundary.
-    let count_any = |ip: usize, m: u32| {
+    // the segment boundary. A match inside the prefix lies behind `ip`, and
+    // its first two words are compared inline, as in the prefix search.
+    let block_end = block.end;
+    let count_any = move |ip: usize, m: u32| {
         if in_dict(m) {
-            window.count_2segments(
-                index(ip),
-                m,
-                block.end,
-                prefix_start_index,
-                prefix_start_index,
-            )
+            count_from_ext(&window, index(ip), m, block_end, prefix_start_index)
         } else {
-            count_slices_simd(simd, &src[ip..], &src[(m - base) as usize..])
+            count_behind_simd(simd, src, ip, (m - base) as usize)
         }
     };
     // Backward extension of a match at window index `m` for offset `ip`.
-    let catch_up = |ip: &mut usize, m: &mut u32, m_length: &mut usize, anchor: usize, low: u32| {
-        while *ip > anchor && *m > low && src[*ip - 1] == any_byte(*m - 1) {
-            *ip -= 1;
-            *m -= 1;
-            *m_length += 1;
-        }
-    };
+    let catch_up =
+        move |ip: &mut usize, m: &mut u32, m_length: &mut usize, anchor: usize, low: u32| {
+            while *ip > anchor && *m > low && src[*ip - 1] == any_byte(*m - 1) {
+                *ip -= 1;
+                *m -= 1;
+                *m_length += 1;
+            }
+        };
 
     let MatchState {
         hash_table: hash_long,
@@ -829,7 +903,7 @@ fn compress_block_ext_dict_mls<S: Simd, const MLS: u32>(
             m_length = count_any(ip + 1 + 4, rep_index + 4) + 4;
             ip += 1;
             seq_store.store_seq_from(src, anchor, ip - anchor, repcode_to_offbase(1), m_length);
-        } else if match_long_index > dict_start_index && any64(match_long_index) == read64(ip) {
+        } else if long_matches(match_long_index, read64(ip)) {
             let low = if in_dict(match_long_index) {
                 dict_start_index
             } else {
@@ -843,13 +917,13 @@ fn compress_block_ext_dict_mls<S: Simd, const MLS: u32>(
             offset_1 = offset;
             seq_store.store_seq_from(src, anchor, ip - anchor, offset_to_offbase(offset), ml);
             m_length = ml;
-        } else if match_index > dict_start_index && any32(match_index) == read32(ip) {
+        } else if short_matches(match_index, read32(ip)) {
             let h3 = hash_l(ip + 1);
             let match_index3 = hash_long[h3];
             hash_long[h3] = curr + 1;
             let offset;
             let mut ml;
-            if match_index3 > dict_start_index && any64(match_index3) == read64(ip + 1) {
+            if long_matches(match_index3, read64(ip + 1)) {
                 let low = if in_dict(match_index3) {
                     dict_start_index
                 } else {
@@ -915,6 +989,30 @@ fn compress_block_ext_dict_mls<S: Simd, const MLS: u32>(
     rep[0] = offset_1;
     rep[1] = offset_2;
     iend - anchor
+}
+
+/// [`segment_matches`] for the eight bytes of a long candidate: whether
+/// those at offset `at` of `history`, which holds at least one such word,
+/// equal `word`. The offset is clamped to the last whole word, and a
+/// clamped offset never counts as a match.
+///
+/// # Panics
+///
+/// When `history` is shorter than eight bytes.
+#[inline(always)]
+fn segment_matches64(history: &[u8], at: u32, word: u64) -> bool {
+    let at = at as usize;
+    let clamped = at.min(history.len().wrapping_sub(8));
+    let differs = load64(history, clamped) ^ word;
+    (differs | (at ^ clamped) as u64) == 0
+}
+
+/// The length of the match at window index `m`, inside the external
+/// segment, for the position `ip`: [`Window::count_2segments`] with the
+/// segment ending at `prefix_start`, out of line.
+#[inline(never)]
+fn count_from_ext(window: &Window<'_>, ip: u32, m: u32, end: u32, prefix_start: u32) -> usize {
+    window.count_2segments(ip, m, end, prefix_start, prefix_start)
 }
 
 /// `ZSTD_compressBlock_doubleFast_dictMatchState`: selects the variant
@@ -1265,6 +1363,58 @@ mod tests {
         }
     }
 
+    #[test]
+    fn hints_stay_inside_the_searched_bytes() {
+        let (base, len, fallback) = (1000u32, 500usize, 77usize);
+        // A candidate inside the searched bytes is hinted at.
+        assert_eq!(hint_offset(1000, base, len, fallback), 0);
+        assert_eq!(hint_offset(1499, base, len, fallback), 499);
+        // One past the end, an entry an earlier frame left below `base`
+        // and an empty slot all hint at the fallback.
+        assert_eq!(hint_offset(1500, base, len, fallback), fallback);
+        assert_eq!(hint_offset(999, base, len, fallback), fallback);
+        assert_eq!(hint_offset(0, base, len, fallback), fallback);
+        assert_eq!(hint_offset(u32::MAX, base, len, fallback), fallback);
+    }
+
+    #[test]
+    fn column_buffers_through_one_context_compress_like_the_reference() {
+        // One frame per buffer through a single context, as a columnar
+        // writer compresses: the tables keep the earlier frames' entries
+        // (stale candidates and hints), and the matches are 5 to 16 bytes
+        // long, a sequence every 8 or 16 bytes.
+        let buffers = corpus::columns(3, 21);
+        for level in [3, 4] {
+            let requested = RequestedParams {
+                compression_level: level,
+                ..RequestedParams::default()
+            };
+            let expected: alloc::vec::Vec<_> = buffers
+                .iter()
+                .map(|buffer| oracle::compress(buffer, level))
+                .collect();
+            for backend in Backend::available() {
+                let mut engine = Engine::with_backend(backend);
+                for (at, (buffer, expected)) in buffers.iter().zip(&expected).enumerate() {
+                    let mut dst = vec![0u8; compress_bound(buffer.len()).expect("bound")];
+                    let size = compress_once_into(
+                        &mut engine,
+                        &requested,
+                        None,
+                        buffer,
+                        at as u64 + 1,
+                        &mut dst,
+                    )
+                    .expect("compresses");
+                    assert!(
+                        dst[..size] == expected[..],
+                        "{backend} level {level} buffer {at}"
+                    );
+                }
+            }
+        }
+    }
+
     /// Checks `Slots::<MLS, HL, HS>` over tables of `1 << bits_l` and
     /// `1 << bits_s` entries against the plain hashes, and its look-ahead
     /// load against `try_load64`.
@@ -1408,21 +1558,28 @@ mod tests {
 
     #[test]
     fn candidates_take_branches_only_where_the_window_dwarfs_the_table() {
-        let branches = |level: i32, size: u64| {
+        let branches = |level: i32, size: u64, history: u32| {
             let cparams = level_cparams(level, size);
-            takes_branches(cparams.window_log, cparams.hash_log)
+            takes_branches(cparams.window_log, cparams.hash_log, history)
         };
-        assert!(branches(3, 4 << 20));
-        assert!(!branches(4, 4 << 20));
-        assert!(!branches(3, 300_000));
-        assert!(!branches(3, 64 << 10));
-        assert!(takes_branches(21, 17));
-        assert!(!takes_branches(20, 17));
+        assert!(branches(3, 4 << 20, 2 << 20));
+        assert!(!branches(4, 4 << 20, 2 << 20));
+        assert!(!branches(3, 300_000, 2 << 20));
+        assert!(!branches(3, 64 << 10, 2 << 20));
+        assert!(takes_branches(21, 17, 1 << 20));
+        assert!(!takes_branches(20, 17, 1 << 20));
+        // A block takes them only once eight tables of history precede it.
+        assert!(!branches(3, 4 << 20, 0));
+        assert!(!takes_branches(21, 17, (1 << 20) - 1));
+        assert!(takes_branches(21, 17, u32::MAX));
+        // Eight of the widest tables are more history than an index can
+        // count, and the product does not wrap.
+        assert!(takes_branches(31, 27, 1 << 30));
+        assert!(!takes_branches(34, 30, u32::MAX));
     }
 
     #[test]
     fn streams_past_the_window_compress_like_the_reference() {
-        use super::super::stream::{EndOp, Stream};
         use alloc::vec::Vec;
         use zstd_ffi::oracle::Directive;
         // No declared size: the window is the level's own (2 MiB), so level
@@ -1447,37 +1604,139 @@ mod tests {
                 ..RequestedParams::default()
             };
             for backend in Backend::available() {
-                let mut engine = Engine::with_backend(backend);
-                let mut state = Stream::new();
-                let mut out = Vec::new();
-                let mut buffer = vec![0u8; 1 << 17];
-                for &(data, directive) in &steps {
-                    let op = match directive {
-                        Directive::End => EndOp::End,
-                        _ => EndOp::Continue,
-                    };
-                    let mut at = 0;
-                    loop {
-                        let step = state
-                            .compress(
-                                &mut engine,
-                                &requested,
-                                None,
-                                &mut buffer[..],
-                                &data[at..],
-                                op,
-                            )
-                            .expect("stream");
-                        at += step.consumed;
-                        out.extend_from_slice(&buffer[..step.produced]);
-                        if at == data.len() && (op != EndOp::End || step.remaining == 0) {
-                            break;
-                        }
-                    }
-                }
+                let out = stream_through(backend, &requested, &steps);
                 assert!(out == expected, "{backend} level {level}");
             }
         }
+    }
+
+    /// `steps` through a streaming session on `backend`.
+    fn stream_through(
+        backend: Backend,
+        requested: &RequestedParams,
+        steps: &[(&[u8], zstd_ffi::oracle::Directive)],
+    ) -> alloc::vec::Vec<u8> {
+        use super::super::stream::{EndOp, Stream};
+        use zstd_ffi::oracle::Directive;
+        let mut engine = Engine::with_backend(backend);
+        let mut state = Stream::new();
+        let mut out = alloc::vec::Vec::new();
+        let mut buffer = vec![0u8; 1 << 17];
+        for &(data, directive) in steps {
+            let op = match directive {
+                Directive::End => EndOp::End,
+                _ => EndOp::Continue,
+            };
+            let mut at = 0;
+            loop {
+                let step = state
+                    .compress(
+                        &mut engine,
+                        requested,
+                        None,
+                        &mut buffer[..],
+                        &data[at..],
+                        op,
+                    )
+                    .expect("stream");
+                at += step.consumed;
+                out.extend_from_slice(&buffer[..step.produced]);
+                if at == data.len() && (op != EndOp::End || step.remaining == 0) {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn candidates_at_the_window_edge_of_a_stream_compress_like_the_reference() {
+        use alloc::vec::Vec;
+        use zstd_ffi::oracle::Directive;
+        // A window of two blocks over bytes without repeats, so each block
+        // is searched from its lowest index `end - window` on: the start
+        // of the block before it, which is in the external segment
+        // whenever the stream's buffer, three blocks long, has just
+        // wrapped: every third block. Each of those starts with one run
+        // repeated from that index, from one or two above it, or from
+        // below it; a candidate at the index itself or below is not taken
+        // (`matchIndex > dictStartIndex`).
+        //
+        // Runs of twelve bytes are long candidates. Runs of five, with a
+        // different byte after them, are short ones, and no later position
+        // finds them again and extends back over them, so a run taken or
+        // refused at the wrong index changes the output. One run per
+        // block, each at its own distance: a run at the distance of the
+        // match before it is found as a repeat offset, which may reach the
+        // lowest index itself. Tables of 2^20 entries keep the candidates
+        // from being replaced. The bytes are six bits wide: their literals
+        // compress, so the blocks are not stored and show their sequences.
+        const WINDOW_LOG: u32 = 18;
+        /// A run's length and its source's distance from the lowest index.
+        const RUNS: [(usize, isize); 6] = [(12, 0), (5, 0), (12, 1), (5, 1), (5, 2), (12, -2)];
+        let block = 128usize << 10;
+        let window = 1usize << WINDOW_LOG;
+        let mut input = corpus::random(21 * block + 5_000, 41);
+        for byte in &mut input {
+            *byte &= 0x3f;
+        }
+        for k in (3..21).step_by(3) {
+            let (len, delta) = RUNS[(k / 3) % RUNS.len()];
+            let from = ((k + 1) * block - window).wrapping_add_signed(delta);
+            let to = k * block + 40 + k;
+            input.copy_within(from..from + len, to);
+            input[to + len] = input[from + len] ^ 1;
+        }
+        let mut steps: Vec<(&[u8], Directive)> = input
+            .chunks(64 << 10)
+            .map(|data| (data, Directive::Continue))
+            .collect();
+        steps.push((&[], Directive::End));
+        let params = oracle::Params::level(3)
+            .with(zstd_ffi::ZSTD_c_windowLog, WINDOW_LOG as i32)
+            .with(zstd_ffi::ZSTD_c_hashLog, 20)
+            .with(zstd_ffi::ZSTD_c_chainLog, 20);
+        let expected = oracle::compress_stream(&params, &steps).expect("oracle");
+        assert!(expected.len() < input.len() * 4 / 5, "{}", expected.len());
+        let mut requested = RequestedParams {
+            compression_level: 3,
+            ..RequestedParams::default()
+        };
+        requested.cparams.window_log = WINDOW_LOG;
+        requested.cparams.hash_log = 20;
+        requested.cparams.chain_log = 20;
+        for backend in Backend::available() {
+            let out = stream_through(backend, &requested, &steps);
+            assert!(out == expected, "{backend}");
+        }
+    }
+
+    #[test]
+    fn long_words_match_only_whole_inside_a_segment() {
+        let history: [u8; 20] = ::core::array::from_fn(|i| i as u8 * 7 + 1);
+        let word = |at: usize| u64::from_le_bytes(history[at..at + 8].try_into().expect("8"));
+        // Every whole word matches where it is, and nowhere else.
+        for at in 0..=12 {
+            assert!(segment_matches64(&history, at as u32, word(at)), "at {at}");
+            assert!(
+                !segment_matches64(&history, at as u32, word(at) ^ 1),
+                "at {at}"
+            );
+            assert!(!segment_matches64(
+                &history,
+                at as u32,
+                word(at) ^ (1 << 63)
+            ));
+        }
+        // Past the last whole word the offset is clamped and never matches,
+        // not even the word it is clamped to; neither does an index below
+        // the segment, which wraps to an offset near 4 GiB.
+        for at in [13u32, 19, 20, 1 << 20, u32::MAX - 7, u32::MAX] {
+            assert!(!segment_matches64(&history, at, word(12)), "at {at}");
+        }
+        // A segment of one word.
+        assert!(segment_matches64(&history[..8], 0, word(0)));
+        assert!(!segment_matches64(&history[..8], 1, word(0)));
     }
 
     #[test]
