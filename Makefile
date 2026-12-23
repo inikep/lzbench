@@ -90,7 +90,9 @@ else
     detected_OS := $(shell uname -s)
     UNAME_P     := $(shell uname -p)
 
-    ifneq (,$(filter riscv%,$(HOST_ARCH)))
+    # Base this on the target architecture, not the host: when cross-compiling
+    # for RISC-V the host is not RISC-V, but the binary still runs on it.
+    ifneq (,$(filter riscv%,$(TARGET_ARCH)))
         MOREFLAGS += -mno-strict-align
     endif
 
