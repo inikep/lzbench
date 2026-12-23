@@ -1,0 +1,22 @@
+# Trimmed for lzbench: no dev-dependencies, C reference encoder, or C library types.
+# SPDX-License-Identifier: MIT
+[package]
+name = "krapfli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme.workspace = true
+description.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# Formally verified building blocks (see docs/development/VERIFICATION.md section 13).
+krapfli-verified = { path = "../krapfli-verified", version = "0.2.0" }
+

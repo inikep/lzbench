@@ -1,0 +1,20 @@
+# Trimmed for lzbench: no dev-dependencies, C reference encoder, or C library types.
+# SPDX-License-Identifier: MIT
+[package]
+name = "krapfli-lz"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme.workspace = true
+description = "Exhaustive LZ77 match finder for krapfli: the Pareto frontier of backward matches at every position"
+keywords.workspace = true
+categories.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+

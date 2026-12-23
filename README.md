@@ -77,6 +77,7 @@ sources, the Notes column says so.
 | [indexed_bzip2 2.1.0](https://github.com/mxmlnkn/librapidarchive) | 2026-12-20 | Patched in lzbench: `bzip2_prefix.h` and the upstream `src/external/libsais_prefix.h` (force-included for the vendored libsais object) prefix the symbols of the vendored modified bzip2 and libsais, so they do not clash with the bzip2 and bsc codecs |
 | [kanzi 2.6.0](https://github.com/flanglet/kanzi-cpp) | 2026-09-26 | |
 | [kitten-red 1.0.2](https://github.com/FedNazar/KittenRed) | 2026-12-20 | x86 only, 32-bit and 64-bit (SSE2, SSSE3, AVX, AVX2); benchmarked single-threaded |
+| [krapfli 0.2.0](https://github.com/ymeadows/krapfli) | 2026-12-22 | Very slow encoder for the Brotli format; levels 1 and 2 are its efforts 1 and 5. Requires the Rust toolchain 1.95+ (skipped for 32-bit, cross-compiled and Windows builds). Built through the `krapfli-ffi` C ABI and decompressed with the brotli codec's library; manifests trimmed in lzbench (no dev-dependencies, rlib only) |
 | [lbzip2 2.6.5](https://github.com/caius72/lbzip2) | 2026-08-18 | bzip2 format; benchmarked single-threaded |
 | [libdeflate v1.26](https://github.com/ebiggers/libdeflate) | 2026-08-22 | |
 | [lizard v2.2](https://github.com/inikep/lizard) | 2026-12-03 | |

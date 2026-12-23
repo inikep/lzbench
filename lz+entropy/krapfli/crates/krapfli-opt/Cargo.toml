@@ -1,0 +1,22 @@
+# Trimmed for lzbench: no dev-dependencies, C reference encoder, or C library types.
+# SPDX-License-Identifier: MIT
+[package]
+name = "krapfli-opt"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme.workspace = true
+description = "IR-to-IR optimizers for the krapfli Brotli encoder"
+keywords.workspace = true
+categories.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+krapfli = { path = "../krapfli", version = "0.2.0" }
+krapfli-lz = { path = "../krapfli-lz", version = "0.2.0" }
+
