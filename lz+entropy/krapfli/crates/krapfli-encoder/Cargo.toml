@@ -24,8 +24,6 @@ default = ["seed"]
 # Without it the tool still works, seeded from a trivial stream built by
 # krapfli, and gives no "never larger than brotli -q 11" guarantee.
 seed = ["dep:krapfli-seed"]
-# Use the vendored Google C encoder for the reference seeds instead of
-# krapfli-seed (same bytes; for comparison). Links C code into the binary.
 
 [dependencies]
 krapfli = { path = "../krapfli", version = "0.2.0" }

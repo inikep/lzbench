@@ -202,7 +202,7 @@ jobs:
         SELECTED_CXX: g++-14
         PACKAGES: 'g++-14'
         MORE_OPTIONS: 'BUILD_STATIC=1'
-        REQUIRE_CODECS: 'density gobrrr mbrotli mzstd pulsar skim'
+        REQUIRE_CODECS: 'density gobrrr krapfli mbrotli mzstd pulsar skim'
         ARTIFACT_SLUG: gcc-14-x86_64-static
 
       gcc-13 [Ubuntu 24.04 Noble]:

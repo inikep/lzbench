@@ -22,6 +22,8 @@ unreachable_pub = "deny"
 unused_must_use = "deny"
 rust_2018_idioms = { level = "deny", priority = -1 }
 warnings = "warn"
+# lzbench: the sources still test for the "cref" feature, whose crate is not vendored
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("cref"))'] }
 
 [workspace.lints.clippy]
 all = { level = "deny", priority = -1 }

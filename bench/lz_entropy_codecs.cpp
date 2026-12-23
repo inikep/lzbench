@@ -213,9 +213,10 @@ int64_t lzbench_krapfli_compress(char *inbuf, size_t insize, char *outbuf, size_
 {
     static const uint32_t efforts[] = { 1, 5 }; // levels 1 and 2
     int windowLog = codec_options->additional_param ? codec_options->additional_param : 22;
+    int threads = codec_options->threads < 1 ? 1 : codec_options->threads > 256 ? 256 : codec_options->threads; // krapfli accepts 1 to 256
     size_t actual_osize = outsize;
     return krapfli_compress((const uint8_t*)inbuf, insize, (uint8_t*)outbuf, &actual_osize, efforts[codec_options->level - 1], windowLog,
-                            codec_options->threads > 1 ? codec_options->threads : 1) == KRAPFLI_OK ? actual_osize : 0;
+                            threads) == KRAPFLI_OK ? actual_osize : 0;
 }
 
 // krapfli writes Brotli streams, so use the reference decoder
