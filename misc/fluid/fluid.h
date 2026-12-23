@@ -1,5 +1,6 @@
 /* fluid.h -- lzbench-local header for the FluidCompressor codec (https://github.com/devkancheti4-design/fluidcompressor).
-   Cold use: pass mem = NULL, ml = 0. Output buffer for compress: at least n + 32 bytes. */
+   Cold use: pass mem = NULL, ml = 0. Output buffer for compress: at least n + 32 bytes.
+   Both functions return (size_t)-1 on error: out of memory, a corrupt or truncated stream, or n of 4 GB or more. */
 #ifndef LZBENCH_FLUID_H
 #define LZBENCH_FLUID_H
 #include <stddef.h>

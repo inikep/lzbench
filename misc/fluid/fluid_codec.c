@@ -166,22 +166,24 @@ typedef struct {
 static const uint32_t KX[19] = {0x3C6EF372u, 0xA54FF53Au, 0x510E527Fu, 0x9B05688Cu, 0x1F83D9ABu, 0x5BE0CD19u, 0xCBBB9D5Du, 0x629A292Au,
                                 0x9159015Au, 0x152FECD8u, 0x67332667u, 0x8EB44A87u, 0x2C1B3C6Du, 0x7F4A7C15u, 0x4CF5AD43u, 0x2545F491u, 0x6C8E9CF5u, 0xB5297A4Du, 0x1B873593u};
 
+static void xmodel_free(XModel *x);
 static XModel *xmodel_new(const uint8_t *buf, size_t n) {
     XModel *x = calloc(1, sizeof(XModel));
-    if (!x) { fprintf(stderr, "shz: out of memory\n"); exit(2); }
+    if (!x) return NULL;                                    /* out of memory: the caller returns an error */
     x->m = model_new(buf);
+    if (!x->m) { xmodel_free(x); return NULL; }
     int lg = 10; while (lg < 31 && ((size_t)1 << lg) < n) lg++;
     static const int cap[19] = {12, 18, 22, 23, 23, 23, 18, 21, 20, 20, 16, 23, 22, 22, 22, 23, 23, 23, 22};
     for (int j = 0; j < XC; j++) {
         int bits = lg - 3; if (bits > cap[j]) bits = cap[j]; if (bits < 10) bits = 10;
         x->T[j] = calloc((size_t)1 << bits, sizeof(XB)); x->shift[j] = 32 - bits;
-        if (!x->T[j]) { fprintf(stderr, "shz: out of memory\n"); exit(2); }
+        if (!x->T[j]) { xmodel_free(x); return NULL; }
     }
     for (int k = 0; k < XHN * 16 * 16; k++) x->HC[k] = 1u << 31;
     for (int r = 0; r < XR; r++) {
         int bits = lg - 2; if (bits > 22) bits = 22; if (bits < 10) bits = 10;
         x->RT[r] = calloc((size_t)1 << bits, 2); x->rshift[r] = 32 - bits;
-        if (!x->RT[r]) { fprintf(stderr, "shz: out of memory\n"); exit(2); }
+        if (!x->RT[r]) { xmodel_free(x); return NULL; }
     }
         for (int k = 0; k < 65536; k++) for (int j = 0; j < XIN; j++) x->WA[k][j] = 14000;
     for (int k = 0; k < 256; k++) for (int j = 0; j < XIN; j++) x->WB[k][j] = x->WC[k][j] = 14000;
@@ -189,7 +191,7 @@ static XModel *xmodel_new(const uint8_t *buf, size_t n) {
     for (int k = 0; k < 65536; k++) for (int j = 0; j < XIN; j++) x->WD[k][j] = 14000;
     for (int k = 0; k < 8; k++) for (int j = 0; j < 4; j++) x->FW[k][j] = (int32_t)XMW(k, j) * 8192;
     x->A2 = malloc((size_t)65536 * 33 * 2); x->A1 = malloc((size_t)65536 * 33 * 2); x->A3 = malloc((size_t)4096 * 33 * 2);
-    if (!x->A2 || !x->A1 || !x->A3) { fprintf(stderr, "shz: out of memory\n"); exit(2); }
+    if (!x->A2 || !x->A1 || !x->A3) { xmodel_free(x); return NULL; }
     for (int j = 0; j < 33; j++) {
         int s = (j - 16) * 128; s = s > 2047 ? 2047 : s < -2047 ? -2047 : s;
         uint16_t v = (uint16_t)(squash(s) * 16);
@@ -199,12 +201,12 @@ static XModel *xmodel_new(const uint8_t *buf, size_t n) {
     }
     x->lkl = L19_KL(); x->ltb = L19_TB();
     if (x->lkl) {
-        x->LT = calloc((size_t)1 << x->ltb, sizeof(uint32_t)); if (!x->LT) { fprintf(stderr, "shz: out of memory\n"); exit(2); }
+        x->LT = calloc((size_t)1 << x->ltb, sizeof(uint32_t)); if (!x->LT) { xmodel_free(x); return NULL; }
         x->lpow = 1; for (uint32_t q = 0; q < x->lkl; q++) x->lpow *= 0x01000193u;
     }
     return x;
 }
-static void xmodel_free(XModel *x) { free(x->LT); for (int r = 0; r < XR; r++) free(x->RT[r]); for (int j = 0; j < XC; j++) free(x->T[j]); free(x->A2); free(x->A1); free(x->A3); model_free(x->m); free(x); }
+static void xmodel_free(XModel *x) { if (!x) return; free(x->LT); for (int r = 0; r < XR; r++) free(x->RT[r]); for (int j = 0; j < XC; j++) free(x->T[j]); free(x->A2); free(x->A1); free(x->A3); model_free(x->m); free(x); }
 
 /* the hallucinators' guesses for the next byte, and the field / place in the line above */
 static void xgather(XModel *x) {
@@ -438,6 +440,7 @@ size_t shzx_compress(const uint8_t *in, size_t n, uint8_t *out) {
     out[16] = 2;
     if (n) {
         XModel *x = xmodel_new(in, n);
+        if (!x) { fprintf(stderr, "shz: out of memory\n"); exit(2); }
         xgather(x); xcontexts(x);
         AC a = {0, 0xFFFFFFFFu, 0, out + HDR, out + HDR + n + 8};
         for (size_t i = 0; i < n && a.p < a.e; i++) { xcode_byte(x, &a, in[i], 1); xupdate(x, in[i]); }
@@ -457,6 +460,7 @@ size_t shzx_decompress(const uint8_t *in, size_t len, uint8_t *out, size_t cap) 
     size_t n = get32(in + 4);
     if (n > cap || n > (len - HDR) * 32768u + 64u) return (size_t)-1;
     XModel *x = xmodel_new(out, n);
+    if (!x) return (size_t)-1;
     xgather(x); xcontexts(x);
     AC a = {0, 0xFFFFFFFFu, 0, (uint8_t *)in + HDR, (uint8_t *)in + len};
     for (int k = 0; k < 4; k++) a.x = (a.x << 8) | (a.p < a.e ? *a.p++ : 0);
@@ -522,22 +526,25 @@ int main(int argc, char **argv) {
 
 /* ===================== FluidCompressor: memory by replay ===================== */
 enum { FHDR = 21 };
-static void fluid_replay(XModel *x, const uint8_t *buf, size_t ml) {     /* learn the memory: code it into scratch, discard */
-    size_t cap = ml + ml / 8 + 1024; uint8_t *scr = malloc(cap); if (!scr) { fprintf(stderr, "fluid: out of memory\n"); exit(2); }
+static int fluid_replay(XModel *x, const uint8_t *buf, size_t ml) {      /* learn the memory: code it into scratch, discard */
+    if (!ml) return 0;
+    size_t cap = ml + ml / 8 + 1024; uint8_t *scr = malloc(cap); if (!scr) return -1;
     AC d = {0, 0xFFFFFFFFu, 0, scr, scr + cap};
     for (size_t i = 0; i < ml; i++) { xcode_byte(x, &d, buf[i], 1); xupdate(x, buf[i]); }
-    free(scr);
+    free(scr); return 0;
 }
 size_t fluid_compress(const uint8_t *mem, size_t ml, const uint8_t *in, size_t n, uint8_t *out) {
     if (!CRC_T[1]) { crc_init(); tables_init(); }
+    if (n >= 0xFFFFFFF0u || ml >= 0xFFFFFFF0u || n + ml < n) return (size_t)-1;   /* sizes are stored in 32 bits */
     memcpy(out, "FLD0", 4); out[4] = 2; put32(out + 5, (uint32_t)n); put32(out + 9, crc32(in, n));
     put32(out + 13, ml ? crc32(mem, ml) : 0); put32(out + 17, (uint32_t)ml);
     if (n) {
-        uint8_t *buf = malloc(ml + n); if (!buf) { fprintf(stderr, "fluid: out of memory\n"); exit(2); }
+        uint8_t *buf = malloc(ml + n); if (!buf) return (size_t)-1;              /* out of memory: an error, not exit */
         if (ml) memcpy(buf, mem, ml); memcpy(buf + ml, in, n);
         XModel *x = xmodel_new(buf, ml + n);
+        if (!x) { free(buf); return (size_t)-1; }
         xgather(x); xcontexts(x);
-        fluid_replay(x, buf, ml);
+        if (fluid_replay(x, buf, ml)) { xmodel_free(x); free(buf); return (size_t)-1; }
         AC a = {0, 0xFFFFFFFFu, 0, out + FHDR, out + FHDR + n + 8};
         for (size_t i = ml; i < ml + n && a.p < a.e; i++) { xcode_byte(x, &a, buf[i], 1); xupdate(x, buf[i]); }
         for (int k = 0; k < 4; k++) { if (a.p < a.e) *a.p = (uint8_t)(a.x1 >> 24); a.p++; a.x1 <<= 8; }
@@ -553,12 +560,13 @@ size_t fluid_decompress(const uint8_t *mem, size_t ml, const uint8_t *in, size_t
     size_t n = get32(in + 5);
     if (n > cap) return (size_t)-1;
     if (get32(in + 17) != (uint32_t)ml || (ml && get32(in + 13) != crc32(mem, ml))) { fprintf(stderr, "fluid: this archive needs a different memory\n"); return (size_t)-1; }
-    if (in[4] == 0) { memcpy(out, in + FHDR, n); return crc32(out, n) == get32(in + 9) ? n : (size_t)-1; }
-    uint8_t *buf = malloc(ml + n); if (!buf) { fprintf(stderr, "fluid: out of memory\n"); exit(2); }
+    if (in[4] == 0) { if (len - FHDR < n) return (size_t)-1; memcpy(out, in + FHDR, n); return crc32(out, n) == get32(in + 9) ? n : (size_t)-1; }
+    uint8_t *buf = malloc(ml + n); if (!buf) return (size_t)-1;                  /* out of memory: an error, not exit */
     if (ml) memcpy(buf, mem, ml);
     XModel *x = xmodel_new(buf, ml + n);
+    if (!x) { free(buf); return (size_t)-1; }
     xgather(x); xcontexts(x);
-    fluid_replay(x, buf, ml);
+    if (fluid_replay(x, buf, ml)) { xmodel_free(x); free(buf); return (size_t)-1; }
     AC a = {0, 0xFFFFFFFFu, 0, (uint8_t *)in + FHDR, (uint8_t *)in + len};
     for (int k = 0; k < 4; k++) a.x = (a.x << 8) | (a.p < a.e ? *a.p++ : 0);
     for (size_t i = ml; i < ml + n; i++) { int c = xcode_byte(x, &a, 0, 0); buf[i] = (uint8_t)c; xupdate(x, c); }

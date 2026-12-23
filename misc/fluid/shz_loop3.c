@@ -130,14 +130,16 @@ static int extrap(const uint8_t *a, int la, const uint8_t *b, int lb, uint8_t *o
     return len;
 }
 
+static void model_free(Model *m);
 static Model *model_new(const uint8_t *buf) {
     Model *m = calloc(1, sizeof(Model));
+    if (!m) return NULL;                                    /* out of memory: the caller returns an error */
     m->H = calloc((size_t)1 << HB, sizeof(uint32_t));
-    if (!m || !m->H) { fprintf(stderr, "shz: out of memory\n"); exit(2); }
+    if (!m->H) { model_free(m); return NULL; }
     m->buf = buf; m->cur = 0; m->prv = 1; m->pp = 2;
     for (int k = 0; k < 3 * 512; k++) m->F[k] = 1u << 31;
     m->FR = calloc((size_t)1 << 20, 4);
-    if (!m->FR) { fprintf(stderr, "shz: out of memory\n"); exit(2); }
+    if (!m->FR) { model_free(m); return NULL; }
     for (int r = 0; r < 256; r++) for (int k = 0; k < 256; k++) m->L1[r][k] = 1u << 31;
     for (int r = 0; r < 257; r++) for (int k = 0; k < 256; k++) m->L2[r][k] = 1u << 31;
     for (size_t k = 0; k < sizeof m->FB / 4; k++) m->FB[k] = 1u << 31;
@@ -147,7 +149,7 @@ static Model *model_new(const uint8_t *buf) {
     for (int k = 0; k < 96; k++) for (int j = 0; j < 4; j++) m->WF[k][j] = 16000;
     for (int k = 0; k < 16; k++) for (int j = 0; j < 4; j++) m->WL[k][j] = 16000;
     m->L3 = malloc(((size_t)1 << 20) * 4);
-    if (!m->L3) { fprintf(stderr, "shz: out of memory\n"); exit(2); }
+    if (!m->L3) { model_free(m); return NULL; }
     for (size_t k = 0; k < ((size_t)1 << 20); k++) m->L3[k] = 1u << 31;
     for (uint32_t c = 0; c < 256; c++) {
         uint32_t alnum = L_ISDIG(c) | L_ISUPPER(c) | L_ISLOWER(c) | L_ISUND(c) | (c >> 7);
@@ -155,7 +157,7 @@ static Model *model_new(const uint8_t *buf) {
     }
     return m;
 }
-static void model_free(Model *m) { free(m->H); free(m->L3); free(m->FR); free(m); }
+static void model_free(Model *m) { if (!m) return; free(m->H); free(m->L3); free(m->FR); free(m); }
 
 /* code one byte: ENC sends c, the decoder (ENC = 0) returns it */
 static inline int code_byte(Model *m, AC *a, int c, const int ENC) {
@@ -331,6 +333,7 @@ size_t shz_compress(const uint8_t *in, size_t n, uint8_t *out) {
     size_t cap = n + 8;
     if (n) {
         Model *m = model_new(in);
+        if (!m) { fprintf(stderr, "shz: out of memory\n"); exit(2); }
         AC a = {0, 0xFFFFFFFFu, 0, out + HDR, out + HDR + cap};
         for (size_t i = 0; i < n && a.p < a.e; i++) { code_byte(m, &a, in[i], 1); model_update(m, in[i]); }
         for (int k = 0; k < 4; k++) { if (a.p < a.e) *a.p = (uint8_t)(a.x1 >> 24); a.p++; a.x1 <<= 8; }
@@ -354,6 +357,7 @@ size_t shz_decompress(const uint8_t *in, size_t len, uint8_t *out, size_t cap) {
     if (in[16] == 0) { if (len != HDR + n) return (size_t)-1; memcpy(out, in + HDR, n); }
     else {
         Model *m = model_new(out);
+        if (!m) return (size_t)-1;
         AC a = {0, 0xFFFFFFFFu, 0, (uint8_t *)in + HDR, (uint8_t *)in + len};
         for (int k = 0; k < 4; k++) a.x = (a.x << 8) | (a.p < a.e ? *a.p++ : 0);
         for (size_t i = 0; i < n; i++) { int c = code_byte(m, &a, 0, 0); out[i] = (uint8_t)c; model_update(m, c); }

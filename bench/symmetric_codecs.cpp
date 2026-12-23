@@ -240,7 +240,9 @@ int64_t lzbench_density_decompress(char *inbuf, size_t insize, char *outbuf, siz
 int64_t lzbench_fluid_compress(char *inbuf, size_t insize, char *outbuf, size_t outsize, codec_options_t *codec_options)
 {
     if (outsize < insize + 32) return -1;
-    return (int64_t)fluid_compress(NULL, 0, (const uint8_t*)inbuf, insize, (uint8_t*)outbuf);
+    if (insize >= 0xFFFFFFF0u) return -1;   // the stream stores sizes in 32 bits
+    size_t r = fluid_compress(NULL, 0, (const uint8_t*)inbuf, insize, (uint8_t*)outbuf);
+    return r == (size_t)-1 ? -1 : (int64_t)r;   // -1 also on out of memory: lzbench goes on to the next codec
 }
 
 int64_t lzbench_fluid_decompress(char *inbuf, size_t insize, char *outbuf, size_t outsize, codec_options_t *codec_options)

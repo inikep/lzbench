@@ -224,7 +224,7 @@ static const compressor_desc_t comp_desc[] =
     { "density",    "density 0.16.6",          "dictionary",                  1,   3,    0,  BENCH_POOL_MT, lzbench_density_compress,    lzbench_density_decompress,    lzbench_density_init,    lzbench_density_deinit },
     { "fastlz",     "fastlz 0.5.0",            "LZ77",                        1,   2,    0,  BENCH_POOL_MT, lzbench_fastlz_compress,     lzbench_fastlz_decompress,     NULL,                    NULL },
     { "fastlzma2",  "fastlzma2 1.0.1",         "LZ77 + range",                1,  10,    0, FULL_THREADING, lzbench_fastlzma2_compress,  lzbench_fastlzma2_decompress,  NULL,                    NULL },
-    { "fluid",      "fluid 1.0.1",             "CM",                          0,   0,    0,   NO_THREADING, lzbench_fluid_compress,      lzbench_fluid_decompress,      NULL,                    NULL },
+    { "fluid",      "fluid 1.0.2",             "CM",                          0,   0,    0,   NO_THREADING, lzbench_fluid_compress,      lzbench_fluid_decompress,      NULL,                    NULL },
     { "gipfeli",    "gipfeli 2016-08-16",      "LZ77 + prefix code",          0,   0,    0,  BENCH_POOL_MT, lzbench_gipfeli_compress,    lzbench_gipfeli_decompress,    NULL,                    NULL },
     { "glza",       "glza 0.12",               "grammar + range",             0,   0,    0,   NO_THREADING, lzbench_glza_compress,       lzbench_glza_decompress,       NULL,                    NULL },
     { "gobrrr",     "go-brrr 1.3.0",           "LZ77 + Huffman",              0,  11,    0,  BENCH_POOL_MT, lzbench_gobrrr_compress,     lzbench_gobrrr_decompress,     lzbench_gobrrr_init,     lzbench_gobrrr_deinit },
