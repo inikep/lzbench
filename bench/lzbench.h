@@ -234,6 +234,9 @@ static const compressor_desc_t comp_desc[] =
     { "kanzi",      "kanzi 2.6.0",             "LZ77, ROLZ, BWT or CM",       1,   9,    0, FULL_THREADING, lzbench_kanzi_compress,      lzbench_kanzi_decompress,      NULL,                    NULL },
     // kitten-red: NO_THREADING is specified because the decoder may write past the end of a chunk, so parallel chunks would overwrite each other
     { "kitten-red", "kitten-red 1.0.2",        "LZ77",                        1,  22,    0,  NO_THREADING,  lzbench_kitten_red_compress, lzbench_kitten_red_decompress, NULL,                    NULL },
+    // krapfli: levels 1 and 2 are its efforts 1 and 5
+    { "krapfli",    "krapfli 0.2.0",           "LZ77 + Huffman",              1,   2,    0, FULL_THREADING, lzbench_krapfli_compress,    lzbench_krapfli_decompress,    NULL,                    NULL },
+    { "krapfli24",  "krapfli 0.2.0 -d24",      "LZ77 + Huffman",              1,   2,   24, FULL_THREADING, lzbench_krapfli_compress,    lzbench_krapfli_decompress,    NULL,                    NULL },
     { "lbzip2",     "lbzip2 2.6.5",            "BWT + Huffman",               1,   9,    0,  BENCH_POOL_MT, lzbench_lbzip2_compress,     lzbench_lbzip2_decompress,     NULL,                    NULL },
     { "libdeflate", "libdeflate 1.26",         "LZ77 + Huffman",              1,  12,    0,  BENCH_POOL_MT, lzbench_libdeflate_compress, lzbench_libdeflate_decompress, NULL,                    NULL },
     { "lizard",     "lizard 2.2",              "LZ77 (+ Huffman)",            10,  49,    0,  BENCH_POOL_MT, lzbench_lizard_compress,     lzbench_lizard_decompress,     NULL,                    NULL },
@@ -409,7 +412,7 @@ static const alias_desc_t alias_desc[] =
               "slz_deflate,1/wzip,0/xz,0/zlib,1/zlib-ng,1/zlib-turbo,1/zling,0/zstd_fast,-5/zstd,1/zxc,1/" \
   /* SYMMETR */ "bsc1/bzip2,1/bzip3,1/density,1/indexed_bzip2,1/lbzip2,1/ppmd8,1/skim" },
     { "SLOW", "Lists very slow compressors.",
-              "memcpy/glza/kitten-red,16,22" },
+              "memcpy/glza/kitten-red,16,22/krapfli" },
     { "BUGGY", "Lists potentially unstable codecs that may cause segmentation faults.",
               "memcpy/csc/gipfeli/lzmat/lzrw/lzsse8fast/wflz/yappy" }, // these can SEGFAULT
     { "POPULAR", "Includes commonly used compressors.",
@@ -419,13 +422,13 @@ static const alias_desc_t alias_desc[] =
     { "MAINSTREAM", "Represents mainstream compressors.",
               "memcpy/lz4fast,17,9,5/lz4/lz4hc,1,3,9/zstd_fast,-5,-3,-1/zstd,1,3,7,12,17,22/zlib,1,6,9/lzma,0,4,9/bzip2,1,9/ppmd8,4" },
     { "INT_MT", "Covers all compressors supporting internal multi-threading with -I option.",
-              "memcpy/aceapex,1,2/aceapex_fast,1/bsc0/bsc1/bsc4/bsc5/bsc6/fastlzma2,1,5,10/kanzi,1,2,3,4,5,6,7/lz4frame,1,9,12/lzham,1,4/lzma,0,4,9/xz,0,4,9/zlib-turbo,4,6,9/zstd,1,5,9,14,18,22" },
+              "memcpy/aceapex,1,2/aceapex_fast,1/bsc0/bsc1/bsc4/bsc5/bsc6/fastlzma2,1,5,10/kanzi,1,2,3,4,5,6,7/krapfli,1/lz4frame,1,9,12/lzham,1,4/lzma,0,4,9/xz,0,4,9/zlib-turbo,4,6,9/zstd,1,5,9,14,18,22" },
     // OPT: levels that use an optimal (dynamic programming) parser, from each codec's source: brieflz leparse/btparse,
-    // brotli zopfli (quality 10-11), fast-lzma2 FL2_opt/ultra, kitten-red KittenRed_ParseBlock (every level), libdeflate
+    // brotli zopfli (quality 10-11), fast-lzma2 FL2_opt/ultra, kitten-red KittenRed_ParseBlock (every level), krapfli (every level), libdeflate
     // near-optimal, lizard optimalPrice, lz4hc LZ4HC_CLEVEL_OPT_MIN, lzham, lzlib and 7-zip/xz LZMA normal mode,
     // zstd btopt/btultra
     { "OPT", "Includes compressors that use optimal parsing (slow compression, fast decompression).",
-              "memcpy/brieflz,5,6,7,8,9/brotli,10,11/fastlzma2,3,4,5,6,7,8,9,10/kitten-red,1,5,9/libdeflate,10,11,12/" \
+              "memcpy/brieflz,5,6,7,8,9/brotli,10,11/fastlzma2,3,4,5,6,7,8,9,10/kitten-red,1,5,9/krapfli/libdeflate,10,11,12/" \
               "lizard,18,19,26,27,28,29,39,46,47,48,49/lz4hc,10,11,12/" \
               "lzham,0,1,2,3,4/lzlib,1,2,3,4,5,6,7,8,9/lzma,5,6,7,8,9/wlz4hc,8,9,10,11,12/wzip,7,8,9,10,11,12,13/" \
               "xz,4,5,6,7,8,9/zlib-turbo,10,11,12/zstd,16,17,18,19,20,21,22" },

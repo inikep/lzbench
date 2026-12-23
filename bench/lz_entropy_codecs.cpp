@@ -205,6 +205,29 @@ int64_t lzbench_kanzi_decompress(char *inbuf, size_t insize, char *outbuf, size_
 
 
 
+#ifndef BENCH_REMOVE_KRAPFLI
+#include "lz+entropy/krapfli/crates/krapfli-ffi/include/krapfli.h"
+#include "lz+entropy/brotli/include/brotli/decode.h"
+
+int64_t lzbench_krapfli_compress(char *inbuf, size_t insize, char *outbuf, size_t outsize, codec_options_t *codec_options)
+{
+    static const uint32_t efforts[] = { 1, 5 }; // levels 1 and 2
+    int windowLog = codec_options->additional_param ? codec_options->additional_param : 22;
+    size_t actual_osize = outsize;
+    return krapfli_compress((const uint8_t*)inbuf, insize, (uint8_t*)outbuf, &actual_osize, efforts[codec_options->level - 1], windowLog,
+                            codec_options->threads > 1 ? codec_options->threads : 1) == KRAPFLI_OK ? actual_osize : 0;
+}
+
+// krapfli writes Brotli streams, so use the reference decoder
+int64_t lzbench_krapfli_decompress(char *inbuf, size_t insize, char *outbuf, size_t outsize, codec_options_t *codec_options)
+{
+    size_t actual_osize = outsize;
+    return BrotliDecoderDecompress(insize, (const uint8_t*)inbuf, &actual_osize, (uint8_t*)outbuf) == BROTLI_DECODER_RESULT_SUCCESS ? actual_osize : 0;
+}
+#endif // BENCH_REMOVE_KRAPFLI
+
+
+
 #ifndef BENCH_REMOVE_LIBDEFLATE
 #include "lz+entropy/libdeflate/libdeflate.h"
 int64_t lzbench_libdeflate_compress(char *inbuf, size_t insize, char *outbuf, size_t outsize, codec_options_t *codec_options)

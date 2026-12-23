@@ -1,0 +1,61 @@
+# Trimmed for lzbench: no dev-dependencies, C reference encoder, or C library types.
+# SPDX-License-Identifier: MIT
+[package]
+name = "krapfli-ffi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme.workspace = true
+description = "C interface to the krapfli Brotli encoder and decoder"
+keywords.workspace = true
+categories.workspace = true
+# A draft: the interface may still change.
+publish = false
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+krapfli = { path = "../krapfli", version = "0.2.0" }
+krapfli-encoder = { path = "../krapfli-encoder", version = "0.2.0" }
+krapfli-opt = { path = "../krapfli-opt", version = "0.2.0" }
+
+# This crate cannot use `[lints] workspace = true` because the workspace sets
+# `unsafe_code = "forbid"`, and a C ABI needs raw pointers. Every
+# other workspace lint is replicated verbatim from the root Cargo.toml. Keep the
+# two in sync when the workspace lints change.
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "deny"
+unreachable_pub = "deny"
+unused_must_use = "deny"
+rust_2018_idioms = { level = "deny", priority = -1 }
+warnings = "warn"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+cargo = { level = "deny", priority = -1 }
+arithmetic_side_effects = "deny"
+as_conversions = "deny"
+indexing_slicing = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unreachable = "deny"
+todo = "deny"
+unimplemented = "deny"
+let_underscore_must_use = "deny"
+cognitive_complexity = "deny"
+excessive_nesting = "deny"
+string_slice = "deny"
+get_unwrap = "deny"
+exit = "deny"
+mem_forget = "deny"
+dbg_macro = "deny"
+# Additional lints specific to the unsafe boundary.
+undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "deny"

@@ -3,6 +3,8 @@
 
 #[cfg(feature = "density")]
 pub use density_rs;
+#[cfg(feature = "krapfli")]
+pub use krapfli_ffi;
 #[cfg(feature = "mbrotli")]
 pub use mbrotli_ffi;
 #[cfg(feature = "mzstd")]

@@ -1,0 +1,48 @@
+# SPDX-License-Identifier: MIT
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT"
+authors = ["Y Meadows"]
+repository = "https://github.com/ymeadows/krapfli"
+readme = "README.md"
+description = "Ultra-high-effort Brotli encoder that emits standard RFC 7932 streams"
+keywords = ["brotli", "compression", "zopfli", "encoder"]
+categories = ["compression"]
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "deny"
+unreachable_pub = "deny"
+unused_must_use = "deny"
+rust_2018_idioms = { level = "deny", priority = -1 }
+warnings = "warn"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+cargo = { level = "deny", priority = -1 }
+# Restriction lints required by docs/development/PROJECT_REQUIREMENTS.md (security section).
+arithmetic_side_effects = "deny"
+as_conversions = "deny"
+indexing_slicing = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unreachable = "deny"
+todo = "deny"
+unimplemented = "deny"
+let_underscore_must_use = "deny"
+cognitive_complexity = "deny"
+excessive_nesting = "deny"
+string_slice = "deny"
+get_unwrap = "deny"
+exit = "deny"
+mem_forget = "deny"
+dbg_macro = "deny"
+

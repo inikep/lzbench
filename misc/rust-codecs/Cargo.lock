@@ -36,10 +36,56 @@ dependencies = [
 ]
 
 [[package]]
+name = "krapfli"
+version = "0.2.0"
+dependencies = [
+ "krapfli-verified",
+]
+
+[[package]]
+name = "krapfli-encoder"
+version = "0.2.0"
+dependencies = [
+ "krapfli",
+ "krapfli-opt",
+ "krapfli-seed",
+]
+
+[[package]]
+name = "krapfli-ffi"
+version = "0.2.0"
+dependencies = [
+ "krapfli",
+ "krapfli-encoder",
+ "krapfli-opt",
+]
+
+[[package]]
+name = "krapfli-lz"
+version = "0.2.0"
+
+[[package]]
+name = "krapfli-opt"
+version = "0.2.0"
+dependencies = [
+ "krapfli",
+ "krapfli-lz",
+]
+
+[[package]]
+name = "krapfli-seed"
+version = "0.2.0"
+
+[[package]]
+name = "krapfli-verified"
+version = "0.2.0"
+
+[[package]]
 name = "lzbench-rust"
 version = "0.0.0"
 dependencies = [
  "density-rs",
+ "krapfli-ffi",
  "mbrotli-ffi",
  "mzstd-ffi",
  "pulsar",

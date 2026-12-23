@@ -1,0 +1,59 @@
+# Trimmed for lzbench: no dev-dependencies, C reference encoder, or C library types.
+# SPDX-License-Identifier: MIT
+[package]
+name = "krapfli-verified"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme.workspace = true
+description = "Small, formally verified building blocks of the krapfli Brotli encoder (bit accumulators, distance cache, context ids, Kraft sums, length code tables)"
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "deny"
+unreachable_pub = "deny"
+unused_must_use = "deny"
+rust_2018_idioms = { level = "deny", priority = -1 }
+warnings = "warn"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+cargo = { level = "deny", priority = -1 }
+cargo_common_metadata = "allow"
+# DEVIATION (README.md, "Lint deviations" 1): plain `xs[i]` indexing is allowed
+# in this crate ONLY, because Anneal refuses `slice::get`. Every indexing site
+# must be covered by an Anneal no-panic proof or listed as a TODO in README.md.
+indexing_slicing = "allow"
+# DEVIATION 2: Anneal refuses `From`/`TryFrom` trait calls, so integer
+# conversions are written with `as`; each cast is range-checked by the code or
+# lossless (see README.md).
+as_conversions = "allow"
+cast_lossless = "allow"
+cast_possible_truncation = "allow"
+# DEVIATION 3: arithmetic uses plain operators. Anneal verifies with overflow
+# checks on, where each operator is an `Assert` that the proof shows can never
+# fire; `checked_*`/`wrapping_*` are core calls that Anneal models only
+# partially. The release profile also keeps `overflow-checks = true`.
+arithmetic_side_effects = "allow"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unreachable = "deny"
+todo = "deny"
+unimplemented = "deny"
+let_underscore_must_use = "deny"
+cognitive_complexity = "deny"
+excessive_nesting = "deny"
+string_slice = "deny"
+get_unwrap = "deny"
+exit = "deny"
+mem_forget = "deny"
+dbg_macro = "deny"
