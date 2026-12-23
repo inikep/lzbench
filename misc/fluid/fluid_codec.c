@@ -1,4 +1,7 @@
 /* multi fluid laws: context mask */
+#include <stdint.h>
+#include <stddef.h>
+#include <string.h>
 #include <stdlib.h>
 static uint32_t CMASK = 0xFFFFFFFFu;
 /* question 24 hook (see make_q24.py) */
