@@ -233,6 +233,25 @@ int64_t lzbench_density_decompress(char *inbuf, size_t insize, char *outbuf, siz
 
 
 
+#ifndef BENCH_REMOVE_FLUID
+#include "misc/fluid/fluid.h"
+
+// FluidCompressor codec, used cold (no memory). One call codes the whole chunk; the output carries its own header.
+int64_t lzbench_fluid_compress(char *inbuf, size_t insize, char *outbuf, size_t outsize, codec_options_t *codec_options)
+{
+    if (outsize < insize + 32) return -1;
+    return (int64_t)fluid_compress(NULL, 0, (const uint8_t*)inbuf, insize, (uint8_t*)outbuf);
+}
+
+int64_t lzbench_fluid_decompress(char *inbuf, size_t insize, char *outbuf, size_t outsize, codec_options_t *codec_options)
+{
+    size_t r = fluid_decompress(NULL, 0, (const uint8_t*)inbuf, insize, (uint8_t*)outbuf, outsize);
+    return r == (size_t)-1 ? -1 : (int64_t)r;
+}
+#endif // BENCH_REMOVE_FLUID
+
+
+
 #ifndef BENCH_REMOVE_LBZIP2
 #include "bwt/lbzip2/lbzip2_lzbench.h"
 
