@@ -105,7 +105,7 @@ sources, the Notes column says so.
 | [slz 1.4.0](http://www.libslz.org/) | 2026-11-25 | Emits a gzip/deflate-compatible stream |
 | [snappy 1.3.1](https://github.com/google/snappy) | 2026-09-18 | |
 | [tamp 2.3.0](https://github.com/BrianPugh/tamp) | 2026-07-09 | |
-| [tornado 0.6a](https://encode.su/threads/231-FreeArc-compression-suite-%284x4-Tornado-REP-Delta-Dict-%29) | 2014-03-08 | Disabled on RISC-V unless the build machine does misaligned access at full speed (asked via the hwprobe syscall); such a build is then not portable to a slower RISC-V machine |
+| [tornado 0.6a](https://encode.su/threads/231-FreeArc-compression-suite-%284x4-Tornado-REP-Delta-Dict-%29) | 2014-03-08 | Disabled on RISC-V unless the target does misaligned access at full speed (a native build asks the kernel via the hwprobe syscall; a cross build leaves it disabled); such a build is then not portable to a slower RISC-V machine |
 | [ucl 1.03](http://www.oberhumer.com/opensource/ucl/) | 2004-07-20 | |
 | [wlz4/wlz4hc 1.3.0, wzip 1.3.0](https://github.com/icodywu/WZIP) | 2026-10-26 | |
 | [xz 5.8.4](https://github.com/tukaani-project/xz) | 2026-09-09 | Built in lzbench with a hand-written `config.h` (upstream uses autotools) |
