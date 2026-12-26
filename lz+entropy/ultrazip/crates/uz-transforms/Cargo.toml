@@ -1,0 +1,18 @@
+[package]
+name = "uz-transforms"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "SIMD stream scanner, unified WRT/BCJ, and owned representation DAG for UltraZip v2"
+
+[features]
+default = ["encode"]
+# Encoder side: stream scanner, representation search, forward WRT/BCJ, and the event builder.
+# Without it only the undo path (`undo_owned` and the decoders it calls) is compiled.
+encode = []
+# Opt-in diagnostic trace hook for transform summary telemetry (0 bytes when disabled).
+debug-trace = []
+
+[dependencies]
+uz-kernels = { path = "../uz-kernels" }
