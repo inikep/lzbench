@@ -1,0 +1,9 @@
+[package]
+name = "uz-kernels"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Zero-dependency core compression primitives, memory budgeting, huge-page arenas, runtime SIMD kernels, and stream descriptors for UltraZip v2"
+
+[dependencies]

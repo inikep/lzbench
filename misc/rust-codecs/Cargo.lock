@@ -89,6 +89,7 @@ dependencies = [
  "mbrotli-ffi",
  "mzstd-ffi",
  "pulsar",
+ "ultrazip-ffi",
 ]
 
 [[package]]
@@ -184,7 +185,43 @@ dependencies = [
 ]
 
 [[package]]
+name = "ultrazip-ffi"
+version = "0.671.2"
+dependencies = [
+ "uz-container",
+ "uz-kernels",
+]
+
+[[package]]
 name = "unicode-ident"
 version = "1.0.26"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d245f478577f809a851594d02313b640fb437e0bb33866753cff937863096954"
+
+[[package]]
+name = "uz-container"
+version = "0.671.2"
+dependencies = [
+ "uz-kernels",
+ "uz-models",
+ "uz-transforms",
+]
+
+[[package]]
+name = "uz-kernels"
+version = "0.671.2"
+
+[[package]]
+name = "uz-models"
+version = "0.671.2"
+dependencies = [
+ "uz-kernels",
+ "uz-transforms",
+]
+
+[[package]]
+name = "uz-transforms"
+version = "0.671.2"
+dependencies = [
+ "uz-kernels",
+]
