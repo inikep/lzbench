@@ -306,8 +306,8 @@ static const compressor_desc_t comp_desc[] =
     { "ucl_nrv2b",  "ucl_nrv2b 1.03",          "LZ77",                        1,   9,    0,  BENCH_POOL_MT, lzbench_ucl_nrv2b_compress,  lzbench_ucl_nrv2b_decompress,  NULL,                    NULL },
     { "ucl_nrv2d",  "ucl_nrv2d 1.03",          "LZ77",                        1,   9,    0,  BENCH_POOL_MT, lzbench_ucl_nrv2d_compress,  lzbench_ucl_nrv2d_decompress,  NULL,                    NULL },
     { "ucl_nrv2e",  "ucl_nrv2e 1.03",          "LZ77",                        1,   9,    0,  BENCH_POOL_MT, lzbench_ucl_nrv2e_compress,  lzbench_ucl_nrv2e_decompress,  NULL,                    NULL },
-    { "wflz",       "wflz 2015-09-16",         "LZ77",                        0,   0,    0,  BENCH_POOL_MT, lzbench_wflz_compress,       lzbench_wflz_decompress,       lzbench_wflz_init,       lzbench_wflz_deinit }, // SEGFAULT on decompression with gcc 4.9+ -O3 on Ubuntu
     { "uz_turbo",   "ultrazip 0.671.2 turbo",  "LZ77 + rANS",                 1,   9,   64,  BENCH_POOL_MT, lzbench_uz_turbo_compress,   lzbench_uz_turbo_decompress,   NULL,                    NULL },
+    { "wflz",       "wflz 2015-09-16",         "LZ77",                        0,   0,    0,  BENCH_POOL_MT, lzbench_wflz_compress,       lzbench_wflz_decompress,       lzbench_wflz_init,       lzbench_wflz_deinit }, // SEGFAULT on decompression with gcc 4.9+ -O3 on Ubuntu
     { "wlz4",       "wlz4 1.3.0",              "LZ77",                        0,   0,    0,  BENCH_POOL_MT, lzbench_wlz4_compress,       lzbench_wlz4_decompress,       lzbench_wlz4_init,       lzbench_wlz4_deinit, 0x7FFFFF00 },
     { "wlz4fast",   "wlz4 1.3.0 --fast",       "LZ77",                        1,  99,    0,  BENCH_POOL_MT, lzbench_wlz4fast_compress,   lzbench_wlz4_decompress,       lzbench_wlz4_init,       lzbench_wlz4_deinit, 0x7FFFFF00 },
     { "wlz4hc",     "wlz4hc 1.3.0",            "LZ77",                        0,  12,    0,  BENCH_POOL_MT, lzbench_wlz4hc_compress,     lzbench_wlz4_decompress,       lzbench_wlz4_init,       lzbench_wlz4_deinit, 0x7FFFFF00 },
@@ -432,8 +432,8 @@ static const alias_desc_t alias_desc[] =
     { "OPT", "Includes compressors that use optimal parsing (slow compression, fast decompression).",
               "memcpy/brieflz,5,6,7,8,9/brotli,10,11/fastlzma2,3,4,5,6,7,8,9,10/kitten-red,1,5,9/krapfli/libdeflate,10,11,12/" \
               "lizard,18,19,26,27,28,29,39,46,47,48,49/lz4hc,10,11,12/" \
-              "lzham,0,1,2,3,4/lzlib,1,2,3,4,5,6,7,8,9/lzma,5,6,7,8,9/wlz4hc,8,9,10,11,12/wzip,7,8,9,10,11,12,13/" \
-              "uz_turbo,5,6,7,8,9/xz,4,5,6,7,8,9/zlib-turbo,10,11,12/zstd,16,17,18,19,20,21,22" },
+              "lzham,0,1,2,3,4/lzlib,1,2,3,4,5,6,7,8,9/lzma,5,6,7,8,9/uz_turbo,5,6,7,8,9/wlz4hc,8,9,10,11,12/" \
+              "wzip,7,8,9,10,11,12,13/xz,4,5,6,7,8,9/zlib-turbo,10,11,12/zstd,16,17,18,19,20,21,22" },
 #ifndef BENCH_REMOVE_AOCL
     { "AOCL",     "Represents all AOCL-Compression (AMD optimized) compressors.",
                   "memcpy/aocl-lz4/aocl-lz4hc,1,4,9,12/aocl-lzma,0,2,4,6,9/aocl-bzip2,1,5,9/aocl-snappy/aocl-zlib,1,6,9/aocl-zstd,1,2,5,8,11,15,18,22" },

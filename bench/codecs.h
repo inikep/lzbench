@@ -753,6 +753,15 @@ void lzbench_aocl_zstd_deinit(char* workmem);
 #endif
 
 
+#ifndef BENCH_REMOVE_ULTRAZIP
+    int64_t lzbench_uz_turbo_compress(char *inbuf, size_t insize, char *outbuf, size_t outsize, codec_options_t *codec_options);
+    int64_t lzbench_uz_turbo_decompress(char *inbuf, size_t insize, char *outbuf, size_t outsize, codec_options_t *codec_options);
+#else
+    #define lzbench_uz_turbo_compress NULL
+    #define lzbench_uz_turbo_decompress NULL
+#endif
+
+
 #ifndef BENCH_REMOVE_WFLZ
     char* lzbench_wflz_init(size_t insize, size_t level, size_t);
     void lzbench_wflz_deinit(char* workmem);
@@ -780,15 +789,6 @@ void lzbench_aocl_zstd_deinit(char* workmem);
     #define lzbench_wlz4_decompress NULL
     #define lzbench_wlz4_init NULL
     #define lzbench_wlz4_deinit NULL
-#endif
-
-
-#ifndef BENCH_REMOVE_ULTRAZIP
-    int64_t lzbench_uz_turbo_compress(char *inbuf, size_t insize, char *outbuf, size_t outsize, codec_options_t *codec_options);
-    int64_t lzbench_uz_turbo_decompress(char *inbuf, size_t insize, char *outbuf, size_t outsize, codec_options_t *codec_options);
-#else
-    #define lzbench_uz_turbo_compress NULL
-    #define lzbench_uz_turbo_decompress NULL
 #endif
 
 

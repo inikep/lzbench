@@ -240,7 +240,7 @@ endif
 
 HAVE_CARGO := $(shell command -v cargo >/dev/null 2>&1 && echo 1 || echo 0)
 ifneq ($(HAVE_CARGO),1)
-    $(info Cargo not found – skipping Rust codecs (density, krapfli, mbrotli, mzstd, pulsar))
+    $(info Cargo not found – skipping Rust codecs (density, krapfli, mbrotli, mzstd, pulsar, ultrazip))
 else
     CARGO_VERSION := $(shell cargo --version | awk '{print $$2}')
     # Only build Rust codecs if native build, not 32-bit, not Windows
@@ -323,8 +323,8 @@ CODEC_OBJS := $(foreach g,$(CODECS_LINKED) $(OBJ_GROUPS),$($(g)_OBJS))
 # Rust codecs
 #------------------------------------------------------------------------------
 #
-# The Rust codecs (density, krapfli, mbrotli, mzstd, pulsar) are built into one library,
-# liblzbench_rust, from misc/rust-codecs, which has a cargo feature per codec:
+# The Rust codecs (density, krapfli, mbrotli, mzstd, pulsar, ultrazip) are built into one
+# library, liblzbench_rust, from misc/rust-codecs, which has a cargo feature per codec:
 # two Rust staticlibs each carry their own copy of std and cannot be linked into
 # the same binary.
 
