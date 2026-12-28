@@ -11,3 +11,5 @@ pub use mbrotli_ffi;
 pub use mzstd_ffi;
 #[cfg(feature = "pulsar")]
 pub use pulsar;
+#[cfg(feature = "zmash")]
+pub use zmash_ffi;

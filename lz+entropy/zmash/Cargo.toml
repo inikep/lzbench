@@ -1,0 +1,24 @@
+# Trimmed for lzbench: no workspace, examples, profiles, or list of files for crates.io.
+[package]
+name = "zmash"
+version = "0.0.3"
+edition = "2024"
+rust-version = "1.100" # recent on purpose: it can do more without unsafe code
+description = "DEFLATE, zlib and gzip: small, memory-safe and fast."
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/ptweezy/zmash"
+publish = false
+
+[features]
+default = ["std"]
+std = []
+libc = []
+prof = []
+places = []
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(zmash_narrow, zmash_without_miri)"] }
+
+[lints.clippy]
+precedence = "allow"
+needless_range_loop = "allow"

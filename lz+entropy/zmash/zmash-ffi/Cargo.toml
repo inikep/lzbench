@@ -1,0 +1,15 @@
+# lzbench-local: zmash's own C library brings a panic handler and an allocator,
+# which can't be linked together with the other Rust codecs.
+[package]
+name = "zmash-ffi"
+version = "0.0.3"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+zmash = { path = ".." }
