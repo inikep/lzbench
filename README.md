@@ -71,6 +71,7 @@ sources, the Notes column says so.
 | [density 0.16.6](https://github.com/g1mv/density) | 2025-08-27 | Linux x86-64 and macOS only — requires the Rust toolchain (skipped for 32-bit, cross-compiled and Windows builds) |
 | [fastlz 0.5.0](https://github.com/ariya/FastLZ) | 2020-02-02 | |
 | [fast-lzma2 1.0.1](https://github.com/conor42/fast-lzma2) | 2019-05-06 | |
+| [fluid 1.0.2](https://github.com/devkancheti4-design/fluidcompressor/releases/tag/v1.0.2) | 2026-12-23 | Context mixing, used cold (no memory); single-threaded; needs up to about 2.7 GB of model memory plus buffers (3.6 GB on silesia.tar) |
 | [glza 0.12](https://encode.su/threads/2427-GLZA) | 2026-03-23 | |
 | [go-brrr 1.3.0](https://github.com/molecule-man/go-brrr) | 2026-10-11 | Brotli in Go. Requires [Go](https://go.dev) 1.22+. Skips 32-bit, cross and Windows builds. Uses `lz+entropy/gobrrr/ffi/ffi.go` for the C archive. Vendor copy omits tests, tools and `golang.org/x/tools`. |
 | [gpucompact 1.1](https://github.com/UDPSendToFailed/gpucompact) | 2026-08-14 | CUDA only |

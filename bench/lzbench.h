@@ -224,6 +224,7 @@ static const compressor_desc_t comp_desc[] =
     { "density",    "density 0.16.6",          "dictionary",                  1,   3,    0,  BENCH_POOL_MT, lzbench_density_compress,    lzbench_density_decompress,    lzbench_density_init,    lzbench_density_deinit },
     { "fastlz",     "fastlz 0.5.0",            "LZ77",                        1,   2,    0,  BENCH_POOL_MT, lzbench_fastlz_compress,     lzbench_fastlz_decompress,     NULL,                    NULL },
     { "fastlzma2",  "fastlzma2 1.0.1",         "LZ77 + range",                1,  10,    0, FULL_THREADING, lzbench_fastlzma2_compress,  lzbench_fastlzma2_decompress,  NULL,                    NULL },
+    { "fluid",      "fluid 1.0.2",             "CM",                          0,   0,    0,   NO_THREADING, lzbench_fluid_compress,      lzbench_fluid_decompress,      NULL,                    NULL },
     { "gipfeli",    "gipfeli 2016-08-16",      "LZ77 + prefix code",          0,   0,    0,  BENCH_POOL_MT, lzbench_gipfeli_compress,    lzbench_gipfeli_decompress,    NULL,                    NULL },
     { "glza",       "glza 0.12",               "grammar + range",             0,   0,    0,   NO_THREADING, lzbench_glza_compress,       lzbench_glza_decompress,       NULL,                    NULL },
     { "gobrrr",     "go-brrr 1.3.0",           "LZ77 + Huffman",              0,  11,    0,  BENCH_POOL_MT, lzbench_gobrrr_compress,     lzbench_gobrrr_decompress,     lzbench_gobrrr_init,     lzbench_gobrrr_deinit },
@@ -397,7 +398,7 @@ static const alias_desc_t alias_desc[] =
               "mzstd_fast,-5,-3,-1/mzstd,1,2,5,8,11,15,18,22/slz_deflate/slz_gzip/tornado,6,11,16/wzip,0,1,3,5,9,11,13/xz,1,3,5,7,9/" \
               "zlib,1,6,9/zlib-ng,1,6,9/zlib-turbo,1,6,9,12/zling,0,2,4/zstd_fast,-5,-3,-1/zstd,1,2,5,8,11,15,18,22/zxc,1,3,6/zxc_ds,3,6/zxc_es,3,6" },
     { "SYMMETRIC", "Includes compressors with similar compression and decompression speeds.",
-              "memcpy/bsc1/bsc4/bsc5/bzip2,1,5,9/bzip3,1,5,9/density,1,2,3/indexed_bzip2,1,5,9/kanzi,5,6,7,8,9/lbzip2,1,5,9/ppmd8,1,4,9/pulsar/skim/zpaq,5" },
+              "memcpy/bsc1/bsc4/bsc5/bzip2,1,5,9/bzip3,1,5,9/density,1,2,3/fluid/indexed_bzip2,1,5,9/kanzi,5,6,7,8,9/lbzip2,1,5,9/ppmd8,1,4,9/pulsar/skim/zpaq,5" },
     { "ALL",  "Represents all major compressors.",
               "LZ/LZ+ENTROPY/SYMMETRIC" },
     // CI uses FASTEST for multi-threaded testing (except Tornado, which is disabled as it has issues with incompressible data)

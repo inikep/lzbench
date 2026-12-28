@@ -252,6 +252,15 @@ void lzbench_aocl_zstd_deinit(char* workmem);
 #endif
 
 
+#ifndef BENCH_REMOVE_FLUID
+    int64_t lzbench_fluid_compress(char *inbuf, size_t insize, char *outbuf, size_t outsize, codec_options_t *codec_options);
+    int64_t lzbench_fluid_decompress(char *inbuf, size_t insize, char *outbuf, size_t outsize, codec_options_t *codec_options);
+#else
+    #define lzbench_fluid_compress NULL
+    #define lzbench_fluid_decompress NULL
+#endif
+
+
 #ifndef BENCH_REMOVE_GIPFELI
     int64_t lzbench_gipfeli_compress(char *inbuf, size_t insize, char *outbuf, size_t outsize, codec_options_t *codec_options);
     int64_t lzbench_gipfeli_decompress(char *inbuf, size_t insize, char *outbuf, size_t outsize, codec_options_t *codec_options);
