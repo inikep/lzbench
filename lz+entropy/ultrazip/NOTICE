@@ -1,0 +1,19 @@
+UltraZip v2 (uz-v2)
+Copyright (c) 2026 the uz-v2 authors
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+The Rust workspace is the successor of the authors' own C++ project `ultra-zip`: several modules are
+ports of its sources, as their file headers say.
+
+Third-party code used by this workspace:
+
+  libsais-rs (optional, feature `cb` of `uz-models`), a Rust port of libsais by Ilya Grebnov:
+    Copyright (c) 2021-2026 Ilya Grebnov
+    https://github.com/IlyaGrebnov/libsais
+    Licensed under the Apache License, Version 2.0 with LLVM Exceptions
+    (SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception).
+    Its LICENSE and NOTICE travel with that crate; it is a sibling checkout at `../libs/libsais-rs`.
+
+Names of other compressors (cmix, paq8, lpaq and so on) appear in the documentation as points of
+comparison.

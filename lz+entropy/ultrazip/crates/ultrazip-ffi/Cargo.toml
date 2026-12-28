@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "ultrazip-ffi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "In-memory C ABI for UltraZip v2 Turbo (cl)"
+publish = false
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+uz-kernels = { path = "../uz-kernels" }
+uz-container = { path = "../uz-container", default-features = false, features = ["cl"] }

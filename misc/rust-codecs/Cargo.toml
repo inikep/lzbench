@@ -23,6 +23,7 @@ krapfli-ffi = { path = "../../lz+entropy/krapfli/crates/krapfli-ffi", optional =
 mbrotli-ffi = { path = "../../lz+entropy/mbrotli/mbrotli-ffi", optional = true }
 mzstd-ffi = { path = "../../lz+entropy/mzstd/mzstd-ffi", optional = true }
 pulsar = { path = "../../bwt/pulsar", optional = true }
+ultrazip-ffi = { path = "../../lz+entropy/ultrazip/crates/ultrazip-ffi", optional = true }
 
 [features]
 density = ["dep:density-rs"]
@@ -30,6 +31,7 @@ krapfli = ["dep:krapfli-ffi"]
 mbrotli = ["dep:mbrotli-ffi"]
 mzstd = ["dep:mzstd-ffi"]
 pulsar = ["dep:pulsar"]
+ultrazip = ["dep:ultrazip-ffi"]
 
 # Carried over from density's own manifest, which is ignored now that it is a
 # dependency. krapfli-ffi, mbrotli-ffi, mzstd-ffi and pulsar catch panics at the C boundary,

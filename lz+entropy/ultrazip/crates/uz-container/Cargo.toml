@@ -1,0 +1,21 @@
+[package]
+name = "uz-container"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Streaming segmented UZv2 archive container and zero-spin K-segment parallel scheduler"
+
+[features]
+default = ["all-codecs", "multi-thread"]
+all-codecs = ["cl", "cb", "cc", "cm"]
+cl = ["uz-models/cl"]
+cb = ["uz-models/cb"]
+cc = ["uz-models/cc"]
+cm = ["uz-models/cm"]
+multi-thread = ["uz-models/multi-thread"]
+
+[dependencies]
+uz-kernels = { path = "../uz-kernels" }
+uz-transforms = { path = "../uz-transforms" }
+uz-models = { path = "../uz-models", default-features = false }

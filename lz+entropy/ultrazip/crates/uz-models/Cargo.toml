@@ -1,0 +1,24 @@
+# Trimmed for lzbench: Turbo (cl) only; optional libsais-rs and dev-dependency libbsc-rs removed.
+[package]
+name = "uz-models"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Unified compression models (cl, cb, cc, cm) sharing MemoryPlan and SegmentCodec contracts for UltraZip v2"
+
+[features]
+default = ["cl"]
+all-codecs = ["cl"]
+cl = []
+cb = []
+cc = []
+cm = []
+cm-decode-1t = ["cm"]
+uzdc = []
+multi-thread = []
+debug-trace = ["uz-transforms/debug-trace"]
+
+[dependencies]
+uz-kernels = { path = "../uz-kernels" }
+uz-transforms = { path = "../uz-transforms" }
