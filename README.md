@@ -71,6 +71,7 @@ sources, the Notes column says so.
 | [density 0.16.6](https://github.com/g1mv/density) | 2025-08-27 | Linux x86-64 and macOS only — requires the Rust toolchain (skipped for 32-bit, cross-compiled and Windows builds) |
 | [fastlz 0.5.0](https://github.com/ariya/FastLZ) | 2020-02-02 | |
 | [fast-lzma2 1.0.1](https://github.com/conor42/fast-lzma2) | 2019-05-06 | |
+| [fluid 1.0.2](https://github.com/devkancheti4-design/fluidcompressor/releases/tag/v1.0.2) | 2026-12-23 | Context mixing, used cold (no memory); single-threaded; needs up to about 2.7 GB of model memory plus buffers (3.6 GB on silesia.tar) |
 | [glza 0.12](https://encode.su/threads/2427-GLZA) | 2026-03-23 | |
 | [go-brrr 1.3.0](https://github.com/molecule-man/go-brrr) | 2026-10-11 | Brotli in Go. Requires [Go](https://go.dev) 1.22+. Skips 32-bit, cross and Windows builds. Uses `lz+entropy/gobrrr/ffi/ffi.go` for the C archive. Vendor copy omits tests, tools and `golang.org/x/tools`. |
 | [gpucompact 1.1](https://github.com/UDPSendToFailed/gpucompact) | 2026-08-14 | CUDA only |
@@ -107,6 +108,7 @@ sources, the Notes column says so.
 | [tamp 2.3.0](https://github.com/BrianPugh/tamp) | 2026-07-09 | |
 | [tornado 0.6a](https://encode.su/threads/231-FreeArc-compression-suite-%284x4-Tornado-REP-Delta-Dict-%29) | 2014-03-08 | Disabled on RISC-V unless the build machine does misaligned access at full speed (asked via the hwprobe syscall); such a build is then not portable to a slower RISC-V machine |
 | [ucl 1.03](http://www.oberhumer.com/opensource/ucl/) | 2004-07-20 | |
+| [ultrazip 0.671.2](https://gitlab.com/ultrazip/ultrazip/-/tags/v0.671.2) | 2026-12-26 | Apache-2.0; Rust 1.95+, skipped for 32-bit, cross-compiled and Windows builds. Includes only Turbo (`uz_turbo`, levels 1-9, 64 MiB segments) with zero external crate dependencies; built through `ultrazip-ffi` C ABI; workspace and `uz-models` manifests trimmed in lzbench (`cb`/`cc`/`cm` codecs and dev-dependencies removed) |
 | [wlz4/wlz4hc 1.3.0, wzip 1.3.0](https://github.com/icodywu/WZIP) | 2026-10-26 | |
 | [xz 5.8.4](https://github.com/tukaani-project/xz) | 2026-09-09 | Built in lzbench with a hand-written `config.h` (upstream uses autotools) |
 | [yalz77 2022-07-06](https://github.com/ivan-tkatchev/yalz77) | 2022-07-06 | |

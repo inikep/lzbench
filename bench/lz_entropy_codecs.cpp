@@ -984,6 +984,23 @@ int64_t lzbench_tornado_decompress(char *inbuf, size_t insize, char *outbuf, siz
 
 
 
+#ifndef BENCH_REMOVE_ULTRAZIP
+#include "lz+entropy/ultrazip/crates/ultrazip-ffi/include/ultrazip.h"
+
+int64_t lzbench_uz_turbo_compress(char *inbuf, size_t insize, char *outbuf, size_t outsize, codec_options_t *codec_options)
+{
+    size_t seg_mb = codec_options->additional_param > 0 ? (size_t)codec_options->additional_param : 64;
+    return uz_turbo_compress((const uint8_t *)inbuf, insize, (uint8_t *)outbuf, outsize, codec_options->level, seg_mb);
+}
+
+int64_t lzbench_uz_turbo_decompress(char *inbuf, size_t insize, char *outbuf, size_t outsize, codec_options_t *codec_options)
+{
+    return uz_turbo_decompress((const uint8_t *)inbuf, insize, (uint8_t *)outbuf, outsize, codec_options->level, 0);
+}
+
+#endif // BENCH_REMOVE_ULTRAZIP
+
+
 #ifndef BENCH_REMOVE_WZIP
 #include "lz+entropy/wzip/WZIP.h"
 

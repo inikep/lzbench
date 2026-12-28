@@ -11,5 +11,7 @@ pub use mbrotli_ffi;
 pub use mzstd_ffi;
 #[cfg(feature = "pulsar")]
 pub use pulsar;
+#[cfg(feature = "ultrazip")]
+pub use ultrazip_ffi;
 #[cfg(feature = "zmash")]
 pub use zmash_ffi;

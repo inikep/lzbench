@@ -1,0 +1,16 @@
+# Trimmed for lzbench: Turbo (cl) crates and C ABI shim only.
+[workspace]
+resolver = "3"
+members = [
+    "crates/uz-kernels",
+    "crates/uz-transforms",
+    "crates/uz-models",
+    "crates/uz-container",
+    "crates/ultrazip-ffi",
+]
+
+[workspace.package]
+version = "0.671.2"
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0"
