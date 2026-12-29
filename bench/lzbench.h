@@ -319,6 +319,7 @@ static const compressor_desc_t comp_desc[] =
     { "zlib-ng",    "zlib-ng 2.3.3",           "LZ77 + Huffman",              1,   9,    0,  BENCH_POOL_MT, lzbench_zlib_ng_compress,    lzbench_zlib_ng_decompress,    NULL,                    NULL },
     { "zlib-turbo", "zlib-turbo 1.2.2",        "LZ77 + Huffman",              1,  12,    0, FULL_THREADING, lzbench_zlib_turbo_compress, lzbench_zlib_turbo_decompress, NULL,                    NULL },
     { "zling",      "zling 2018-10-12",        "ROLZ + Huffman",              0,   4,    0,  BENCH_POOL_MT, lzbench_zling_compress,      lzbench_zling_decompress,      NULL,                    NULL },
+    { "zmash",      "zmash 0.0.3",             "LZ77 + Huffman",              1,  10,    0,  BENCH_POOL_MT, lzbench_zmash_compress,      lzbench_zmash_decompress,      NULL,                    NULL },
     { "zpaq",       "zpaq 7.15",               "LZ77, BWT or CM",             1,   5,    0,  BENCH_POOL_MT, lzbench_zpaq_compress,       lzbench_zpaq_decompress,       NULL,                    NULL },
     { "zstd",       "zstd 1.6.0",              "LZ77 + FSE/Huffman",          1,  22,    0, FULL_THREADING, lzbench_zstd_compress,       lzbench_zstd_decompress,       lzbench_zstd_init,       lzbench_zstd_deinit },
     { "zstd22",     "zstd 1.6.0 -d22",         "LZ77 + FSE/Huffman",          16,  22,   22, FULL_THREADING, lzbench_zstd_compress,       lzbench_zstd_decompress,       lzbench_zstd_init,       lzbench_zstd_deinit },
@@ -383,7 +384,7 @@ static const alias_desc_t alias_desc[] =
               "memcpy/aceapex_fast,1/brieflz,1,3/brotli,0,2/density/fastlz/gobrrr,0,2/kanzi,1,2/libdeflate,1,3/lizard,10,11,12,20,22,30,32,40,42/lz4/" \
               "lz4fast,3,9,17/lz4hc,1/lzav,1/lzf/lzjb/lzo1,1/lzo1a/lzo1b,1,3,6,9,99/lzo1c,1,3,6,9,99/lzo1f,1/lzo1x,1,11,12,15/lzo1y,1/" \
               "lzsse4fast/mbrotli,0,2/memlz/misa77,1,2/quicklz,1,2/skim/slz_deflate/snappy/yalz77,1/zlib-ng,1/" \
-              "zstd,1,2,3,4,5/zstd_fast,-5,-3,-1/zxc,1,3" },
+              "zmash,1,3,6/zstd,1,2,3,4,5/zstd_fast,-5,-3,-1/zxc,1,3" },
     // CI uses LZ + LZ+ENTROPY + SYMMETRIC for single-threaded testing
     // LZ: LZ codecs, or levels of them, without an entropy coder
     { "LZ",   "Represents LZ-based compressors without an entropy coder.",
@@ -397,7 +398,7 @@ static const alias_desc_t alias_desc[] =
               "memcpy/aceapex,1,2/brotli,0,2,5,8,11/fastlzma2,1,3,5,8,10/gobrrr,0,2,5,8,11/kanzi,2,3,4/libdeflate,1,3,6,9,12/" \
               "lizard,30,32,35,39,40,42,45,49/lzfse/lzham,0,1/lzlib,0,3,6,9/lzma,0,2,4,6,9/mbrotli,0,2,5,8,11/misa77ec,11,12,13/" \
               "mzstd_fast,-5,-3,-1/mzstd,1,2,5,8,11,15,18,22/slz_deflate/slz_gzip/tornado,6,11,16/uz_turbo,1,4,6,9/wzip,0,1,3,5,9,11,13/xz,1,3,5,7,9/" \
-              "zlib,1,6,9/zlib-ng,1,6,9/zlib-turbo,1,6,9,12/zling,0,2,4/zstd_fast,-5,-3,-1/zstd,1,2,5,8,11,15,18,22/zxc,1,3,6/zxc_ds,3,6/zxc_es,3,6" },
+              "zlib,1,6,9/zlib-ng,1,6,9/zlib-turbo,1,6,9,12/zling,0,2,4/zmash,1,3,6,9/zstd_fast,-5,-3,-1/zstd,1,2,5,8,11,15,18,22/zxc,1,3,6/zxc_ds,3,6/zxc_es,3,6" },
     { "SYMMETRIC", "Includes compressors with similar compression and decompression speeds.",
               "memcpy/bsc1/bsc4/bsc5/bzip2,1,5,9/bzip3,1,5,9/density,1,2,3/fluid/indexed_bzip2,1,5,9/kanzi,5,6,7,8,9/lbzip2,1,5,9/ppmd8,1,4,9/pulsar/skim/zpaq,5" },
     { "ALL",  "Represents all major compressors.",
@@ -411,7 +412,7 @@ static const alias_desc_t alias_desc[] =
               "lzo1,1/lzo1a,1/lzo1b,1/lzo1c,1/lzo1f,1/lzo1x,1/lzo1y,1/lzo1z/lzo2a/lzsse2,1/lzsse4fast/lzsse4,1/lzsse8,1/lzvn/memlz/misa77,1/" \
               "quicklz,1/snappy/tamp,8/ucl_nrv2b,1/ucl_nrv2d,1/ucl_nrv2e,1/wlz4fast,99/wlz4hc,0/yalz77,1/zpaq,1/" \
 /* LZ+ENTROPY */ "aceapex,3/brotli,0/fastlzma2,1/gobrrr,0/libdeflate,1/lzfse/lzham,0/lzlib,0/lzma,0/mbrotli,0/misa77ec,11/mzstd_fast,-5/mzstd,1/" \
-              "slz_deflate,1/uz_turbo,1/wzip,0/xz,0/zlib,1/zlib-ng,1/zlib-turbo,1/zling,0/zstd_fast,-5/zstd,1/zxc,1/" \
+              "slz_deflate,1/uz_turbo,1/wzip,0/xz,0/zlib,1/zlib-ng,1/zlib-turbo,1/zling,0/zmash,1/zstd_fast,-5/zstd,1/zxc,1/" \
   /* SYMMETR */ "bsc1/bzip2,1/bzip3,1/density,1/indexed_bzip2,1/lbzip2,1/ppmd8,1/skim" },
     { "SLOW", "Lists very slow compressors.",
               "memcpy/glza/kitten-red,16,22/krapfli" },
@@ -428,12 +429,12 @@ static const alias_desc_t alias_desc[] =
     // OPT: levels that use an optimal (dynamic programming) parser, from each codec's source: brieflz leparse/btparse,
     // brotli zopfli (quality 10-11), fast-lzma2 FL2_opt/ultra, kitten-red KittenRed_ParseBlock (every level), krapfli (every level), libdeflate
     // near-optimal, lizard optimalPrice, lz4hc LZ4HC_CLEVEL_OPT_MIN, lzham, lzlib and 7-zip/xz LZMA normal mode,
-    // zstd btopt/btultra
+    // zmash (levels 4-10), zstd btopt/btultra
     { "OPT", "Includes compressors that use optimal parsing (slow compression, fast decompression).",
               "memcpy/brieflz,5,6,7,8,9/brotli,10,11/fastlzma2,3,4,5,6,7,8,9,10/kitten-red,1,5,9/krapfli/libdeflate,10,11,12/" \
               "lizard,18,19,26,27,28,29,39,46,47,48,49/lz4hc,10,11,12/" \
               "lzham,0,1,2,3,4/lzlib,1,2,3,4,5,6,7,8,9/lzma,5,6,7,8,9/uz_turbo,5,6,7,8,9/wlz4hc,8,9,10,11,12/" \
-              "wzip,7,8,9,10,11,12,13/xz,4,5,6,7,8,9/zlib-turbo,10,11,12/zstd,16,17,18,19,20,21,22" },
+              "wzip,7,8,9,10,11,12,13/xz,4,5,6,7,8,9/zlib-turbo,10,11,12/zmash,4,5,6,7,8,9,10/zstd,16,17,18,19,20,21,22" },
 #ifndef BENCH_REMOVE_AOCL
     { "AOCL",     "Represents all AOCL-Compression (AMD optimized) compressors.",
                   "memcpy/aocl-lz4/aocl-lz4hc,1,4,9,12/aocl-lzma,0,2,4,6,9/aocl-bzip2,1,5,9/aocl-snappy/aocl-zlib,1,6,9/aocl-zstd,1,2,5,8,11,15,18,22" },

@@ -90,6 +90,7 @@ dependencies = [
  "mzstd-ffi",
  "pulsar",
  "ultrazip-ffi",
+ "zmash-ffi",
 ]
 
 [[package]]
@@ -224,4 +225,15 @@ name = "uz-transforms"
 version = "0.671.2"
 dependencies = [
  "uz-kernels",
+]
+
+[[package]]
+name = "zmash"
+version = "0.0.3"
+
+[[package]]
+name = "zmash-ffi"
+version = "0.0.3"
+dependencies = [
+ "zmash",
 ]

@@ -869,6 +869,15 @@ extern "C"
 #endif
 
 
+#ifndef BENCH_REMOVE_ZMASH
+    int64_t lzbench_zmash_compress(char *inbuf, size_t insize, char *outbuf, size_t outsize, codec_options_t *codec_options);
+    int64_t lzbench_zmash_decompress(char *inbuf, size_t insize, char *outbuf, size_t outsize, codec_options_t *codec_options);
+#else
+    #define lzbench_zmash_compress NULL
+    #define lzbench_zmash_decompress NULL
+#endif
+
+
 #ifndef BENCH_REMOVE_ZPAQ
     int64_t lzbench_zpaq_compress(char *inbuf, size_t insize, char *outbuf, size_t outsize, codec_options_t *codec_options);
     int64_t lzbench_zpaq_decompress(char *inbuf, size_t insize, char *outbuf, size_t outsize, codec_options_t *codec_options);

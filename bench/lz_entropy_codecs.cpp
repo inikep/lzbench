@@ -1242,6 +1242,22 @@ int64_t lzbench_zling_decompress(char *inbuf, size_t insize, char *outbuf, size_
 
 
 
+#ifndef BENCH_REMOVE_ZMASH
+#include "lz+entropy/zmash/zmash-ffi/include/zmash_ffi.h"
+
+int64_t lzbench_zmash_compress(char *inbuf, size_t insize, char *outbuf, size_t outsize, codec_options_t *codec_options)
+{
+    return zmash_ffi_compress((const uint8_t*)inbuf, insize, (uint8_t*)outbuf, outsize, codec_options->level);
+}
+
+int64_t lzbench_zmash_decompress(char *inbuf, size_t insize, char *outbuf, size_t outsize, codec_options_t *codec_options)
+{
+    return zmash_ffi_decompress((const uint8_t*)inbuf, insize, (uint8_t*)outbuf, outsize);
+}
+#endif // BENCH_REMOVE_ZMASH
+
+
+
 #ifndef BENCH_REMOVE_ZSTD
 #define ZSTD_STATIC_LINKING_ONLY
 #include "zstd/lib/zstd.h"
