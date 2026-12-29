@@ -63,7 +63,7 @@ sources, the Notes column says so.
 | [aceapex 2.6.6](https://github.com/yasha1971-coder/aceapex) | 2026-11-28 | |
 | [aocl-compression 6.0.1](https://github.com/amd/aocl-compression/releases/tag/6.0.1) | 2026-11-25 | Disabled by default; enable with `make DONT_BUILD_AOCL=0`. Linux x86-64 only — AMD-optimized lz4/lz4hc/lzma/bzip2/snappy/zlib/zstd (compression prefixed `aocl-`); requires GNU binutils (`nm`, `objcopy`); license: BSD 3-Clause / MIT / NCSA |
 | [brieflz 1.3.0](https://github.com/jibsen/brieflz) | 2020-02-15 | |
-| [brotli 1.2.0](https://github.com/google/brotli) | 2025-10-27 | |
+| [brotli 1.2.1](https://github.com/google/brotli) | 2026-10-21 | |
 | [bsc 3.4.1](https://github.com/IlyaGrebnov/libbsc) | 2026-11-18 | |
 | [bzip2 1.0.8](https://www.sourceware.org/bzip2/downloads.html) | 2019-07-13 | |
 | [bzip3 1.5.4](https://github.com/kspalaiologos/bzip3) | 2026-09-07 | |

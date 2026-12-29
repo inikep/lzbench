@@ -197,9 +197,9 @@ static const compressor_desc_t comp_desc[] =
     { "aocl-zstd",  "aocl-zstd 6.0.1",         "LZ77 + FSE/Huffman",          1,  22,    0,  BENCH_POOL_MT, lzbench_aocl_zstd_compress,  lzbench_aocl_zstd_decompress,  lzbench_aocl_zstd_init,  lzbench_aocl_zstd_deinit },
 #endif // BENCH_REMOVE_AOCL
     { "brieflz",    "brieflz 1.3.0",           "LZ77",                        1,   9,    0,  BENCH_POOL_MT, lzbench_brieflz_compress,    lzbench_brieflz_decompress,    lzbench_brieflz_init,    lzbench_brieflz_deinit },
-    { "brotli",     "brotli 1.2.0",            "LZ77 + Huffman",              0,  11,    0,  BENCH_POOL_MT, lzbench_brotli_compress,     lzbench_brotli_decompress,     NULL,                    NULL },
-    { "brotli22",   "brotli 1.2.0 -d22",       "LZ77 + Huffman",              0,  11,   22,  BENCH_POOL_MT, lzbench_brotli_compress,     lzbench_brotli_decompress,     NULL,                    NULL },
-    { "brotli24",   "brotli 1.2.0 -d24",       "LZ77 + Huffman",              0,  11,   24,  BENCH_POOL_MT, lzbench_brotli_compress,     lzbench_brotli_decompress,     NULL,                    NULL },
+    { "brotli",     "brotli 1.2.1",            "LZ77 + Huffman",              0,  11,    0,  BENCH_POOL_MT, lzbench_brotli_compress,     lzbench_brotli_decompress,     NULL,                    NULL },
+    { "brotli22",   "brotli 1.2.1 -d22",       "LZ77 + Huffman",              0,  11,   22,  BENCH_POOL_MT, lzbench_brotli_compress,     lzbench_brotli_decompress,     NULL,                    NULL },
+    { "brotli24",   "brotli 1.2.1 -d24",       "LZ77 + Huffman",              0,  11,   24,  BENCH_POOL_MT, lzbench_brotli_compress,     lzbench_brotli_decompress,     NULL,                    NULL },
     { "bsc0",       "bsc 3.4.1 -m0 -e2",       "BWT + QLFC",                  0,   0,    0,  BSC_THREADING, lzbench_bsc_compress,        lzbench_bsc_decompress,        lzbench_bsc_init,        NULL,                    LZBENCH_BSC_MAX_INPUT_SIZE },
     { "bsc1",       "bsc 3.4.1 -m0 -e1",       "BWT + QLFC",                  0,   0,    1,  BSC_THREADING, lzbench_bsc_compress,        lzbench_bsc_decompress,        lzbench_bsc_init,        NULL,                    LZBENCH_BSC_MAX_INPUT_SIZE },
     { "bsc2",       "bsc 3.4.1 -m0 -e0",       "BWT + QLFC",                  0,   0,    2,  BSC_THREADING, lzbench_bsc_compress,        lzbench_bsc_decompress,        lzbench_bsc_init,        NULL,                    LZBENCH_BSC_MAX_INPUT_SIZE },
