@@ -255,7 +255,7 @@ static const compressor_desc_t comp_desc[] =
     { "lzham24",    "lzham 1.0 -d24",          "LZ77 + Huffman/arithmetic",   0,   4,   24, FULL_THREADING, lzbench_lzham_compress,      lzbench_lzham_decompress,      NULL,                    NULL },
     { "lzjb",       "lzjb 2010",               "LZ77",                        0,   0,    0,  BENCH_POOL_MT, lzbench_lzjb_compress,       lzbench_lzjb_decompress,       NULL,                    NULL },
     { "lzlib",      "lzlib 1.16",              "LZ77 + range",                0,   9,    0,  BENCH_POOL_MT, lzbench_lzlib_compress,      lzbench_lzlib_decompress,      NULL,                    NULL },
-    { "lzma",       "lzma 26.03",              "LZ77 + range",                0,   9,    0, FULL_THREADING, lzbench_lzma_compress,       lzbench_lzma_decompress,       NULL,                    NULL },
+    { "lzma",       "lzma 26.06",              "LZ77 + range",                0,   9,    0, FULL_THREADING, lzbench_lzma_compress,       lzbench_lzma_decompress,       NULL,                    NULL },
     { "lzmat",      "lzmat 1.01",              "LZ77",                        0,   0,    0,  BENCH_POOL_MT, lzbench_lzmat_compress,      lzbench_lzmat_decompress,      NULL,                    NULL,                    0x7F000000 }, // decompression error (returns 0) and SEGFAULT (?)
     { "lzo1",       "lzo1 2.10",               "LZ77",                        1,  99,    0,  BENCH_POOL_MT, lzbench_lzo1_compress,       lzbench_lzo1_decompress,       lzbench_lzo_init,        lzbench_lzo_deinit },
     { "lzo1a",      "lzo1a 2.10",              "LZ77",                        1,  99,    0,  BENCH_POOL_MT, lzbench_lzo1a_compress,      lzbench_lzo1a_decompress,      lzbench_lzo_init,        lzbench_lzo_deinit },
@@ -294,7 +294,7 @@ static const compressor_desc_t comp_desc[] =
     { "openzl_generic", "openzl 0.3.0 'generic'",  "LZ77 + FSE/Huffman",          0,   0,    0,  BENCH_POOL_MT, lzbench_openzl_compress,     lzbench_openzl_decompress,     lzbench_openzl_init_generic,           lzbench_openzl_deinit },
     { "openzl_zstd",    "openzl 0.3.0 'zstd'",   "LZ77 + FSE/Huffman",          -99,  22,    0,  BENCH_POOL_MT, lzbench_openzl_compress,     lzbench_openzl_decompress,     lzbench_openzl_init_zstd,              lzbench_openzl_deinit },
     { "openzl_lz4",     "openzl 0.3.0 'lz4'",    "LZ77",                        -99,  12,    0,  BENCH_POOL_MT, lzbench_openzl_compress,     lzbench_openzl_decompress,     lzbench_openzl_init_lz4,               lzbench_openzl_deinit },
-    { "ppmd8",      "ppmd8 26.03",             "PPM + range",                 1,   9,    0,  BENCH_POOL_MT, lzbench_ppmd_compress,       lzbench_ppmd_decompress,       NULL,                    NULL },
+    { "ppmd8",      "ppmd8 26.06",             "PPM + range",                 1,   9,    0,  BENCH_POOL_MT, lzbench_ppmd_compress,       lzbench_ppmd_decompress,       NULL,                    NULL },
     { "pulsar",     "pulsar 2.5.0",            "BWT + ANS",                   0,   0,    0,  BENCH_POOL_MT, lzbench_pulsar_compress,     lzbench_pulsar_decompress,     NULL,                    NULL },
     { "quicklz",    "quicklz 1.5.1 beta 7",    "LZ77",                        1,   3,    0,  BENCH_POOL_MT, lzbench_quicklz_compress,    lzbench_quicklz_decompress,    NULL,                    NULL },
     { "skim",       "skim 0.1.0",              "dictionary",                  0,   0,    0,  BENCH_POOL_MT, lzbench_skim_compress,       lzbench_skim_decompress,       lzbench_skim_init,       lzbench_skim_deinit },

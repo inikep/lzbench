@@ -14,6 +14,7 @@ v2.x.y (work-in-progress)
 - updated libdeflate to 1.27; compression at levels 5-12 is 8% to 81% faster on silesia.tar, compressed sizes are
   unchanged
 - updated lz4 to 1.12.0; lz4hc and lz4frame compress 4-7% faster at levels 4, 9 and 12, and the output of levels 9-10 changes slightly
+- updated lzma and ppmd8 to 26.06 (7-Zip); no LZMA or PPMd source changed, compressed sizes are unchanged
 - updated memlz to 0.7 beta (2026-10-31); decompression is 8% faster and compressed sizes change; the local MinGW patch is no longer needed
 - updated tamp to 2.6.0; decompression is 12-28% faster, compressed sizes are unchanged
 - updated zlib-turbo to 1.2.3; fixes inflateBack(), which lzbench does not use, so the results are unchanged
