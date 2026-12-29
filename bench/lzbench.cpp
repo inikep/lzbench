@@ -1076,10 +1076,8 @@ int lzbench_main(lzbench_params_t* params, const char** inFileNames, unsigned if
           unsigned long long pos = 0;
           if (params->chunk_size > 0 && real_insize > params->chunk_size){
             pos = (rand() % (real_insize / params->chunk_size)) * params->chunk_size;
-            insize = params->chunk_size;
+            insize = MIN(insize, params->chunk_size); // inbuf holds no more than the -m limit
             fseeko(in, pos, SEEK_SET);
-          } else {
-            insize = real_insize;
           }
           printf("Seeking to: %llu, reading %llu bytes\n", pos, (unsigned long long)insize);
         }
