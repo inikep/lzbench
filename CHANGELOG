@@ -1,4 +1,4 @@
-v2.x.y (work-in-progress)
+v2.5 (Dec 29, 2026)
 - added AOCL-Compression 6.0.0 (AMD optimized lz4/lz4hc/lzma/bzip2/snappy/zlib/zstd, prefixed aocl-)
 - added fluid 1.0.2 (FluidCompressor context-mixing codec, used cold; by @devkancheti4-design)
 - added go-brrr 1.3.0 (by @molecule-man)
@@ -59,6 +59,9 @@ v2.x.y (work-in-progress)
 - improvement: cross builds (e.g. MinGW from Linux, ARM, PowerPC) no longer need DONT_BUILD_*
                options: skim and the Rust codecs are skipped automatically
 - improvement: DONT_BUILD_LZAV=1 and DONT_BUILD_YALZ77=1 work like the other DONT_BUILD_* options
+- improvement: BUILD_ONLY="ZSTD LZ4" builds only the codecs it names (#353)
+- improvement: lzbench builds for big-endian targets (tested on s390x in CI); aceapex, bsc, lzfse/lzvn,
+               memlz and openzl are left out there, as they assume a little-endian CPU
 - improvement: "lzbench -V" shows the git commit it was built from, with "-dirty" for local changes
 - improvement: gpucompact moved from lz/ to bwt/, as it is BWT-based (BWT + RLE + tANS)
 - improvement: lz/ is split in two: lz/ keeps the LZ codecs without an entropy coder (21), and
@@ -93,6 +96,7 @@ v2.x.y (work-in-progress)
 - fix: "make ENABLE_CUDA=1" failed to parse with GNU make 3.81, the version on macOS
 - fix: the C++ sources of csc, gipfeli, lzham and yappy were compiled with USER_CFLAGS instead of
        USER_CXXFLAGS
+- fix: large values of -b and -m overflowed 32 bits (#340, thanks to @lixiaoyong01)
 - fix: lzo1f was shown as "lzof" in the results (since 2.3)
 - fix: tornado -1, which expands incompressible data by up to 25%, overflowed the output buffer
        (12.5% extra) and wrote a truncated stream that failed to decompress, e.g. with -b4096 on
