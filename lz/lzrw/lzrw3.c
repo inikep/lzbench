@@ -373,7 +373,8 @@ LOCAL void lzrw3_compress_compress
           if (p_src==p_src_post)
              break;
           else
-             goto literal;
+             {p_h0=&hash[0]; p_ziv=p_src; /* Avoid undefined pointers (as in lzrw3-a.c). */
+              goto literal;}
          }
       }
          
