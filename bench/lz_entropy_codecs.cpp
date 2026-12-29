@@ -12,6 +12,7 @@
 
 #include "codecs.h"
 
+#include <limits.h> // INT_MAX
 #include <stdint.h>
 #include <stdio.h> // printf
 #include <string.h> // memcpy
@@ -383,6 +384,12 @@ int64_t lzbench_lzham_decompress(char *inbuf, size_t insize, char *outbuf, size_
 #ifndef BENCH_REMOVE_LZLIB
 #include "lz+entropy/lzlib/lzlib.h"
 
+// lzlib takes the size of a buffer as an int
+static inline int lzlib_size(size_t size)
+{
+  return (size > INT_MAX) ? INT_MAX : (int)size;
+}
+
 int64_t lzbench_lzlib_compress(char *inbuf, size_t insize, char *outbuf, size_t outsize, codec_options_t *codec_options)
 {
   struct Lzma_options
@@ -406,8 +413,8 @@ int64_t lzbench_lzlib_compress(char *inbuf, size_t insize, char *outbuf, size_t 
   struct LZ_Encoder * encoder;
   const int match_len_limit = option_mapping[codec_options->level].match_len_limit;
   const unsigned long long member_size = 0x7FFFFFFFFFFFFFFFULL;	/* INT64_MAX */
-  int new_pos = 0;
-  int written = 0;
+  size_t new_pos = 0;
+  size_t written = 0;
   bool error = false;
   int dict_size = option_mapping[codec_options->level].dictionary_size;
   uint8_t *buf = (uint8_t*)inbuf;
@@ -428,16 +435,17 @@ int64_t lzbench_lzlib_compress(char *inbuf, size_t insize, char *outbuf, size_t 
       {
       if( written < insize )
         {
-        const int wr = LZ_compress_write( encoder, buf + written, insize - written );
+        const int wr = LZ_compress_write( encoder, buf + written, lzlib_size( insize - written ) );
         if( wr < 0 ) { error = true; break; }
         written += wr;
         }
       if( written >= insize ) LZ_compress_finish( encoder );
       }
-    rd = LZ_compress_read( encoder, obuf + new_pos, outsize - new_pos );
+    rd = LZ_compress_read( encoder, obuf + new_pos, lzlib_size( outsize - new_pos ) );
     if( rd < 0 ) { error = true; break; }
     new_pos += rd;
     if( LZ_compress_finished( encoder ) == 1 ) break;
+    if( new_pos >= outsize ) { error = true; break; }	/* outbuf is full */
     }
 
   if( LZ_compress_close( encoder ) < 0 ) error = true;
@@ -451,9 +459,9 @@ int64_t lzbench_lzlib_decompress(char *inbuf, size_t insize, char *outbuf, size_
 {
   struct LZ_Decoder * const decoder = LZ_decompress_open();
   uint8_t * new_data = (uint8_t*)outbuf;
-  int new_data_size = outsize;		/* initial size */
-  int new_pos = 0;
-  int written = 0;
+  const size_t new_data_size = outsize;
+  size_t new_pos = 0;
+  size_t written = 0;
   bool error = false;
   uint8_t *data = (uint8_t*)inbuf;
 
@@ -468,18 +476,19 @@ int64_t lzbench_lzlib_decompress(char *inbuf, size_t insize, char *outbuf, size_
       {
       if( written < insize )
         {
-        const int wr = LZ_decompress_write( decoder, data + written, insize - written );
+        const int wr = LZ_decompress_write( decoder, data + written, lzlib_size( insize - written ) );
      //   printf("write=%d written=%d left=%d\n", wr, written, insize - written);
         if( wr < 0 ) { error = true; break; }
         written += wr;
         }
       if( written >= insize ) LZ_decompress_finish( decoder );
       }
-    rd = LZ_decompress_read( decoder, new_data + new_pos, new_data_size - new_pos );
+    rd = LZ_decompress_read( decoder, new_data + new_pos, lzlib_size( new_data_size - new_pos ) );
   //  printf("read=%d new_pos=%d\n", rd, new_pos);
     if( rd < 0 ) { error = true; break; }
     new_pos += rd;
     if( LZ_decompress_finished( decoder ) == 1 ) break;
+    if( new_pos >= new_data_size ) { error = true; break; }	/* outbuf is full */
     }
 
   if( LZ_decompress_close( decoder ) < 0 ) error = true;
