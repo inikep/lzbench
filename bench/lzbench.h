@@ -228,7 +228,7 @@ static const compressor_desc_t comp_desc[] =
     { "fluid",      "fluid 1.0.2",             "CM",                          0,   0,    0,   NO_THREADING, lzbench_fluid_compress,      lzbench_fluid_decompress,      NULL,                    NULL },
     { "gipfeli",    "gipfeli 2016-08-16",      "LZ77 + prefix code",          0,   0,    0,  BENCH_POOL_MT, lzbench_gipfeli_compress,    lzbench_gipfeli_decompress,    NULL,                    NULL },
     { "glza",       "glza 0.12",               "grammar + range",             0,   0,    0,   NO_THREADING, lzbench_glza_compress,       lzbench_glza_decompress,       NULL,                    NULL },
-    { "gobrrr",     "go-brrr 1.3.0",           "LZ77 + Huffman",              0,  11,    0,  BENCH_POOL_MT, lzbench_gobrrr_compress,     lzbench_gobrrr_decompress,     lzbench_gobrrr_init,     lzbench_gobrrr_deinit },
+    { "gobrrr",     "go-brrr 1.3.1",           "LZ77 + Huffman",              0,  11,    0,  BENCH_POOL_MT, lzbench_gobrrr_compress,     lzbench_gobrrr_decompress,     lzbench_gobrrr_init,     lzbench_gobrrr_deinit },
 #if !defined(BENCH_REMOVE_GPUCOMPACT) && defined(BENCH_HAS_CUDA)
     { "gpucompact", "gpucompact 1.1",          "BWT + tANS",                  1,   5,    0,  NO_THREADING,  lzbench_gpucompact_compress, lzbench_gpucompact_decompress, lzbench_gpucompact_init,  lzbench_gpucompact_deinit },
 #endif

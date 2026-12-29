@@ -11,6 +11,8 @@ v2.x.y (work-in-progress)
   decoders on malformed input; compressed sizes are unchanged
 - updated csc to 2026-12-21 (f1b9919d0d, upstream 3.4): new stream format, 0.2-1.7% smaller and 19-48% faster
   compression on silesia.tar; built as C++17; the two local build patches are no longer needed
+- updated go-brrr to 1.3.1; the decoder rejects a command that runs past its metablock before returning output;
+  compressed sizes and speed are unchanged
 - updated libdeflate to 1.27; compression at levels 5-12 is 8% to 81% faster on silesia.tar, compressed sizes are
   unchanged
 - updated lz4 to 1.12.0; lz4hc and lz4frame compress 4-7% faster at levels 4, 9 and 12, and the output of levels 9-10 changes slightly
