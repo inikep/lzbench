@@ -36,14 +36,20 @@ libdeflate_gzip_decompress_ex(struct libdeflate_decompressor *d,
 			      size_t *actual_out_nbytes_ret)
 {
 	const u8 *in_next = in;
-	const u8 * const in_end = in_next + in_nbytes;
+	const u8 *in_end;
 	u8 flg;
 	size_t actual_in_nbytes;
 	size_t actual_out_nbytes;
 	enum libdeflate_result result;
 
-	if (in_nbytes < GZIP_MIN_OVERHEAD)
+	/*
+	 * Buffers larger than PTRDIFF_MAX cannot be accepted, since pointer
+	 * arithmetic would not be fully defined on such buffers.  (Just check
+	 * 'in_nbytes' here; 'out_nbytes_avail' is checked later.)
+	 */
+	if (unlikely(in_nbytes < GZIP_MIN_OVERHEAD || in_nbytes > PTRDIFF_MAX))
 		return LIBDEFLATE_BAD_DATA;
+	in_end = in_next + in_nbytes;
 
 	/* ID1 */
 	if (*in_next++ != GZIP_ID1)
@@ -92,7 +98,23 @@ libdeflate_gzip_decompress_ex(struct libdeflate_decompressor *d,
 			return LIBDEFLATE_BAD_DATA;
 	}
 
-	/* CRC16 for gzip header */
+	/*
+	 * CRC of gzip header (lower 16 bits of a CRC-32 value).  For now this
+	 * is intentionally not checked, for several reasons:
+	 *
+	 * - It's symmetric with the compressor, which doesn't write it.
+	 *
+	 * - libdeflate doesn't use or return any of the header metadata.  It's
+	 *   parsed only to find the compressed data, which has its own full
+	 *   32-bit CRC that is checked (see below).
+	 *
+	 * - Invalid/malicious headers need to be handled anyway; checking the
+	 *   CRC isn't a shortcut.
+	 *
+	 * - Many other gzip implementations either don't check the header CRC,
+	 *   or didn't check it in older versions.  So there's a risk of
+	 *   interoperability failures with incorrect header CRCs.
+	 */
 	if (flg & GZIP_FHCRC) {
 		in_next += 2;
 		if (in_end - in_next < GZIP_FOOTER_SIZE)

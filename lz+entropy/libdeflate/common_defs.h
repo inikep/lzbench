@@ -51,6 +51,7 @@
 #  pragma warning(disable : 4232) /* nonstandard extension used */
 #  pragma warning(disable : 4245) /* conversion from 'int' to 'unsigned int' */
 #  pragma warning(disable : 4295) /* array too small to include terminating null */
+#  pragma warning(disable : 4324) /* structure padded due to alignment specifier */
 #endif
 #ifndef FREESTANDING
 #  include <string.h>	/* for memcpy() */
@@ -184,6 +185,14 @@ typedef size_t machine_word_t;
 #  define __has_builtin(builtin)	0
 #endif
 
+/*
+ * __has_feature(feature) - check whether the compiler supports the given
+ * feature (e.g. memory_sanitizer).
+ */
+#ifndef __has_feature
+#  define __has_feature(feature)	0
+#endif
+
 /* inline - suggest that a function be inlined */
 #ifdef _MSC_VER
 #  define inline		__inline
@@ -196,6 +205,35 @@ typedef size_t machine_word_t;
 #  define forceinline		__forceinline
 #else
 #  define forceinline		inline
+#endif
+
+/* NOINLINE - prevent a function from being inlined, if possible */
+#if defined(__GNUC__) || __has_attribute(noinline)
+#  define NOINLINE		__attribute__((noinline))
+#elif defined(_MSC_VER)
+#  define NOINLINE		__declspec(noinline)
+#else
+#  define NOINLINE
+#endif
+
+/* NO_UNROLL_LOOP - hint that a loop should not be unrolled */
+#ifdef __clang__
+#  define NO_UNROLL_LOOP	_Pragma("clang loop unroll(disable)")
+#elif GCC_PREREQ(8, 1)
+#  define NO_UNROLL_LOOP	_Pragma("GCC unroll 0")
+#else
+#  define NO_UNROLL_LOOP
+#endif
+
+/* NO_VECTORIZE_LOOP - hint that a loop should not be vectorized or unrolled */
+#ifdef __clang__
+#  define NO_VECTORIZE_LOOP	_Pragma("clang loop vectorize(disable) interleave(disable) unroll(disable)")
+#elif GCC_PREREQ(14, 1)
+#  define NO_VECTORIZE_LOOP	_Pragma("GCC novector") _Pragma("GCC unroll 0")
+#elif GCC_PREREQ(8, 1)
+#  define NO_VECTORIZE_LOOP	_Pragma("GCC unroll 0")
+#else
+#  define NO_VECTORIZE_LOOP
 #endif
 
 /* MAYBE_UNUSED - mark a function or variable as maybe unused */
@@ -293,6 +331,7 @@ typedef size_t machine_word_t;
 #define ARRAY_LEN(A)		(sizeof(A) / sizeof((A)[0]))
 #define MIN(a, b)		((a) <= (b) ? (a) : (b))
 #define MAX(a, b)		((a) >= (b) ? (a) : (b))
+#define MAX3(a, b, c)		MAX(MAX((a), (b)), (c))
 #define DIV_ROUND_UP(n, d)	(((n) + (d) - 1) / (d))
 #define STATIC_ASSERT(expr)	((void)sizeof(char[1 - 2 * !(expr)]))
 #define ALIGN(n, a)		(((n) + (a) - 1) & ~((a) - 1))
@@ -421,12 +460,19 @@ static forceinline u64 bswap64(u64 v)
  * (https://gcc.gnu.org/bugzilla/show_bug.cgi?id=67366).  However, we no longer
  * consider that one case important enough to maintain different code for.
  * If you run into it, please just use a newer version of gcc (or use clang).
+ *
+ * MSVC compiles small constant-size memcpy() calls to loads and stores only if
+ * memcpy() is an intrinsic function.  /Oi makes it one, and /O2 implies /Oi,
+ * but /O1 doesn't.  So make it one explicitly.
  */
 
 #ifdef FREESTANDING
 #  define MEMCOPY	__builtin_memcpy
 #else
 #  define MEMCOPY	memcpy
+#  if defined(_MSC_VER) && !defined(__clang__)
+#    pragma intrinsic(memcpy)
+#  endif
 #endif
 
 /* Unaligned loads and stores without endianness conversion */

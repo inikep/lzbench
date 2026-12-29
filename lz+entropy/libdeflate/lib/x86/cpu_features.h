@@ -36,6 +36,7 @@
 #define X86_CPU_FEATURE_PCLMULQDQ	(1 << 1)
 #define X86_CPU_FEATURE_AVX		(1 << 2)
 #define X86_CPU_FEATURE_AVX2		(1 << 3)
+/* This flag indicates that BMI2, BMI, LZCNT, and SSSE3 are supported. */
 #define X86_CPU_FEATURE_BMI2		(1 << 4)
 /*
  * ZMM indicates whether 512-bit vectors (zmm registers) should be used.  On
@@ -53,15 +54,19 @@
 #if defined(__GNUC__) || defined(__clang__) || defined(_MSC_VER)
 /* Runtime x86 CPU feature detection is supported. */
 #  define X86_CPU_FEATURES_KNOWN	(1U << 31)
-extern volatile u32 libdeflate_x86_cpu_features;
+extern LIBDEFLATE_ATOMIC(u32) libdeflate_x86_cpu_features;
 
 void libdeflate_init_x86_cpu_features(void);
 
 static inline u32 get_x86_cpu_features(void)
 {
-	if (libdeflate_x86_cpu_features == 0)
+	u32 features = LIBDEFLATE_ATOMIC_LOAD_RELAXED(&libdeflate_x86_cpu_features);
+
+	if (features == 0) {
 		libdeflate_init_x86_cpu_features();
-	return libdeflate_x86_cpu_features;
+		features = LIBDEFLATE_ATOMIC_LOAD_RELAXED(&libdeflate_x86_cpu_features);
+	}
+	return features;
 }
 /*
  * x86 intrinsics are also supported.  Include the headers needed to use them.
@@ -75,6 +80,7 @@ static inline u32 get_x86_cpu_features(void)
 #    include <wmmintrin.h>
 #    include <avxintrin.h>
 #    include <avx2intrin.h>
+#    include <bmi2intrin.h>
 #    include <avx512fintrin.h>
 #    include <avx512bwintrin.h>
 #    include <avx512vlintrin.h>
@@ -111,8 +117,10 @@ static inline u32 get_x86_cpu_features(void) { return 0; }
 #if (defined(__PCLMUL__) && defined(__SSE4_1__)) || \
 	(defined(_MSC_VER) && defined(__AVX2__))
 #  define HAVE_PCLMULQDQ(features)	1
+#  define HAVE_PCLMULQDQ_NATIVE		1
 #else
 #  define HAVE_PCLMULQDQ(features)	((features) & X86_CPU_FEATURE_PCLMULQDQ)
+#  define HAVE_PCLMULQDQ_NATIVE		0
 #endif
 
 #ifdef __AVX__
@@ -127,7 +135,15 @@ static inline u32 get_x86_cpu_features(void) { return 0; }
 #  define HAVE_AVX2(features)		((features) & X86_CPU_FEATURE_AVX2)
 #endif
 
-#if defined(__BMI2__) || (defined(_MSC_VER) && defined(__AVX2__))
+/*
+ * All real CPUs with BMI2 also support BMI, LZCNT, and SSSE3, which can all be
+ * slightly helpful in the BMI2 optimized functions.  So those functions use
+ * those instructions too.  Reflecting this use case, HAVE_BMI2() and
+ * HAVE_BMI2_NATIVE are true only when all of these features are present.  (Of
+ * course, on real CPUs this is no different from simply checking for BMI2.)
+ */
+#if (defined(__BMI2__) && defined(__BMI__) && defined(__LZCNT__) &&  \
+     defined(__SSSE3__)) || (defined(_MSC_VER) && defined(__AVX2__))
 #  define HAVE_BMI2(features)		1
 #  define HAVE_BMI2_NATIVE		1
 #else

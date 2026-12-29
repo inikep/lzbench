@@ -80,7 +80,7 @@ sources, the Notes column says so.
 | [kitten-red 1.0.2](https://github.com/FedNazar/KittenRed) | 2026-12-20 | x86 only, 32-bit and 64-bit (SSE2, SSSE3, AVX, AVX2); benchmarked single-threaded |
 | [krapfli 0.2.0](https://github.com/ymeadows/krapfli) | 2026-12-22 | Very slow encoder for the Brotli format; levels 1 and 2 are its efforts 1 and 5. Requires the Rust toolchain 1.95+ (skipped for 32-bit, cross-compiled and Windows builds). Built through the `krapfli-ffi` C ABI and decompressed with the brotli codec's library; manifests trimmed in lzbench (no dev-dependencies, rlib only) |
 | [lbzip2 2.6.5](https://github.com/caius72/lbzip2) | 2026-08-18 | bzip2 format; benchmarked single-threaded |
-| [libdeflate v1.26](https://github.com/ebiggers/libdeflate) | 2026-08-22 | |
+| [libdeflate v1.27](https://github.com/ebiggers/libdeflate) | 2026-11-30 | |
 | [lizard v2.2](https://github.com/inikep/lizard) | 2026-12-03 | |
 | [lz4/lz4hc/lz4frame v1.12.0](https://github.com/lz4/lz4) | 2026-12-24 | lz4frame: frame format, 4 MB independent blocks, multithreaded compression with `-I#` |
 | [lzav 7.2](https://github.com/avaneev/lzav) | 2026-11-11 | |

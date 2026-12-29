@@ -13,8 +13,8 @@ extern "C" {
 #endif
 
 #define LIBDEFLATE_VERSION_MAJOR	1
-#define LIBDEFLATE_VERSION_MINOR	26
-#define LIBDEFLATE_VERSION_STRING	"1.26"
+#define LIBDEFLATE_VERSION_MINOR	27
+#define LIBDEFLATE_VERSION_STRING	"1.27"
 
 /*
  * Users of libdeflate.dll on Windows can define LIBDEFLATE_DLL to cause
@@ -81,6 +81,9 @@ libdeflate_alloc_compressor_ex(int compression_level,
  * writing tests that compare compressed data to a golden output, as this can
  * break when libdeflate is updated.  (This property isn't specific to
  * libdeflate; the same is true for zlib and other compression libraries too.)
+ *
+ * The input and output buffers must not be concurrently modified while this
+ * function is executing.  If they are, the behavior is undefined.
  */
 LIBDEFLATEAPI size_t
 libdeflate_deflate_compress(struct libdeflate_compressor *compressor,
@@ -95,6 +98,7 @@ libdeflate_deflate_compress(struct libdeflate_compressor *compressor,
  * necessarily be a number greater than or equal to 'in_nbytes'.  It may be an
  * overestimate of the true upper bound.  The return value is guaranteed to be
  * the same for all invocations with the same compressor and same 'in_nbytes'.
+ * If the bound would be greater than SIZE_MAX, then SIZE_MAX is returned.
  *
  * As a special case, 'compressor' may be NULL.  This causes the bound to be
  * taken across *any* libdeflate_compressor that could ever be allocated with
@@ -196,7 +200,8 @@ enum libdeflate_result {
 	LIBDEFLATE_SUCCESS = 0,
 
 	/* Decompression failed because the compressed data was invalid,
-	 * corrupt, or otherwise unsupported.  */
+	 * corrupt, or otherwise unsupported.  This is also returned if
+	 * 'in_nbytes' or 'out_nbytes_avail' is greater than PTRDIFF_MAX.  */
 	LIBDEFLATE_BAD_DATA = 1,
 
 	/* A NULL 'actual_out_nbytes_ret' was provided, but the data would have
@@ -218,6 +223,9 @@ enum libdeflate_result {
  *
  * Decompression stops at the end of the DEFLATE stream (as indicated by the
  * BFINAL flag), even if it is actually shorter than 'in_nbytes' bytes.
+ *
+ * The input and output buffers must not be concurrently modified while this
+ * function is executing.  If they are, the behavior is undefined.
  *
  * libdeflate_deflate_decompress() can be used in cases where the actual
  * uncompressed size is known (recommended) or unknown (not recommended):
@@ -331,6 +339,9 @@ libdeflate_free_decompressor(struct libdeflate_decompressor *decompressor);
  * data and returns the updated checksum.  When starting a new checksum, the
  * required initial value for 'adler' is 1.  This value is also returned when
  * 'buffer' is specified as NULL.
+ *
+ * The input buffer must not be concurrently modified while this function is
+ * executing.  If it is, the behavior is undefined.
  */
 LIBDEFLATEAPI uint32_t
 libdeflate_adler32(uint32_t adler, const void *buffer, size_t len);
@@ -341,6 +352,9 @@ libdeflate_adler32(uint32_t adler, const void *buffer, size_t len);
  * and returns the updated checksum.  When starting a new checksum, the required
  * initial value for 'crc' is 0.  This value is also returned when 'buffer' is
  * specified as NULL.
+ *
+ * The input buffer must not be concurrently modified while this function is
+ * executing.  If it is, the behavior is undefined.
  */
 LIBDEFLATEAPI uint32_t
 libdeflate_crc32(uint32_t crc, const void *buffer, size_t len);

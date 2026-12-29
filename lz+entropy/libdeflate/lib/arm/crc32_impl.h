@@ -560,18 +560,22 @@ crc32_arm_pmullx4(u32 crc, const u8 *p, size_t len)
 #  include "crc32_pmull_wide.h"
 #endif
 
+#if defined(crc32_arm_pmullx4) && HAVE_PMULL_NATIVE
+#  define DEFAULT_IMPL	crc32_arm_pmullx4
+#endif
+
 static inline crc32_func_t
 arch_select_crc32_func(void)
 {
 	const u32 features MAYBE_UNUSED = get_arm_cpu_features();
 
 #ifdef crc32_arm_pmullx12_crc_eor3
-	if ((features & ARM_CPU_FEATURE_PREFER_PMULL) &&
+	if (HAVE_PREFER_PMULL(features) &&
 	    HAVE_PMULL(features) && HAVE_CRC32(features) && HAVE_SHA3(features))
 		return crc32_arm_pmullx12_crc_eor3;
 #endif
 #ifdef crc32_arm_pmullx12_crc
-	if ((features & ARM_CPU_FEATURE_PREFER_PMULL) &&
+	if (HAVE_PREFER_PMULL(features) &&
 	    HAVE_PMULL(features) && HAVE_CRC32(features))
 		return crc32_arm_pmullx12_crc;
 #endif

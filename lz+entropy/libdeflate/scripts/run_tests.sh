@@ -204,7 +204,6 @@ gzip_tests()
 	local gzip gunzip
 
 	begin "Running gzip program tests with CC=\"$CC\" CFLAGS=\"$CFLAGS\""
-	build
 	for gzip in "${gzips[@]}"; do
 		for gunzip in "${gunzips[@]}"; do
 			log "GZIP=$gzip, GUNZIP=$gunzip"
@@ -231,7 +230,7 @@ TEST_FUNCS+=(regular_test)
 
 O3_test()
 {
-	CFLAGS="$CFLAGS -O3" do_run_tests
+	do_run_tests -DCMAKE_C_FLAGS_RELEASE="-O3 -DNDEBUG"
 }
 TEST_FUNCS+=(O3_test)
 
@@ -310,6 +309,12 @@ install_test()
 {
 	build
 	$MAKE -C build install DESTDIR=inst > /dev/null
+
+	local inst_dir="$PWD/build/inst-prefix"
+	DESTDIR="$inst_dir" cmake -DCMAKE_INSTALL_PREFIX=/prefix \
+		-P build/cmake_install.cmake > /dev/null
+	[ -f "$inst_dir/prefix/bin/libdeflate-gzip" ] || fail "gzip wasn't installed"
+	[ -f "$inst_dir/prefix/bin/libdeflate-gunzip" ] || fail "gunzip wasn't installed"
 }
 TEST_FUNCS+=(install_test)
 
@@ -370,6 +375,12 @@ freestanding_test()
 		echo 1>&2 "Freestanding lib links to external libraries!:"
 		ldd $SHLIB
 		return 1
+	fi
+
+	CFLAGS="$CFLAGS -DLIBDEFLATE_NO_LIBC_FALLBACKS" \
+		build_and_run_tests --quick -DLIBDEFLATE_FREESTANDING=1
+	if nm $SHLIB build/libdeflate.a | grep -E ' [TtW] _?(memset|memcpy|memmove|memcmp)$'; then
+		fail "Freestanding library defines libc functions despite LIBDEFLATE_NO_LIBC_FALLBACKS"
 	fi
 }
 TEST_FUNCS+=(freestanding_test)

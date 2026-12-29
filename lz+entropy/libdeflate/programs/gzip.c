@@ -150,8 +150,8 @@ static int
 do_compress(struct libdeflate_compressor *compressor,
 	    struct file_stream *in, struct file_stream *out)
 {
-	const void *uncompressed_data = in->mmap_mem;
-	size_t uncompressed_size = in->mmap_size;
+	const void *uncompressed_data = in->contents;
+	size_t uncompressed_size = in->contents_size;
 	void *compressed_data;
 	size_t actual_compressed_size;
 	size_t max_compressed_size;
@@ -189,8 +189,8 @@ do_decompress(struct libdeflate_decompressor *decompressor,
 	      struct file_stream *in, struct file_stream *out,
 	      const struct options *options)
 {
-	const u8 *compressed_data = in->mmap_mem;
-	size_t compressed_size = in->mmap_size;
+	const u8 *compressed_data = in->contents;
+	size_t compressed_size = in->contents_size;
 	void *uncompressed_data = NULL;
 	size_t uncompressed_size;
 	size_t max_uncompressed_size;
@@ -228,15 +228,14 @@ do_decompress(struct libdeflate_decompressor *decompressor,
 	 * from each 2 bits generating a 258-byte match.  This is a hard upper
 	 * bound; the real upper bound is slightly smaller due to overhead.)
 	 */
-	if (compressed_size <= SIZE_MAX / 1032)
+	if (compressed_size <= PTRDIFF_MAX / 1032)
 		max_uncompressed_size = compressed_size * 1032;
 	else
-		max_uncompressed_size = SIZE_MAX;
+		max_uncompressed_size = PTRDIFF_MAX;
+	uncompressed_size = MIN(uncompressed_size, max_uncompressed_size);
 
 	do {
 		if (uncompressed_data == NULL) {
-			uncompressed_size = MIN(uncompressed_size,
-						max_uncompressed_size);
 			uncompressed_data = xmalloc(uncompressed_size);
 			if (uncompressed_data == NULL) {
 				msg("%"TS": file is probably too large to be "
@@ -256,17 +255,16 @@ do_decompress(struct libdeflate_decompressor *decompressor,
 
 		if (result == LIBDEFLATE_INSUFFICIENT_SPACE) {
 			if (uncompressed_size >= max_uncompressed_size) {
-				msg("Bug in libdeflate_gzip_decompress_ex(): data expanded too much!");
+				if (max_uncompressed_size == PTRDIFF_MAX)
+					msg("%"TS": file corrupt or too large to be "
+					    "processed by this program", in->name);
+				else
+					msg("Bug in libdeflate_gzip_decompress_ex(): data expanded too much!");
 				ret = -1;
 				goto out;
 			}
-			if (uncompressed_size * 2 <= uncompressed_size) {
-				msg("%"TS": file corrupt or too large to be "
-				    "processed by this program", in->name);
-				ret = -1;
-				goto out;
-			}
-			uncompressed_size *= 2;
+			uncompressed_size = MIN(uncompressed_size * 2,
+						max_uncompressed_size);
 			free(uncompressed_data);
 			uncompressed_data = NULL;
 			continue;
@@ -330,7 +328,7 @@ static void
 restore_mode(struct file_stream *out, const stat_t *stbuf)
 {
 #ifndef _WIN32
-	if (fchmod(out->fd, stbuf->st_mode) != 0)
+	if (fchmod(out->fd, stbuf->st_mode & 0777) != 0)
 		msg_errno("%"TS": unable to preserve mode", out->name);
 #endif
 }
@@ -374,8 +372,8 @@ static void
 restore_metadata(struct file_stream *out, const tchar *newpath,
 		 const stat_t *stbuf)
 {
-	restore_mode(out, stbuf);
 	restore_owner_and_group(out, stbuf);
+	restore_mode(out, stbuf);
 	restore_timestamps(out, newpath, stbuf);
 }
 
@@ -444,12 +442,11 @@ decompress_file(struct libdeflate_decompressor *decompressor, const tchar *path,
 	if (ret != 0)
 		goto out_close_in;
 
-	ret = xopen_for_write(newpath, options->force, &out);
+	ret = xopen_for_write(newpath, options->force, oldpath != NULL, &out);
 	if (ret != 0)
 		goto out_close_in;
 
-	/* TODO: need a streaming-friendly solution */
-	ret = map_file_contents(&in, stbuf.st_size);
+	ret = read_file_contents(&in, stbuf.st_size);
 	if (ret != 0)
 		goto out_close_out;
 
@@ -509,7 +506,7 @@ compress_file(struct libdeflate_compressor *compressor, const tchar *path,
 	if (ret != 0)
 		goto out_close_in;
 
-	ret = xopen_for_write(newpath, options->force, &out);
+	ret = xopen_for_write(newpath, options->force, path != NULL, &out);
 	if (ret != 0)
 		goto out_close_in;
 
@@ -520,8 +517,7 @@ compress_file(struct libdeflate_compressor *compressor, const tchar *path,
 		goto out_close_out;
 	}
 
-	/* TODO: need a streaming-friendly solution */
-	ret = map_file_contents(&in, stbuf.st_size);
+	ret = read_file_contents(&in, stbuf.st_size);
 	if (ret != 0)
 		goto out_close_out;
 

@@ -117,16 +117,13 @@ jobs:
     - uses: actions/checkout@v6
     - uses: microsoft/setup-msbuild@v3
     - run: vcpkg install zlib:${{matrix.vcpkg}}
-    - run: >
-        echo C:\vcpkg\installed\${{matrix.vcpkg}}\bin
-        | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
     # Note: as per the CMake documentation, DESTDIR is unsupported on Windows.
     - run: >
         cmake -B build -G "${{matrix.gen}}" -T ${{matrix.toolset}}
         -A ${{matrix.vs}} -DLIBDEFLATE_BUILD_TESTS=1
         -DCMAKE_C_FLAGS="/W4 /WX /DLIBDEFLATE_ENABLE_ASSERTIONS"
-        -DZLIB_LIBRARY=C:\vcpkg\installed\${{matrix.vcpkg}}\lib\z.lib
-        -DZLIB_INCLUDE_DIR=C:\vcpkg\installed\${{matrix.vcpkg}}\include
+        -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake"
+        -DVCPKG_TARGET_TRIPLET=${{matrix.vcpkg}}
         -DCMAKE_INSTALL_PREFIX=build\install
     - run: cmake --build build --verbose --config Debug
     - run: cmake --install build --verbose --config Debug
@@ -224,7 +221,7 @@ jobs:
         DESTDIR=build/install cmake --install build --verbose
 
   cpu-features-regression-tests:
-    name: Test building adler32.c and crc32.c with various flags
+    name: Test building library files with various ARM flags
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v6
@@ -235,7 +232,8 @@ jobs:
     - name: Compile tests
       run: |
         cflags="-O0 -Wall -Werror"
-        for file in lib/adler32.c lib/crc32.c; do
+        for file in lib/adler32.c lib/crc32.c lib/deflate_compress.c \
+                    lib/deflate_decompress.c; do
           echo "arm32, default options, file=$file"
           arm-linux-gnueabihf-gcc -c $cflags $file
           for arch in armv4 armv4t armv5t armv5te armv5tej armv6 armv6j armv6k \
@@ -247,8 +245,12 @@ jobs:
             echo "arm32, -march=$arch, file=$file"
             arm-linux-gnueabihf-gcc -c -march=$arch -mfpu=vfp $cflags $file
           done
-          echo "arm64, -mcpu=emag"
+          echo "arm64, -mcpu=emag, file=$file"
           aarch64-linux-gnu-gcc -c -mcpu=emag $cflags $file
+          echo "arm64, -march=armv8-a+nosimd, file=$file"
+          aarch64-linux-gnu-gcc -c -march=armv8-a+nosimd $cflags $file
+          echo "arm64, -march=armv8-a+nofp+nosimd, file=$file"
+          aarch64-linux-gnu-gcc -c -march=armv8-a+nofp+nosimd $cflags $file
         done
 
   fuzz-with-libFuzzer:
@@ -274,8 +276,20 @@ jobs:
           sanitizer: --ubsan
         - target: zlib_decompress
           sanitizer:
+        - target: zlib_decompress
+          sanitizer: --asan
+        - target: zlib_decompress
+          sanitizer: --msan
+        - target: zlib_decompress
+          sanitizer: --ubsan
         - target: gzip_decompress
           sanitizer:
+        - target: gzip_decompress
+          sanitizer: --asan
+        - target: gzip_decompress
+          sanitizer: --msan
+        - target: gzip_decompress
+          sanitizer: --ubsan
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v6

@@ -13,7 +13,6 @@ endif()
 check_symbol_exists(clock_gettime "time.h" HAVE_CLOCK_GETTIME)
 check_symbol_exists(futimens "fcntl.h;sys/stat.h" HAVE_FUTIMENS)
 check_symbol_exists(posix_fadvise "fcntl.h" HAVE_POSIX_FADVISE)
-check_symbol_exists(posix_madvise "sys/mman.h" HAVE_POSIX_MADVISE)
 check_c_source_compiles("#include <sys/types.h>
                          #include <sys/stat.h>
                          int main() { struct stat st; (void)st.st_atim; }"
@@ -52,12 +51,16 @@ if(LIBDEFLATE_BUILD_GZIP)
         # Fall back to a copy if hard links are unsupported.
         #
         # Note: on Windows, prepending DESTDIR like this doesn't work correctly
-        # when ${CMAKE_INSTALL_FULL_BINDIR} includes a drive letter.  But that
+        # when the install destination includes a drive letter.  But that
         # is fine since DESTDIR is unsupported on Windows anyway, according to
         # the CMake documentation.
         if(LIBDEFLATE_INSTALL)
-            set(GZIP "${CMAKE_INSTALL_FULL_BINDIR}/libdeflate-gzip${CMAKE_EXECUTABLE_SUFFIX}")
-            set(GUNZIP "${CMAKE_INSTALL_FULL_BINDIR}/libdeflate-gunzip${CMAKE_EXECUTABLE_SUFFIX}")
+            set(BINDIR "${CMAKE_INSTALL_BINDIR}")
+            if(NOT IS_ABSOLUTE "${BINDIR}")
+                set(BINDIR "\${CMAKE_INSTALL_PREFIX}/${BINDIR}")
+            endif()
+            set(GZIP "${BINDIR}/libdeflate-gzip${CMAKE_EXECUTABLE_SUFFIX}")
+            set(GUNZIP "${BINDIR}/libdeflate-gunzip${CMAKE_EXECUTABLE_SUFFIX}")
             install(CODE "message(\"-- Installing: \$ENV{DESTDIR}${GUNZIP}\")")
             install(CODE "file(CREATE_LINK \"\$ENV{DESTDIR}${GZIP}\"
                                \"\$ENV{DESTDIR}${GUNZIP}\" COPY_ON_ERROR)")
@@ -96,10 +99,12 @@ if(LIBDEFLATE_BUILD_TESTS)
     set(UNIT_TEST_PROGS
         test_checksums
         test_custom_malloc
+        test_fastloop
         test_incomplete_codes
         test_invalid_streams
         test_litrunlen_overflow
         test_overread
+        test_size_edge_cases
         test_slow_decompression
         test_trailing_bytes
     )

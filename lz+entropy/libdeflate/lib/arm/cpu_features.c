@@ -45,7 +45,7 @@
 #ifdef __linux__
 /*
  * On Linux, arm32 and arm64 CPU features can be detected by reading the
- * AT_HWCAP and AT_HWCAP2 values from /proc/self/auxv.
+ * AT_HWCAP value from /proc/self/auxv.
  *
  * Ideally we'd use the C library function getauxval(), but it's not guaranteed
  * to be available: it was only added to glibc in 2.16, and in Android it was
@@ -59,9 +59,8 @@
 #include <unistd.h>
 
 #define AT_HWCAP	16
-#define AT_HWCAP2	26
 
-static void scan_auxv(unsigned long *hwcap, unsigned long *hwcap2)
+static void scan_auxv(unsigned long *hwcap)
 {
 	int fd;
 	unsigned long auxbuf[32];
@@ -89,10 +88,10 @@ static void scan_auxv(unsigned long *hwcap, unsigned long *hwcap2)
 			unsigned long type = auxbuf[i];
 			unsigned long value = auxbuf[i + 1];
 
-			if (type == AT_HWCAP)
+			if (type == AT_HWCAP) {
 				*hwcap = value;
-			else if (type == AT_HWCAP2)
-				*hwcap2 = value;
+				goto out;
+			}
 			i += 2;
 			filled -= 2 * sizeof(long);
 		} while (filled >= 2 * sizeof(long));
@@ -107,9 +106,8 @@ static u32 query_arm_cpu_features(void)
 {
 	u32 features = 0;
 	unsigned long hwcap = 0;
-	unsigned long hwcap2 = 0;
 
-	scan_auxv(&hwcap, &hwcap2);
+	scan_auxv(&hwcap);
 
 #ifdef ARCH_ARM32
 	STATIC_ASSERT(sizeof(long) == 4);
@@ -259,6 +257,8 @@ static const struct cpu_feature arm_cpu_feature_table[] = {
  * via MIDR_EL1 on Linux.  Elsewhere we leave this unset, and the dispatcher
  * picks the crc32-instruction path which is the right default for most
  * other modern ARM CPUs.
+ *
+ * HAVE_PREFER_PMULL() in cpu_features.h must be kept in sync with this.
  */
 static bool arm_cpu_prefers_pmull(void)
 {
@@ -274,7 +274,7 @@ static bool arm_cpu_prefers_pmull(void)
 	return false;
 }
 
-volatile u32 libdeflate_arm_cpu_features = 0;
+LIBDEFLATE_ATOMIC(u32) libdeflate_arm_cpu_features = 0;
 
 void libdeflate_init_arm_cpu_features(void)
 {
@@ -286,7 +286,8 @@ void libdeflate_init_arm_cpu_features(void)
 	disable_cpu_features_for_testing(&features, arm_cpu_feature_table,
 					 ARRAY_LEN(arm_cpu_feature_table));
 
-	libdeflate_arm_cpu_features = features | ARM_CPU_FEATURES_KNOWN;
+	LIBDEFLATE_ATOMIC_STORE_RELAXED(&libdeflate_arm_cpu_features,
+					features | ARM_CPU_FEATURES_KNOWN);
 }
 
 #endif /* ARM_CPU_FEATURES_KNOWN */

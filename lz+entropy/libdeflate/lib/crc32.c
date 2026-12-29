@@ -176,14 +176,12 @@
 static u32 MAYBE_UNUSED
 crc32_slice8(u32 crc, const u8 *p, size_t len)
 {
-	const u8 * const end = p + len;
-	const u8 *end64;
+	while (len && ((uintptr_t)p & 7)) {
+		crc = (crc >> 8) ^ crc32_slice8_table[(u8)crc ^ *p++];
+		len--;
+	}
 
-	for (; ((uintptr_t)p & 7) && p != end; p++)
-		crc = (crc >> 8) ^ crc32_slice8_table[(u8)crc ^ *p];
-
-	end64 = p + ((end - p) & ~7);
-	for (; p != end64; p += 8) {
+	while (len >= 8) {
 		u32 v1 = le32_bswap(*(const u32 *)(p + 0));
 		u32 v2 = le32_bswap(*(const u32 *)(p + 4));
 
@@ -195,10 +193,14 @@ crc32_slice8(u32 crc, const u8 *p, size_t len)
 		      crc32_slice8_table[0x200 + (u8)(v2 >> 8)] ^
 		      crc32_slice8_table[0x100 + (u8)(v2 >> 16)] ^
 		      crc32_slice8_table[0x000 + (u8)(v2 >> 24)];
+		p += 8;
+		len -= 8;
 	}
 
-	for (; p != end; p++)
-		crc = (crc >> 8) ^ crc32_slice8_table[(u8)crc ^ *p];
+	while (len) {
+		crc = (crc >> 8) ^ crc32_slice8_table[(u8)crc ^ *p++];
+		len--;
+	}
 
 	return crc;
 }
@@ -209,14 +211,7 @@ crc32_slice8(u32 crc, const u8 *p, size_t len)
  * of unaligned data at the beginning and/or end of the buffer.
  */
 static forceinline u32 MAYBE_UNUSED
-crc32_slice1(u32 crc, const u8 *p, size_t len)
-{
-	size_t i;
-
-	for (i = 0; i < len; i++)
-		crc = (crc >> 8) ^ crc32_slice1_table[(u8)crc ^ p[i]];
-	return crc;
-}
+crc32_slice1(u32 crc, const u8 *p, size_t len);
 
 /* Include architecture-specific implementation(s) if available. */
 #undef DEFAULT_IMPL
@@ -230,12 +225,23 @@ typedef u32 (*crc32_func_t)(u32 crc, const u8 *p, size_t len);
 
 #ifndef DEFAULT_IMPL
 #  define DEFAULT_IMPL crc32_slice8
+#  define crc32_slice1_table crc32_slice8_table /* same first 256 entries */
 #endif
+
+static forceinline u32
+crc32_slice1(u32 crc, const u8 *p, size_t len)
+{
+	size_t i;
+
+	for (i = 0; i < len; i++)
+		crc = (crc >> 8) ^ crc32_slice1_table[(u8)crc ^ p[i]];
+	return crc;
+}
 
 #ifdef arch_select_crc32_func
 static u32 dispatch_crc32(u32 crc, const u8 *p, size_t len);
 
-static volatile crc32_func_t crc32_impl = dispatch_crc32;
+static LIBDEFLATE_ATOMIC(crc32_func_t) crc32_func = dispatch_crc32;
 
 /* Choose the best implementation at runtime. */
 static u32 dispatch_crc32(u32 crc, const u8 *p, size_t len)
@@ -245,12 +251,13 @@ static u32 dispatch_crc32(u32 crc, const u8 *p, size_t len)
 	if (f == NULL)
 		f = DEFAULT_IMPL;
 
-	crc32_impl = f;
+	LIBDEFLATE_ATOMIC_STORE_RELAXED(&crc32_func, f);
 	return f(crc, p, len);
 }
+#  define crc32_impl LIBDEFLATE_ATOMIC_LOAD_RELAXED(&crc32_func)
 #else
 /* The best implementation is statically known, so call it directly. */
-#define crc32_impl DEFAULT_IMPL
+#  define crc32_impl DEFAULT_IMPL
 #endif
 
 LIBDEFLATEAPI u32
