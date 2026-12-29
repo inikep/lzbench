@@ -394,6 +394,35 @@ pub(crate) mod advanced_tests {
         }
     }
 
+    /// Dense text around long distance matches: the `fast` finder runs once
+    /// per segment between them, and a segment after the first must not
+    /// replace what the earlier ones stored (GHSA-5p53-vq4f-66pr).
+    #[test]
+    fn dense_blocks_cut_by_long_distance_matches_match_the_reference() {
+        let text = corpus::text(400_000, 43);
+        let input = [&text[..], &text[70_000..150_000], &text[..200_000]].concat();
+        let mut engine = Engine::new();
+        for (level, strategy) in [
+            (-5, None),
+            (-1, None),
+            (1, None),
+            (2, None),
+            (3, Some(Strategy::Fast)),
+            (3, None),
+        ] {
+            let mut requested = RequestedParams {
+                compression_level: level,
+                ..RequestedParams::default()
+            };
+            requested.cparams.strategy = strategy;
+            requested.ldm.enable = ParamSwitch::Enable;
+            let expected =
+                zstd_ffi::oracle::compress2(&input, &oracle_params(&requested)).expect("oracle");
+            let ours = compress_once(&mut engine, &requested, &input, 0).expect("compresses");
+            assert!(ours == expected, "level {level}, {strategy:?}");
+        }
+    }
+
     /// A number from a build-time variable, or `default` when it is unset
     /// or not a number.
     fn env_number(value: Option<&str>, default: u64) -> u64 {

@@ -493,6 +493,9 @@ pub(crate) struct SeqStore {
     /// The current block's sequence and literal counts in [`Self::full`],
     /// when it was promoted.
     full_counts: Option<(usize, usize)>,
+    /// Whether several writers fill the current block in turn, which keeps
+    /// it in the vectors; see [`Self::keep_in_vectors`].
+    segmented: bool,
     /// Per-sequence codes, filled by [`SeqStore::fill_codes`]; only the
     /// first [`Self::nb_seq`] entries belong to the current block.
     pub(crate) codes: alloc::vec::Vec<SeqCodes>,
@@ -560,6 +563,23 @@ impl SeqStore {
         self.full.is_some()
     }
 
+    /// Keeps the current block in the vectors until [`Self::reset`].
+    ///
+    /// A full-block cursor takes over the whole rest of its block: entries
+    /// stored after it, by [`Self::store_seq`] or by a second cursor, would
+    /// not follow its own. Long distance matching stores its matches
+    /// between several runs of the finder, so it calls this first.
+    pub(crate) const fn keep_in_vectors(&mut self) {
+        self.segmented = true;
+    }
+
+    /// Whether the finder may move the current block to a full-block
+    /// cursor.
+    #[inline(always)]
+    pub(crate) const fn may_use_cursor(&self) -> bool {
+        !self.segmented
+    }
+
     /// Whether the current block's entries are in the full-block
     /// destinations.
     #[cfg(test)]
@@ -569,7 +589,9 @@ impl SeqStore {
 
     /// Runs a full-block finder over the kept full-block destinations,
     /// allocated and zeroed on the first promotion, after the entries the
-    /// vectors already hold; the block's entries then stay there.
+    /// vectors already hold; the block's entries then stay there. At most one
+    /// run per block, and nothing but the trailing literals may follow it
+    /// ([`Self::keep_in_vectors`]).
     #[inline(always)]
     pub(crate) fn with_full_block_cursor<R>(
         &mut self,
@@ -622,6 +644,7 @@ impl SeqStore {
         self.sequences.clear();
         self.literals.clear();
         self.full_counts = None;
+        self.segmented = false;
         self.long_length = LongLength::None;
     }
 

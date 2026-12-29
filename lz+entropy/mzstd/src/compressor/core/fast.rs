@@ -327,8 +327,10 @@ fn compress_scan_adaptive<
     let block_len = scan.src.len() - scan.start;
     // The cursor's destinations hold any block of a store sized for full
     // blocks: at most `FULL_BLOCK_LITERALS` literals and, with matches of
-    // four bytes or more, `FULL_BLOCK_SEQUENCES` sequences.
-    let fits = block_len <= FULL_BLOCK_LITERALS
+    // four bytes or more, `FULL_BLOCK_SEQUENCES` sequences. A block that
+    // long distance matches cut into several runs stays in the vectors.
+    let fits = store.may_use_cursor()
+        && block_len <= FULL_BLOCK_LITERALS
         && store.max_nb_seq == FULL_BLOCK_SEQUENCES
         && store.max_nb_lit >= FULL_BLOCK_LITERALS;
     // Once an earlier block allocated and zeroed the full-block
@@ -1747,6 +1749,27 @@ pub(crate) mod tests {
                 assert!(!wide.on_cursor(), "{backend}");
                 assert_eq!(actual, expected, "{backend}");
                 assert_eq!(wide.sequences(), reference.sequences(), "{backend}");
+
+                // Neither a dense full block nor kept destinations move a
+                // block with several writers to the cursor.
+                for start in [&empty, &kept] {
+                    let mut segmented = start.clone();
+                    segmented.reset();
+                    segmented.keep_in_vectors();
+                    let mut segmented_table = table.clone();
+                    let actual = fearless_simd::dispatch!(backend.0, simd =>
+                        compress_scan_adaptive::<_, 5, IN_PREFIX, 13, false, 0>(
+                            simd, &mut segmented_table, &mut segmented, &scan, ip,
+                            [0, 0],
+                        )
+                    );
+                    assert!(!segmented.on_cursor(), "{backend}");
+                    assert_eq!(actual, expected, "{backend}");
+                    assert_eq!(segmented.sequences(), reference.sequences(), "{backend}");
+                    assert_eq!(segmented.literals(), reference.literals(), "{backend}");
+                    segmented.reset();
+                    assert!(segmented.may_use_cursor(), "{backend}");
+                }
             }
         }
 

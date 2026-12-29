@@ -563,6 +563,8 @@ pub(crate) fn block_compress(
         return last_ll_size;
     }
 
+    // The finder runs once per segment and the long matches go in between.
+    seq_store.keep_in_vectors();
     let prefix = block.window.prefix;
     let mut ip = block.start;
     while store.pos < store.size() && ip < block.end {

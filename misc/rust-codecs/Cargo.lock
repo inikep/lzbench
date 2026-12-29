@@ -115,7 +115,7 @@ dependencies = [
 
 [[package]]
 name = "mzstd"
-version = "0.2.19"
+version = "0.2.20"
 dependencies = [
  "borrowed-buf",
  "branches",
@@ -126,7 +126,7 @@ dependencies = [
 
 [[package]]
 name = "mzstd-ffi"
-version = "0.2.19"
+version = "0.2.20"
 dependencies = [
  "mzstd",
  "thiserror",

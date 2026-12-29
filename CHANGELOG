@@ -18,6 +18,8 @@ v2.x.y (work-in-progress)
 - updated lz4 to 1.12.0; lz4hc and lz4frame compress 4-7% faster at levels 4, 9 and 12, and the output of levels 9-10 changes slightly
 - updated lzma and ppmd8 to 26.06 (7-Zip); no LZMA or PPMd source changed, compressed sizes are unchanged
 - updated memlz to 0.7 beta (2026-10-31); decompression is 8% faster and compressed sizes change; the local MinGW patch is no longer needed
+- updated mzstd to 0.2.20; fixes corrupt frames with long distance matching and the fast strategy
+  (GHSA-5p53-vq4f-66pr), a combination lzbench does not use; compressed sizes and speed are unchanged
 - updated tamp to 2.6.0; decompression is 12-28% faster, compressed sizes are unchanged
 - updated xz to 5.8.5; fixes a data corruption bug in the LZMA2 encoder (GHSA-vhhh-g38j-pr8q) and defects in the
   multithreaded encoder and decoder; compression at levels 3-9 is 3-19% faster, compressed sizes are unchanged
