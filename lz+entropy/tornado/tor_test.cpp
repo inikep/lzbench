@@ -65,7 +65,7 @@ int ReadWriteCallback (const char *what, void *buf, int size, void *r_)
 	  return FREEARC_OK;
 
   } else if (strequ(what,"read")) {
-    if (r.inpos + size > r.inlen)
+    if ((uint32_t)size > r.inlen - r.inpos) // "r.inpos + size" could wrap around
 		size = r.inlen - r.inpos;
 
 	memcpy(buf, r.inbuf+r.inpos, size);
@@ -74,7 +74,7 @@ int ReadWriteCallback (const char *what, void *buf, int size, void *r_)
 
   } else if (strequ(what,"write") || strequ(what,"quasiwrite")) {
     if (strequ(what,"write")) {
-        if (r.outpos + size > r.outlen) {
+        if ((uint32_t)size > r.outlen - r.outpos) { // "r.outpos + size" could wrap around
             r.overflow = 1;
             return 0;
         }
