@@ -275,7 +275,7 @@ static const compressor_desc_t comp_desc[] =
     { "mbrotli",    "mbrotli 0.5.23",          "LZ77 + Huffman",              0,  11,    0,  BENCH_POOL_MT, lzbench_mbrotli_compress,    lzbench_mbrotli_decompress,    NULL,                    NULL },
     { "mbrotli22",  "mbrotli 0.5.23 -d22",     "LZ77 + Huffman",              0,  11,   22,  BENCH_POOL_MT, lzbench_mbrotli_compress,    lzbench_mbrotli_decompress,    NULL,                    NULL },
     { "mbrotli24",  "mbrotli 0.5.23 -d24",     "LZ77 + Huffman",              0,  11,   24,  BENCH_POOL_MT, lzbench_mbrotli_compress,    lzbench_mbrotli_decompress,    NULL,                    NULL },
-    { "memlz",      "memlz 0.5 beta",          "LZP",                         0,   0,    0,  BENCH_POOL_MT, lzbench_memlz_compress,      lzbench_memlz_decompress,      lzbench_memlz_init,      lzbench_memlz_deinit },
+    { "memlz",      "memlz 0.7 beta",          "LZP",                         0,   0,    0,  BENCH_POOL_MT, lzbench_memlz_compress,      lzbench_memlz_decompress,      lzbench_memlz_init,      lzbench_memlz_deinit },
     { "misa77",     "misa77 0.9.0",            "LZ77",                        1,   6,    0,  BENCH_POOL_MT, lzbench_misa77_compress,     lzbench_misa77_decompress,     NULL,                    NULL },
     { "misa77ec",   "misa77ec 0.9.0",          "LZ77 + Huffman",             11,  13,    0,  BENCH_POOL_MT, lzbench_misa77_compress,     lzbench_misa77_decompress,     NULL,                    NULL },
     { "mzstd",      "mzstd 0.2.19",            "LZ77 + FSE/Huffman",          1,  22,    0,  BENCH_POOL_MT, lzbench_mzstd_compress,      lzbench_mzstd_decompress,      NULL,                    NULL },

@@ -1,6 +1,7 @@
 v2.x.y (work-in-progress)
 - updated AOCL-Compression to 6.0.1
 - updated lz4 to 1.12.0; lz4hc and lz4frame compress 4-7% faster at levels 4, 9 and 12, and the output of levels 9-10 changes slightly
+- updated memlz to 0.7 beta (2026-10-31); decompression is 8% faster and compressed sizes change; the local MinGW patch is no longer needed
 - updated tamp to 2.6.0; decompression is 12-28% faster, compressed sizes are unchanged
 - improvement: tamp is built with its match index on 64-bit x86 and ARM: the same output, compression is
   1.3 to 5 times faster

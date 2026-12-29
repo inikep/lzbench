@@ -2,7 +2,7 @@
 
 // SPDX-License-Identifier: MIT
 //
-// memlz 0.5 beta - extremely fast header-only compression library for C and C++ on x64/x86
+// memlz 0.7 beta - extremely fast header-only compression library for C and C++ on x64/x86
 //
 // Copyright 2025 - 2026, Lasse Mikkel Reinhold
 //
@@ -17,6 +17,8 @@
 #include <string.h>
 #include <assert.h>
 #include <stdlib.h> 
+#include <stdbool.h>
+
 #ifndef __cplusplus
 #include <stdalign.h>
 #endif
@@ -80,6 +82,8 @@ extern "C" {
 
 #if defined(__x86_64__) || defined(_M_X64)
 #define MEMLZ_SSE
+#elif (defined(__aarch64__) && defined(__ARM_NEON)) || defined(_M_ARM64)
+#define MEMLZ_NEON
 #endif
 
 #ifdef MEMLZ_TEST
@@ -99,15 +103,17 @@ extern "C" {
 
 #ifdef MEMLZ_SSE
 #include <smmintrin.h>
+#elif defined(MEMLZ_NEON)
+#include <arm_neon.h>
 #endif
 
 #ifdef __cplusplus
-#define MEMLZ_ALIGN_16 alignas(16)
+#define MEMLZ_ALIGN_64 alignas(64)
 #else
-#define MEMLZ_ALIGN_16 _Alignas(16)
+#define MEMLZ_ALIGN_64 _Alignas(64)
 #endif
 
-#ifndef _MSC_VER
+#if defined(__GNUC__) || defined(__clang__)
 #ifdef MEMLZ_SSE
 #define MEMLZ_SSE42 __attribute__((target("sse4.2")))
 #else
@@ -119,21 +125,22 @@ extern "C" {
 #define MEMLZ_UNUSED
 #endif
 
-#define MEMLZ_INCOMPRESSIBLE_TRIGGER (4)
-#define MEMLZ_INCOMPRESSIBLE_ADVANCE (16 * MEMLZ_INCOMPRESSIBLE_TRIGGER)
 #define MEMLZ_PROBELEN (2 * 1024)
 #define MEMLZ_BLOCKLEN (128 * 1024)
+#define MEMLZ_FACTOR (0.95)
 #define MEMLZ_RLE 'D'
 #define MEMLZ_MIN_RLE (4 * sizeof(uint64_t))
 #define MEMLZ_RESTRICT __restrict
 #define MEMLZ_UNROLL4(op) op; op; op; op
 #define MEMLZ_UNROLL16(op) op; op; op; op; op; op; op; op; op; op; op; op; op; op; op; op;
+#define MEMLZ_UNROLL64(op) MEMLZ_UNROLL16(MEMLZ_UNROLL4(op));
 #define MEMLZ_NORMAL_4 'A'
 #define MEMLZ_NORMAL_8 'B'
 #define MEMLZ_UNCOMPRESSED 'C'
 #define MEMLZ_MIN(X, Y) ((X) < (Y) ? (X) : (Y))
-
-static const size_t memlz_fields = 2;
+#define MEMLZ_WORDS (64)
+#define MEMLZ_FIELDS 2
+#define MEMLZ_MIN_ADVANCE (64 * 4) // bits in flag * payload per bit
 
 static inline uint16_t memlz_r16(const void* p) { uint16_t v; memcpy(&v, p, 2); return v; }
 static inline uint32_t memlz_r32(const void* p) { uint32_t v; memcpy(&v, p, 4); return v; }
@@ -172,12 +179,12 @@ static void memlz_write(void* dst, uint64_t value, size_t bytes) {
         *d = (uint8_t)value;
     }
     else if (bytes == 3) {
-        assert(value <= 0xffff); // Rettet fra < til <= da 0xffff præcis kan være i 16-bit
+        assert(value <= 0xffff);
         *d = 0x40;
         memlz_w16(d + 1, (uint16_t)value);
     }
     else if (bytes == 5) {
-        assert(value <= 0xffffffff); // Rettet fra < til <= da 0xffffffff præcis kan være i 32-bit
+        assert(value <= 0xffffffff);
         *d = 0x80;
         memlz_w32(d + 1, (uint32_t)value);
     }
@@ -203,11 +210,12 @@ typedef struct memlz_state {
     uint32_t hash32[1 << 16];
     uint64_t total_input;
     uint64_t total_output;
-    size_t mod;
+    size_t probe;
     size_t wordlen;
-    size_t cs4;
-    size_t cs8;
+    size_t cs_start;
+    size_t cs_size;
     size_t incompressible;
+    size_t old_wordlen;
     char reset;
 } memlz_state;
 
@@ -224,11 +232,11 @@ void memlz_reset(memlz_state* c) {
     memset(c->hash64, 0, sizeof(c->hash64));
     c->total_input = 0;
     c->total_output = 0;
-    c->mod = 0;
+    c->probe = 0;
     c->wordlen = 8;
-    c->cs4 = 0;
-    c->cs8 = 0;
-    c->incompressible = 0;
+    c->cs_start = 0;
+    c->cs_size = 0;
+    c->incompressible = 64;
     c->reset = 'Y';
 }
 
@@ -240,10 +248,75 @@ static uint16_t memlz_hash64(uint64_t v) {
     return (uint16_t)(((v * 11400714819323198485ull) >> 48));
 }
 
+#if (defined(__x86_64__) || defined(__i386__)) && (defined(__GNUC__) || defined(__clang__))
+
+static inline uint32_t memlz_cmov32(int cond, uint32_t then_val, uint32_t else_val) {
+    uint32_t res;
+    __asm__(
+        "testl %1, %1\n\t"
+        "cmovnzl %2, %0"
+        : "=r" (res)
+        : "r" (cond),
+        "r" (then_val),
+        "0" (else_val)
+        : "cc"
+    );
+    return res;
+}
+
+static inline uint64_t memlz_cmov64(int cond, uint64_t then_val, uint64_t else_val) {
+    uint64_t res;
+    __asm__(
+        "testl %1, %1\n\t"
+        "cmovnzq %2, %0"
+        : "=r" (res)
+        : "r" (cond),
+        "r" (then_val),
+        "0" (else_val)
+        : "cc"
+    );
+    return res;
+}
+
+#else
+
+inline uint32_t memlz_cmov32(bool cond, uint32_t then_val, uint32_t else_val) {
+    return cond ? then_val : else_val;
+}
+
+inline uint64_t memlz_cmov64(bool cond, uint64_t then_val, uint64_t else_val) {
+    return cond ? then_val : else_val;
+}
+
+#endif
 
 #ifdef MEMLZ_SSE
 
-MEMLZ_ALIGN_16 static const uint8_t memlz_shuf32[16][16] = {
+static const uint16_t memlz_lenadv64qq[16] = {
+    0x2010, 0x1A0A, 0x1A0A, 0x1404, 0x1A10, 0x140A, 0x140A, 0x0E04, 0x1A10, 0x140A, 0x140A, 0x0E04, 0x1410, 0x0E0A, 0x0E0A, 0x0804,
+};
+
+MEMLZ_ALIGN_64 static const uint8_t memlz_shuf64x2[16][32] = {
+    {0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0a,0x0b,0x0c,0x0d,0x0e,0x0f,0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0a,0x0b,0x0c,0x0d,0x0e,0x0f},
+    {0x00,0x01,0x08,0x09,0x0a,0x0b,0x0c,0x0d,0x0e,0x0f,0x80,0x80,0x80,0x80,0x80,0x80,0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0a,0x0b,0x0c,0x0d,0x0e,0x0f},
+    {0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x80,0x80,0x80,0x80,0x80,0x80,0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0a,0x0b,0x0c,0x0d,0x0e,0x0f},
+    {0x00,0x01,0x08,0x09,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0a,0x0b,0x0c,0x0d,0x0e,0x0f},
+    {0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0a,0x0b,0x0c,0x0d,0x0e,0x0f,0x00,0x01,0x08,0x09,0x0a,0x0b,0x0c,0x0d,0x0e,0x0f,0x80,0x80,0x80,0x80,0x80,0x80},
+    {0x00,0x01,0x08,0x09,0x0a,0x0b,0x0c,0x0d,0x0e,0x0f,0x80,0x80,0x80,0x80,0x80,0x80,0x00,0x01,0x08,0x09,0x0a,0x0b,0x0c,0x0d,0x0e,0x0f,0x80,0x80,0x80,0x80,0x80,0x80},
+    {0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x80,0x80,0x80,0x80,0x80,0x80,0x00,0x01,0x08,0x09,0x0a,0x0b,0x0c,0x0d,0x0e,0x0f,0x80,0x80,0x80,0x80,0x80,0x80},
+    {0x00,0x01,0x08,0x09,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x00,0x01,0x08,0x09,0x0a,0x0b,0x0c,0x0d,0x0e,0x0f,0x80,0x80,0x80,0x80,0x80,0x80},
+    {0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0a,0x0b,0x0c,0x0d,0x0e,0x0f,0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x80,0x80,0x80,0x80,0x80,0x80},
+    {0x00,0x01,0x08,0x09,0x0a,0x0b,0x0c,0x0d,0x0e,0x0f,0x80,0x80,0x80,0x80,0x80,0x80,0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x80,0x80,0x80,0x80,0x80,0x80},
+    {0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x80,0x80,0x80,0x80,0x80,0x80,0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x80,0x80,0x80,0x80,0x80,0x80},
+    {0x00,0x01,0x08,0x09,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x80,0x80,0x80,0x80,0x80,0x80},
+    {0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0a,0x0b,0x0c,0x0d,0x0e,0x0f,0x00,0x01,0x08,0x09,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80},
+    {0x00,0x01,0x08,0x09,0x0a,0x0b,0x0c,0x0d,0x0e,0x0f,0x80,0x80,0x80,0x80,0x80,0x80,0x00,0x01,0x08,0x09,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80},
+    {0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x80,0x80,0x80,0x80,0x80,0x80,0x00,0x01,0x08,0x09,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80},
+    {0x00,0x01,0x08,0x09,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x00,0x01,0x08,0x09,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80},
+};
+static const uint8_t memlz_sse_len[16] = { 16, 14, 14, 12, 14, 12, 12, 10, 14, 12, 12, 10, 12, 10, 10, 8 };
+
+MEMLZ_ALIGN_64 static const uint8_t memlz_shuf32[16][16] = {
     {0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f},
     {0x00, 0x01, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x80, 0x80},
     {0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x80, 0x80},
@@ -261,14 +334,9 @@ MEMLZ_ALIGN_16 static const uint8_t memlz_shuf32[16][16] = {
     {0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x08, 0x09, 0x0c, 0x0d, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80},
     {0x00, 0x01, 0x04, 0x05, 0x08, 0x09, 0x0c, 0x0d, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80},
 };
-static const uint8_t memlz_sse_len[16] = { 16, 14, 14, 12, 14, 12, 12, 10, 14, 12, 12, 10, 12, 10, 10, 8 };
 
 MEMLZ_SSE42 static MEMLZ_FORCE_INLINE __m128i memlz_hash32x4_sse4(__m128i v) {
     return _mm_srli_epi32(_mm_mullo_epi32(v, _mm_set1_epi32((int)2654435761u)), 16);
-}
-
-static MEMLZ_FORCE_INLINE uint32_t memlz_idx32(uint32_t v) {
-    return (v * 2654435761u) >> 16;
 }
 
 MEMLZ_SSE42 static MEMLZ_FORCE_INLINE __m128i memlz_gather4_direct(const uint32_t* tbl, uint32_t h0, uint32_t h1, uint32_t h2, uint32_t h3) {
@@ -279,7 +347,7 @@ MEMLZ_SSE42 static MEMLZ_FORCE_INLINE __m128i memlz_gather4_direct(const uint32_
     return t;
 }
 
-MEMLZ_SSE42 static MEMLZ_FORCE_INLINE unsigned memlz_block32x2_sse4(uint32_t* tbl, const uint8_t* src, uint8_t* dst, size_t* adv) {
+MEMLZ_SSE42 static MEMLZ_FORCE_INLINE unsigned memlz_block32x2_sse4(uint32_t* MEMLZ_RESTRICT tbl, const uint8_t* MEMLZ_RESTRICT src, uint8_t* MEMLZ_RESTRICT dst, size_t* MEMLZ_RESTRICT adv) {
     const __m128i va = _mm_loadu_si128((const __m128i*)src);
     const __m128i vb = _mm_loadu_si128((const __m128i*)(src + 16));
 
@@ -291,8 +359,8 @@ MEMLZ_SSE42 static MEMLZ_FORCE_INLINE unsigned memlz_block32x2_sse4(uint32_t* tb
     const uint32_t b0 = memlz_r32(src + 16), b1 = memlz_r32(src + 20);
     const uint32_t b2 = memlz_r32(src + 24), b3 = memlz_r32(src + 28);
 
-    const uint32_t ia0 = memlz_idx32(a0), ia1 = memlz_idx32(a1), ia2 = memlz_idx32(a2), ia3 = memlz_idx32(a3);
-    const uint32_t ib0 = memlz_idx32(b0), ib1 = memlz_idx32(b1), ib2 = memlz_idx32(b2), ib3 = memlz_idx32(b3);
+    const uint32_t ia0 = memlz_hash32(a0), ia1 = memlz_hash32(a1), ia2 = memlz_hash32(a2), ia3 = memlz_hash32(a3);
+    const uint32_t ib0 = memlz_hash32(b0), ib1 = memlz_hash32(b1), ib2 = memlz_hash32(b2), ib3 = memlz_hash32(b3);
 
     const __m128i ta = memlz_gather4_direct(tbl, ia0, ia1, ia2, ia3);
     tbl[ia0] = a0; tbl[ia1] = a1; tbl[ia2] = a2; tbl[ia3] = a3;
@@ -325,34 +393,11 @@ MEMLZ_SSE42 static MEMLZ_FORCE_INLINE unsigned memlz_block32x2_sse4(uint32_t* tb
     memlz_block64_sse4(); \
     memlz_block64_sse4();
 
-MEMLZ_ALIGN_16 static const uint8_t memlz_shuf64x2[16][32] = {
-    {0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0a,0x0b,0x0c,0x0d,0x0e,0x0f,0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0a,0x0b,0x0c,0x0d,0x0e,0x0f},
-    {0x00,0x01,0x08,0x09,0x0a,0x0b,0x0c,0x0d,0x0e,0x0f,0x80,0x80,0x80,0x80,0x80,0x80,0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0a,0x0b,0x0c,0x0d,0x0e,0x0f},
-    {0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x80,0x80,0x80,0x80,0x80,0x80,0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0a,0x0b,0x0c,0x0d,0x0e,0x0f},
-    {0x00,0x01,0x08,0x09,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0a,0x0b,0x0c,0x0d,0x0e,0x0f},
-    {0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0a,0x0b,0x0c,0x0d,0x0e,0x0f,0x00,0x01,0x08,0x09,0x0a,0x0b,0x0c,0x0d,0x0e,0x0f,0x80,0x80,0x80,0x80,0x80,0x80},
-    {0x00,0x01,0x08,0x09,0x0a,0x0b,0x0c,0x0d,0x0e,0x0f,0x80,0x80,0x80,0x80,0x80,0x80,0x00,0x01,0x08,0x09,0x0a,0x0b,0x0c,0x0d,0x0e,0x0f,0x80,0x80,0x80,0x80,0x80,0x80},
-    {0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x80,0x80,0x80,0x80,0x80,0x80,0x00,0x01,0x08,0x09,0x0a,0x0b,0x0c,0x0d,0x0e,0x0f,0x80,0x80,0x80,0x80,0x80,0x80},
-    {0x00,0x01,0x08,0x09,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x00,0x01,0x08,0x09,0x0a,0x0b,0x0c,0x0d,0x0e,0x0f,0x80,0x80,0x80,0x80,0x80,0x80},
-    {0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0a,0x0b,0x0c,0x0d,0x0e,0x0f,0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x80,0x80,0x80,0x80,0x80,0x80},
-    {0x00,0x01,0x08,0x09,0x0a,0x0b,0x0c,0x0d,0x0e,0x0f,0x80,0x80,0x80,0x80,0x80,0x80,0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x80,0x80,0x80,0x80,0x80,0x80},
-    {0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x80,0x80,0x80,0x80,0x80,0x80,0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x80,0x80,0x80,0x80,0x80,0x80},
-    {0x00,0x01,0x08,0x09,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x80,0x80,0x80,0x80,0x80,0x80},
-    {0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0a,0x0b,0x0c,0x0d,0x0e,0x0f,0x00,0x01,0x08,0x09,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80},
-    {0x00,0x01,0x08,0x09,0x0a,0x0b,0x0c,0x0d,0x0e,0x0f,0x80,0x80,0x80,0x80,0x80,0x80,0x00,0x01,0x08,0x09,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80},
-    {0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x80,0x80,0x80,0x80,0x80,0x80,0x00,0x01,0x08,0x09,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80},
-    {0x00,0x01,0x08,0x09,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x00,0x01,0x08,0x09,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80},
-};
-
-static const uint16_t memlz_lenadv64qq[16] = {
-    0x2010, 0x1A0A, 0x1A0A, 0x1404, 0x1A10, 0x140A, 0x140A, 0x0E04, 0x1A10, 0x140A, 0x140A, 0x0E04, 0x1410, 0x0E0A, 0x0E0A, 0x0804,
-};
-
 MEMLZ_SSE42 static MEMLZ_FORCE_INLINE __m128i memlz_load2x64(const uint64_t* a, const uint64_t* b) {
     return _mm_unpacklo_epi64(_mm_loadl_epi64((const __m128i*)a), _mm_loadl_epi64((const __m128i*)b));
 }
 
-MEMLZ_SSE42 static MEMLZ_FORCE_INLINE unsigned memlz_block64_sse8_single(uint64_t* tbl, const uint8_t* src, uint8_t* dst, size_t* adv) {
+MEMLZ_SSE42 static MEMLZ_FORCE_INLINE unsigned memlz_block64_sse8_single(uint64_t* MEMLZ_RESTRICT tbl, const uint8_t* MEMLZ_RESTRICT src, uint8_t* MEMLZ_RESTRICT dst, size_t* MEMLZ_RESTRICT adv) {
     const uint64_t v0 = memlz_r64(src + 0), v1 = memlz_r64(src + 8);
     const uint64_t v2 = memlz_r64(src + 16), v3 = memlz_r64(src + 24);
     const uint32_t h0 = memlz_hash64(v0), h1 = memlz_hash64(v1);
@@ -423,38 +468,39 @@ MEMLZ_SSE42 static MEMLZ_FORCE_INLINE unsigned memlz_block64_sse8_single(uint64_
             src += 4 * sizeof(uint##typ##_t);}
 
 
-MEMLZ_SSE42 size_t memlz_stream_compress(void* MEMLZ_RESTRICT destination, const void* MEMLZ_RESTRICT source, size_t len, memlz_state* state) {
+MEMLZ_SSE42 size_t memlz_stream_compress(void* MEMLZ_RESTRICT destination, const void* MEMLZ_RESTRICT source, size_t len, memlz_state* MEMLZ_RESTRICT state) {
     if (state->reset != 'Y') {
         return 0;
     }
 
     const size_t max = memlz_max_compressed_len(len) > len ? memlz_max_compressed_len(len) : len;
-    const size_t header_len = memlz_fields * memlz_fit(max);
+    const size_t header_len = MEMLZ_FIELDS * memlz_fit(max);
     size_t missing = len;
-    const uint8_t* src = (const uint8_t*)source;
-    uint8_t* dst = (uint8_t*)destination;
+    const uint8_t* MEMLZ_RESTRICT src = (const uint8_t*)source;
+    uint8_t* MEMLZ_RESTRICT dst = (uint8_t*)destination;
     uint64_t flags = 0;
     dst += header_len;
-    uint16_t* flags_ptr = (uint16_t*)dst;
+    uint64_t* flags_ptr = (uint64_t*)dst;
 
     for (;;) {
-        state->mod++;
-        if (state->mod == MEMLZ_PROBELEN / 128) {
-            state->cs8 = (state->total_output + (dst - (uint8_t*)destination)) - state->cs8;
-            state->cs4 = (state->total_output + (dst - (uint8_t*)destination));
-            state->wordlen = 4;
+        state->probe += 128 * state->wordlen;
+
+        uint64_t current_pos = state->total_output + (dst - (uint8_t*)destination);
+
+        if (state->probe == MEMLZ_BLOCKLEN) {
+            state->cs_start = current_pos;
         }
-        else if (state->mod == 3 * MEMLZ_PROBELEN / 128) {
-            state->cs4 = state->total_output + (dst - (uint8_t*)destination) - state->cs4;
-            if (state->cs8 < state->cs4) {
-                state->wordlen = 8;
+        else if (state->probe == MEMLZ_BLOCKLEN + MEMLZ_PROBELEN) {
+            state->cs_size = current_pos - state->cs_start;
+            state->cs_start = current_pos;
+            state->wordlen = state->wordlen == 4 ? 8 : 4;
+        }
+        else if (state->probe == MEMLZ_BLOCKLEN + 2 * MEMLZ_PROBELEN) {
+            size_t cur_size = current_pos - state->cs_start;
+            if (cur_size * MEMLZ_FACTOR > state->cs_size) {
+                state->wordlen = state->wordlen == 4 ? 8 : 4;
             }
-        }
-        else if (state->mod == (MEMLZ_BLOCKLEN + MEMLZ_PROBELEN) / 128) {
-            state->wordlen = 8;
-            state->mod = 0;
-            state->cs8 = state->total_output + (dst - (uint8_t*)destination);
-            state->cs4 = 0;
+            state->probe = 0;
         }
 
 #ifdef MEMLZ_DO_RLE
@@ -476,52 +522,45 @@ MEMLZ_SSE42 size_t memlz_stream_compress(void* MEMLZ_RESTRICT destination, const
                 continue;
             }
         }
-
 #endif
         {
             *dst++ = state->wordlen == 8 ? MEMLZ_NORMAL_8 : MEMLZ_NORMAL_4;
-            if (missing < 16 * state->wordlen) {
+            if (missing < MEMLZ_WORDS * state->wordlen) {
                 break;
             }
 
-            flags_ptr = (uint16_t*)dst;
-            dst += 2;
+            flags_ptr = (uint64_t*)dst;
+            dst += 8;
 
             if (state->wordlen == 8) {
 #ifdef MEMLZ_SSE
-                MEMLZ_DO_SSE_8();
+                MEMLZ_UNROLL4(MEMLZ_DO_SSE_8());
 #else
-                MEMLZ_UNROLL4(MEMLZ_BLOCK(state->hash64, 64, memlz_hash64, flags);)
+                MEMLZ_UNROLL16(MEMLZ_BLOCK(state->hash64, 64, memlz_hash64, flags);)
 #endif
             }
             else {
 #ifdef MEMLZ_SSE
-                MEMLZ_DO_SSE_4();
+                MEMLZ_UNROLL4(MEMLZ_DO_SSE_4());
 #else
-                MEMLZ_UNROLL4(MEMLZ_BLOCK(state->hash32, 32, memlz_hash32, flags);)
+                MEMLZ_UNROLL16(MEMLZ_BLOCK(state->hash32, 32, memlz_hash32, flags);)
 #endif
             }
 
-            memlz_w16(flags_ptr, (uint16_t)flags);
-            missing -= 16 * state->wordlen;
+            memlz_w64(flags_ptr, (uint64_t)flags);
+            missing -= 4 * 16 * state->wordlen;
         }
-
 
 #ifdef MEMLZ_DO_INCOMPRESSIBLE
         {
-            state->incompressible = flags ? 0 : state->incompressible + 1;
-            if (state->incompressible > 0 && missing >= MEMLZ_INCOMPRESSIBLE_ADVANCE && state->incompressible % MEMLZ_INCOMPRESSIBLE_TRIGGER == 0) {
-                size_t u = MEMLZ_INCOMPRESSIBLE_ADVANCE * state->incompressible;
-                u = u > missing ? missing : u;
-                u = u > 1024 ? 1024 : u;
-                u = u & ~(sizeof(uint64_t) - 1);
+            state->incompressible = flags ? 64 : state->incompressible * 5 / 4;
+            if (!flags && missing > 0) {
+                size_t u = state->incompressible;
+                u = MEMLZ_MIN(MEMLZ_MIN(u, missing), 8 * 1024);
                 *dst++ = MEMLZ_UNCOMPRESSED;
-                memlz_w16(dst, (uint16_t)u);
                 memlz_write(dst, u, memlz_fit(u));
                 dst += memlz_fit(u);
-                for (size_t n = 0; n < u / sizeof(uint64_t); n++) {
-                    memlz_w64(dst + n * sizeof(uint64_t), memlz_r64(src + n * sizeof(uint64_t)));
-                }
+                memcpy(dst, src, u);
                 dst += u;
                 src += u;
                 missing -= u;
@@ -531,8 +570,8 @@ MEMLZ_SSE42 size_t memlz_stream_compress(void* MEMLZ_RESTRICT destination, const
     }
 
     if (missing >= 4 * state->wordlen) {
-        flags_ptr = (uint16_t*)dst;
-        dst += 2;
+        flags_ptr = (uint64_t*)dst;
+        dst += 8;
 
         flags = 0;
 
@@ -549,7 +588,7 @@ MEMLZ_SSE42 size_t memlz_stream_compress(void* MEMLZ_RESTRICT destination, const
             }
         }
 
-        memlz_w16(flags_ptr, (uint16_t)flags);
+        memlz_w64(flags_ptr, flags);
     }
 
     size_t tail_count = missing;
@@ -562,8 +601,8 @@ MEMLZ_SSE42 size_t memlz_stream_compress(void* MEMLZ_RESTRICT destination, const
         compressed_len = memlz_header_len();
     }
 
-    memlz_write(destination, len, header_len / memlz_fields);
-    memlz_write((uint8_t*)destination + header_len / memlz_fields, compressed_len, header_len / memlz_fields);
+    memlz_write(destination, len, header_len / MEMLZ_FIELDS);
+    memlz_write((uint8_t*)destination + header_len / MEMLZ_FIELDS, compressed_len, header_len / MEMLZ_FIELDS);
 
     state->total_input += len;
     state->total_output += compressed_len;
@@ -580,14 +619,11 @@ size_t memlz_compressed_len(const void* src) {
     return memlz_read((uint8_t*)src + header_field_len);
 }
 
-#define MEMLZ_R(p, l) do { if ((p) < r1 || (l) > (size_t)((r2) - (p))) return 0; } while (0)
-#define MEMLZ_W(p, l) do { if ((p) < w1 || (l) > (size_t)((w2) - (p))) return 0; } while (0)
+#define MEMLZ_R(p, l) { if ((p) < r1 || (l) > (size_t)((r2) - (p))) return 0; }
+#define MEMLZ_W(p, l) { if ((p) < w1 || (l) > (size_t)((w2) - (p))) return 0; }
 
-#ifdef MEMLZ_SSE
-
-static const uint8_t memlz_len32[16] = { 16,14,14,12,14,12,12,10,14,12,12,10,12,10,10,8 };
-
-MEMLZ_ALIGN_16 static const uint8_t memlz_dexp32[16][16] = {
+#if defined(MEMLZ_NEON) || defined(MEMLZ_SSE)
+MEMLZ_ALIGN_64 static const uint8_t memlz_dexp32[16][16] = {
     {0x00,0x01,0x02,0x03, 0x04,0x05,0x06,0x07, 0x08,0x09,0x0a,0x0b, 0x0c,0x0d,0x0e,0x0f},
     {0x00,0x01,0x80,0x80, 0x02,0x03,0x04,0x05, 0x06,0x07,0x08,0x09, 0x0a,0x0b,0x0c,0x0d},
     {0x00,0x01,0x02,0x03, 0x04,0x05,0x80,0x80, 0x06,0x07,0x08,0x09, 0x0a,0x0b,0x0c,0x0d},
@@ -605,24 +641,27 @@ MEMLZ_ALIGN_16 static const uint8_t memlz_dexp32[16][16] = {
     {0x00,0x01,0x02,0x03, 0x04,0x05,0x80,0x80, 0x06,0x07,0x80,0x80, 0x08,0x09,0x80,0x80},
     {0x00,0x01,0x80,0x80, 0x02,0x03,0x80,0x80, 0x04,0x05,0x80,0x80, 0x06,0x07,0x80,0x80},
 };
-
-static const uint8_t memlz_len64[4] = { 16, 10, 10, 4 };
-
-MEMLZ_ALIGN_16 static const uint8_t memlz_dexp64[4][16] = {
+static const uint8_t memlz_len32[16] = { 16,14,14,12,14,12,12,10,14,12,12,10,12,10,10,8 };
+MEMLZ_ALIGN_64 static const uint8_t memlz_dexp64[4][16] = {
     {0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07, 0x08,0x09,0x0a,0x0b,0x0c,0x0d,0x0e,0x0f},
     {0x00,0x01,0x80,0x80,0x80,0x80,0x80,0x80, 0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09},
     {0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07, 0x08,0x09,0x80,0x80,0x80,0x80,0x80,0x80},
     {0x00,0x01,0x80,0x80,0x80,0x80,0x80,0x80, 0x02,0x03,0x80,0x80,0x80,0x80,0x80,0x80},
 };
 
-MEMLZ_SSE42 static unsigned int memlz_decode_4_sse(uint32_t* tbl, const uint8_t* src, uint8_t* dst, unsigned m) {
-    const __m128i raw = _mm_loadu_si128((const __m128i*)src);
-    const __m128i field = _mm_shuffle_epi8(raw, _mm_load_si128((const __m128i*)memlz_dexp32[m]));
+static const uint8_t memlz_len64[4] = { 16, 10, 10, 4 };
+#endif
 
-    const uint32_t f0 = (uint32_t)_mm_extract_epi32(field, 0);
-    const uint32_t f1 = (uint32_t)_mm_extract_epi32(field, 1);
-    const uint32_t f2 = (uint32_t)_mm_extract_epi32(field, 2);
-    const uint32_t f3 = (uint32_t)_mm_extract_epi32(field, 3);
+#ifdef MEMLZ_NEON
+
+static MEMLZ_FORCE_INLINE unsigned int memlz_decode_4_neon(uint32_t* MEMLZ_RESTRICT tbl, const uint8_t* MEMLZ_RESTRICT src, uint8_t* MEMLZ_RESTRICT dst, unsigned m) {
+    const uint8x16_t raw = vld1q_u8(src);
+    const uint32x4_t field = vreinterpretq_u32_u8(vqtbl1q_u8(raw, vld1q_u8(memlz_dexp32[m])));
+
+    const uint32_t f0 = vgetq_lane_u32(field, 0);
+    const uint32_t f1 = vgetq_lane_u32(field, 1);
+    const uint32_t f2 = vgetq_lane_u32(field, 2);
+    const uint32_t f3 = vgetq_lane_u32(field, 3);
 
     const uint32_t g0 = tbl[f0 & 0xffffu];
     const uint32_t g1 = tbl[f1 & 0xffffu];
@@ -647,20 +686,21 @@ MEMLZ_SSE42 static unsigned int memlz_decode_4_sse(uint32_t* tbl, const uint8_t*
     return memlz_len32[m];
 }
 
-MEMLZ_SSE42 static unsigned memlz_decode_8_sse(uint64_t* tbl, const uint8_t* src, uint8_t* dst, unsigned m) {
+/* 4 x 64-bit words (32 output bytes), mask m is 4 bits (2 per 16-byte half) */
+static MEMLZ_FORCE_INLINE unsigned memlz_decode_8_neon(uint64_t* MEMLZ_RESTRICT tbl, const uint8_t* MEMLZ_RESTRICT src, uint8_t* MEMLZ_RESTRICT dst, unsigned m) {
     const unsigned ma = m & 3, mb = (m >> 2) & 3;
 
-    const __m128i rawA = _mm_loadu_si128((const __m128i*)src);
-    const __m128i fieldA = _mm_shuffle_epi8(rawA, _mm_load_si128((const __m128i*)memlz_dexp64[ma]));
+    const uint8x16_t rawA = vld1q_u8(src);
+    const uint64x2_t fieldA = vreinterpretq_u64_u8(vqtbl1q_u8(rawA, vld1q_u8(memlz_dexp64[ma])));
     const size_t la = memlz_len64[ma];
 
-    const __m128i rawB = _mm_loadu_si128((const __m128i*)(src + la));
-    const __m128i fieldB = _mm_shuffle_epi8(rawB, _mm_load_si128((const __m128i*)memlz_dexp64[mb]));
+    const uint8x16_t rawB = vld1q_u8(src + la);
+    const uint64x2_t fieldB = vreinterpretq_u64_u8(vqtbl1q_u8(rawB, vld1q_u8(memlz_dexp64[mb])));
 
-    const uint64_t f0 = (uint64_t)_mm_cvtsi128_si64(fieldA);
-    const uint64_t f1 = (uint64_t)_mm_extract_epi64(fieldA, 1);
-    const uint64_t f2 = (uint64_t)_mm_cvtsi128_si64(fieldB);
-    const uint64_t f3 = (uint64_t)_mm_extract_epi64(fieldB, 1);
+    const uint64_t f0 = vgetq_lane_u64(fieldA, 0);
+    const uint64_t f1 = vgetq_lane_u64(fieldA, 1);
+    const uint64_t f2 = vgetq_lane_u64(fieldB, 0);
+    const uint64_t f3 = vgetq_lane_u64(fieldB, 1);
 
     const uint64_t g0 = tbl[f0 & 0xffffu];
     const uint64_t g1 = tbl[f1 & 0xffffu];
@@ -685,53 +725,140 @@ MEMLZ_SSE42 static unsigned memlz_decode_8_sse(uint64_t* tbl, const uint8_t* src
     return (unsigned)(la + memlz_len64[mb]);
 }
 
+#define MEMLZ_DECODE_8_NEON() { \
+                const unsigned m = (unsigned)((flags >> (64-4)) & 0xF); \
+                src += memlz_decode_8_neon(state->hash64, src, dst, m); \
+                dst += 32; flags <<= 4; }
+
+#define MEMLZ_DECODE_4_NEON() { \
+                const unsigned m = (unsigned)((flags >> (64-4)) & 0xF); \
+                src += memlz_decode_4_neon(state->hash32, src, dst, m); \
+                dst += 16; flags <<= 4; }
+
+#endif /* MEMLZ_NEON */
+
+#ifdef MEMLZ_SSE
+
+
+MEMLZ_SSE42 static unsigned int memlz_decode_4_sse(uint32_t* MEMLZ_RESTRICT tbl, const uint8_t* MEMLZ_RESTRICT src, uint8_t* MEMLZ_RESTRICT dst, unsigned m) {
+    const __m128i raw = _mm_loadu_si128((const __m128i*)src);
+    const __m128i field = _mm_shuffle_epi8(raw, _mm_load_si128((const __m128i*)memlz_dexp32[m]));
+
+    const uint32_t f0 = (uint32_t)_mm_extract_epi32(field, 0);
+    const uint32_t f1 = (uint32_t)_mm_extract_epi32(field, 1);
+    const uint32_t f2 = (uint32_t)_mm_extract_epi32(field, 2);
+    const uint32_t f3 = (uint32_t)_mm_extract_epi32(field, 3);
+
+    const uint32_t g0 = tbl[f0 & 0xffffu];
+    const uint32_t g1 = tbl[f1 & 0xffffu];
+    const uint32_t g2 = tbl[f2 & 0xffffu];
+    const uint32_t g3 = tbl[f3 & 0xffffu];
+
+    const uint32_t w0 = memlz_cmov32((m & 1) != 0, g0, f0);
+    const uint32_t w1 = memlz_cmov32((m & 2) != 0, g1, f1);
+    const uint32_t w2 = memlz_cmov32((m & 4) != 0, g2, f2);
+    const uint32_t w3 = memlz_cmov32((m & 8) != 0, g3, f3);
+
+    memlz_w32(dst + 0, w0);
+    memlz_w32(dst + 4, w1);
+    memlz_w32(dst + 8, w2);
+    memlz_w32(dst + 12, w3);
+
+    tbl[memlz_hash32(w0)] = w0;
+    tbl[memlz_hash32(w1)] = w1;
+    tbl[memlz_hash32(w2)] = w2;
+    tbl[memlz_hash32(w3)] = w3;
+
+    return memlz_len32[m];
+}
+
+MEMLZ_SSE42 static unsigned memlz_decode_8_sse(uint64_t* MEMLZ_RESTRICT tbl, const uint8_t* MEMLZ_RESTRICT src, uint8_t* MEMLZ_RESTRICT dst, unsigned m) {
+    const unsigned ma = m & 3, mb = (m >> 2) & 3;
+
+    const __m128i rawA = _mm_loadu_si128((const __m128i*)src);
+    const __m128i fieldA = _mm_shuffle_epi8(rawA, _mm_load_si128((const __m128i*)memlz_dexp64[ma]));
+    const size_t la = memlz_len64[ma];
+
+    const __m128i rawB = _mm_loadu_si128((const __m128i*)(src + la));
+    const __m128i fieldB = _mm_shuffle_epi8(rawB, _mm_load_si128((const __m128i*)memlz_dexp64[mb]));
+
+    const uint64_t f0 = (uint64_t)_mm_cvtsi128_si64(fieldA);
+    const uint64_t f1 = (uint64_t)_mm_extract_epi64(fieldA, 1);
+    const uint64_t f2 = (uint64_t)_mm_cvtsi128_si64(fieldB);
+    const uint64_t f3 = (uint64_t)_mm_extract_epi64(fieldB, 1);
+
+    const uint64_t g0 = tbl[f0 & 0xffffu];
+    const uint64_t g1 = tbl[f1 & 0xffffu];
+    const uint64_t g2 = tbl[f2 & 0xffffu];
+    const uint64_t g3 = tbl[f3 & 0xffffu];
+
+    const uint64_t w0 = memlz_cmov64((ma & 1) != 0, g0, f0);
+    const uint64_t w1 = memlz_cmov64((ma & 2) != 0, g1, f1);
+    const uint64_t w2 = memlz_cmov64((mb & 1) != 0, g2, f2);
+    const uint64_t w3 = memlz_cmov64((mb & 2) != 0, g3, f3);
+
+    memlz_w64(dst + 0, w0);
+    memlz_w64(dst + 8, w1);
+    memlz_w64(dst + 16, w2);
+    memlz_w64(dst + 24, w3);
+
+    tbl[memlz_hash64(w0)] = w0;
+    tbl[memlz_hash64(w1)] = w1;
+    tbl[memlz_hash64(w2)] = w2;
+    tbl[memlz_hash64(w3)] = w3;
+
+    return (unsigned)(la + memlz_len64[mb]);
+}
+
 #define MEMLZ_DECODE_8_SSE() { \
-                const unsigned m = (unsigned)((flags >> 12) & 0xF); \
+                const unsigned m = (unsigned)((flags >> (64-4)) & 0xF); \
                 src += memlz_decode_8_sse(state->hash64, src, dst, m); \
                 dst += 32; flags <<= 4; }
 
 #define MEMLZ_DECODE_4_SSE4() { \
-                const unsigned m = (unsigned)((flags >> 12) & 0xF); \
+                const unsigned m = (unsigned)((flags >> (64-4)) & 0xF); \
                 src += memlz_decode_4_sse(state->hash32, src, dst, m); \
                 dst += 16; flags <<= 4; }
 
 #endif
 
-#define MEMLZ_DECODE_STEP(safe, tbl, typ, idx) \
-        const uint8_t* src_##idx = curr_src; \
-        uintptr_t hit_##idx = ((flags >> (12 + idx)) & 1); \
-        uint##typ##_t word_##idx; \
-        if (safe) { \
-            MEMLZ_R(src_##idx, hit_##idx ? 2 : sizeof(uint##typ##_t)); \
-            if (hit_##idx) { \
-                word_##idx = tbl[memlz_r16(src_##idx)]; \
-            } else { \
-                word_##idx = memlz_r##typ(src_##idx); \
-            } \
-        } else { \
-            uint16_t hash_##idx = memlz_r16(src_##idx); \
-            uint##typ##_t raw_##idx = memlz_r##typ(src_##idx); \
-            word_##idx = hit_##idx ? tbl[hash_##idx] : raw_##idx; \
-        } \
-        curr_src += sizeof(uint##typ##_t) - (hit_##idx * (sizeof(uint##typ##_t) - 2));
+#define MEMLZ_READ_EXACT(tbl, typ, idx) \
+    MEMLZ_R(src_##idx, hit_##idx ? 2 : sizeof(uint##typ##_t)); \
+    if (hit_##idx) { \
+        word_##idx = tbl[memlz_r16(src_##idx)]; \
+    } else { \
+        word_##idx = memlz_r##typ(src_##idx); \
+    }
+
+#define MEMLZ_READ_BEYOND(tbl, typ, idx) \
+    uint##typ##_t raw_##idx = memlz_r##typ(src_##idx); \
+    uint16_t hash_##idx = raw_##idx; \
+    word_##idx = hit_##idx ? tbl[hash_##idx] : raw_##idx; 
+
+#define MEMLZ_DECODE_STEP(src_reader, tbl, typ, idx) \
+    const uint8_t* src_##idx = curr_src; \
+    uintptr_t hit_##idx = ((flags >> ((64-4) + idx)) & 1); \
+    uint##typ##_t word_##idx; \
+    src_reader(tbl, typ, idx); \
+    curr_src += sizeof(uint##typ##_t) - (hit_##idx * (sizeof(uint##typ##_t) - 2));
 
 #define MEMLZ_DECODE_COMMIT(tbl, typ, h_func, idx) \
-        memlz_w##typ(dst + (idx * sizeof(uint##typ##_t)), word_##idx); \
-        tbl[h_func(word_##idx)] = word_##idx;
+    memlz_w##typ(dst + (idx * sizeof(uint##typ##_t)), word_##idx); \
+    tbl[h_func(word_##idx)] = word_##idx;
 
-#define MEMLZ_DECODE(safe, tbl, typ, h_func) \
-        const uint8_t* curr_src = src; \
-        MEMLZ_DECODE_STEP(safe, tbl, typ, 0) \
-        MEMLZ_DECODE_STEP(safe, tbl, typ, 1) \
-        MEMLZ_DECODE_STEP(safe, tbl, typ, 2) \
-        MEMLZ_DECODE_STEP(safe, tbl, typ, 3) \
-        MEMLZ_DECODE_COMMIT(tbl, typ, h_func, 0) \
-        MEMLZ_DECODE_COMMIT(tbl, typ, h_func, 1) \
-        MEMLZ_DECODE_COMMIT(tbl, typ, h_func, 2) \
-        MEMLZ_DECODE_COMMIT(tbl, typ, h_func, 3) \
-        src = curr_src; \
-        dst += 4 * sizeof(uint##typ##_t); \
-        flags <<= 4; 
+#define MEMLZ_DECODE(src_reader, tbl, typ, h_func) \
+    const uint8_t* curr_src = src; \
+    MEMLZ_DECODE_STEP(src_reader, tbl, typ, 0) \
+    MEMLZ_DECODE_STEP(src_reader, tbl, typ, 1) \
+    MEMLZ_DECODE_STEP(src_reader, tbl, typ, 2) \
+    MEMLZ_DECODE_STEP(src_reader, tbl, typ, 3) \
+    MEMLZ_DECODE_COMMIT(tbl, typ, h_func, 0) \
+    MEMLZ_DECODE_COMMIT(tbl, typ, h_func, 1) \
+    MEMLZ_DECODE_COMMIT(tbl, typ, h_func, 2) \
+    MEMLZ_DECODE_COMMIT(tbl, typ, h_func, 3) \
+    src = curr_src; \
+    dst += 4 * sizeof(uint##typ##_t); \
+    flags <<= 4; 
 
 size_t memlz_stream_decompress(void* MEMLZ_RESTRICT destination, const void* MEMLZ_RESTRICT source, memlz_state* MEMLZ_RESTRICT state) {
     if (state->reset != 'Y') {
@@ -751,7 +878,7 @@ size_t memlz_stream_decompress(void* MEMLZ_RESTRICT destination, const void* MEM
     const uint8_t* w1 = (uint8_t*)destination;
     const uint8_t* w2 = (uint8_t*)destination + decompressed_len;
 
-    size_t header_length = memlz_bytes(source) * memlz_fields;
+    size_t header_length = memlz_bytes(source) * MEMLZ_FIELDS;
     const uint8_t* MEMLZ_RESTRICT src = (const uint8_t*)source + header_length;
     uint8_t* MEMLZ_RESTRICT dst = (uint8_t*)destination;
     size_t missing = decompressed_len;
@@ -762,8 +889,7 @@ size_t memlz_stream_decompress(void* MEMLZ_RESTRICT destination, const void* MEM
 
     for (;;) {
         // Prevent infinite loops or slow advance 
-        const size_t min_advance = MEMLZ_MIN(64, MEMLZ_MIN(MEMLZ_INCOMPRESSIBLE_ADVANCE, MEMLZ_MIN_RLE));
-        if (last_missing != 0 && missing > last_missing + min_advance) {
+        if (last_missing != 0 && missing > last_missing + MEMLZ_MIN_ADVANCE) {
             return 0;
         }
         last_missing = missing;
@@ -780,9 +906,7 @@ size_t memlz_stream_decompress(void* MEMLZ_RESTRICT destination, const void* MEM
             src += len;
             MEMLZ_R(src, unc);
             MEMLZ_W(dst, unc);
-            for (size_t n = 0; n < unc / sizeof(uint64_t); n++) {
-                memlz_w64(dst + n * sizeof(uint64_t), memlz_r64(src + n * sizeof(uint64_t)));
-            }
+            memcpy(dst, src, unc);
             src += unc;
             dst += unc;
             missing -= unc;
@@ -820,70 +944,74 @@ size_t memlz_stream_decompress(void* MEMLZ_RESTRICT destination, const void* MEM
             return 0;
         }
 
-        if (missing < memlz_wordlen * 16) {
+        if (missing < memlz_wordlen * MEMLZ_WORDS) {
             break;
         }
 
-        MEMLZ_R(src, 2);
-        flags = memlz_r16(src);
-        src += 2;
+        MEMLZ_R(src, 8);
+        flags = memlz_r64(src);
+        src += 8;
 
-        if (src + 16 * sizeof(uint64_t) < r2) {
+        if (src + MEMLZ_WORDS * sizeof(uint64_t) < r2) {
             if (blocktype == MEMLZ_NORMAL_8) {
                 MEMLZ_W(dst, 16 * sizeof(uint64_t));
 #ifdef MEMLZ_SSE
-                MEMLZ_UNROLL4({ MEMLZ_DECODE_8_SSE(); })
+                MEMLZ_UNROLL16({ MEMLZ_DECODE_8_SSE(); })
+#elif defined(MEMLZ_NEON)
+                MEMLZ_UNROLL16({ MEMLZ_DECODE_8_NEON(); })
 #else
-                MEMLZ_UNROLL4({ MEMLZ_DECODE(0, state->hash64, 64, memlz_hash64); })
+                MEMLZ_UNROLL16({ MEMLZ_DECODE(MEMLZ_READ_BEYOND, state->hash64, 64, memlz_hash64); })
 #endif
-                    missing -= 16 * sizeof(uint64_t);
+                    missing -= MEMLZ_WORDS * sizeof(uint64_t);
             }
             else {
                 MEMLZ_W(dst, 16 * sizeof(uint32_t));
 #ifdef MEMLZ_SSE
-                MEMLZ_UNROLL4({ MEMLZ_DECODE_4_SSE4(); })
+                MEMLZ_UNROLL16({ MEMLZ_DECODE_4_SSE4(); })
+#elif defined(MEMLZ_NEON)
+                MEMLZ_UNROLL16({ MEMLZ_DECODE_4_NEON(); })
 #else
-                MEMLZ_UNROLL4({ MEMLZ_DECODE(0, state->hash32, 32, memlz_hash32); })
+                MEMLZ_UNROLL16({ MEMLZ_DECODE(MEMLZ_READ_BEYOND, state->hash32, 32, memlz_hash32); })
 #endif
-                    missing -= 16 * sizeof(uint32_t);
+                    missing -= MEMLZ_WORDS * sizeof(uint32_t);
             }
         }
         else {
             if (blocktype == MEMLZ_NORMAL_8) {
                 MEMLZ_W(dst, 16 * sizeof(uint64_t));
-                MEMLZ_UNROLL4({ MEMLZ_DECODE(1, state->hash64, 64, memlz_hash64); })
-                    missing -= 16 * sizeof(uint64_t);
+                MEMLZ_UNROLL16({ MEMLZ_DECODE(MEMLZ_READ_EXACT, state->hash64, 64, memlz_hash64); })
+                    missing -= MEMLZ_WORDS * sizeof(uint64_t);
             }
             else {
                 MEMLZ_W(dst, 16 * sizeof(uint32_t));
-                MEMLZ_UNROLL4({ MEMLZ_DECODE(1, state->hash32, 32, memlz_hash32); })
-                    missing -= 16 * sizeof(uint32_t);
+                MEMLZ_UNROLL16({ MEMLZ_DECODE(MEMLZ_READ_EXACT, state->hash32, 32, memlz_hash32); })
+                    missing -= MEMLZ_WORDS * sizeof(uint32_t);
             }
         }
     }
 
     if (missing >= 4U * (blocktype == MEMLZ_NORMAL_8 ? 8U : 4U)) {
-        MEMLZ_R(src, 2);
-        uint64_t raw_flags = memlz_r16(src);
-        src += 2;
+        MEMLZ_R(src, 8);
+        uint64_t raw_flags = memlz_r64(src);
+        src += 8;
 
         if (blocktype == MEMLZ_NORMAL_8) {
             size_t tail_blocks = (missing / 8) / 4;
-            flags = raw_flags << (16 - (tail_blocks * 4));
+            flags = raw_flags << (64 - (tail_blocks * 4));
 
             while (missing >= 4 * 8) {
                 MEMLZ_W(dst, 4 * sizeof(uint64_t));
-                MEMLZ_DECODE(1, state->hash64, 64, memlz_hash64);
+                MEMLZ_DECODE(MEMLZ_READ_EXACT, state->hash64, 64, memlz_hash64);
                 missing -= 4 * 8;
             }
         }
         else {
             size_t tail_blocks = (missing / 4) / 4;
-            flags = raw_flags << (16 - (tail_blocks * 4));
+            flags = raw_flags << (64 - (tail_blocks * 4));
 
             while (missing >= 4 * 4) {
                 MEMLZ_W(dst, 4 * sizeof(uint32_t));
-                MEMLZ_DECODE(1, state->hash32, 32, memlz_hash32);
+                MEMLZ_DECODE(MEMLZ_READ_EXACT, state->hash32, 32, memlz_hash32);
                 missing -= 4 * 4;
             }
         }
@@ -944,6 +1072,12 @@ MEMLZ_UNUSED size_t memlz_compress(void* MEMLZ_RESTRICT destination, const void*
 #undef MEMLZ_MIN_RLE
 #undef MEMLZ_RESTRICT
 #undef MEMLZ_UNUSED
+#undef MEMLZ_INCOMPRESSIBLE_TRIGGER
+#undef MEMLZ_INCOMPRESSIBLE_ADVANCE
+#undef MEMLZ_PROBELEN
+#undef MEMLZ_UNROLL64
+#undef MEMLZ_WORDS
+#undef MEMLZ_FIELDS
 
 #endif // MEMLZ_IMPLEMENTATION
 
