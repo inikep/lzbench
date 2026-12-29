@@ -1,4 +1,5 @@
 v2.x.y (work-in-progress)
+- updated AOCL-Compression to 6.0.1
 - fix: -R together with -m read more data than the input buffer holds
 - fix: an input whose size cannot be determined (a pipe, a FIFO) is skipped with a warning; on a 32-bit
   system so is a file too large to load, and -m and -R see the real size of a file over 4 GB
