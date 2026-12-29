@@ -286,6 +286,31 @@ void print_time(lzbench_params_t *params, string_table_t& row)
 }
 
 
+/* The name of the input file as it is written to a result row. Control characters (a file
+ * name may hold a newline) would break the row, so they become '?'. A CSV field with a
+ * comma or a quote is quoted, and '|' is escaped in a Markdown table. */
+static std::string format_filename(const char* filename, textformat_e textformat)
+{
+    std::string name;
+    bool quote = false;
+
+    for (const unsigned char* p = (const unsigned char*)filename; *p; p++)
+    {
+        unsigned char c = *p;
+        if (c < 0x20 || c == 0x7F) c = '?';
+        if (textformat == CSV) {
+            if (c == ',' || c == '"') quote = true;
+            if (c == '"') name += '"';
+        }
+        else if (textformat == MARKDOWN && c == '|')
+            name += '\\';
+        name += (char)c;
+    }
+
+    return quote ? '"' + name + '"' : name;
+}
+
+
 /* -B samples of the current codec, kept in memory until print_stats(). */
 struct block_time_t { uint32_t chunk; uint64_t ns; };
 static std::vector<block_time_t> g_block_ctime, g_block_dtime;
@@ -310,6 +335,7 @@ static void write_block_times(lzbench_params_t *params, const char* algname)
     if (ftell(f) == 0)
         fprintf(f, "algname,filename,phase,pass,chunk,nanosec\n");
 
+    const std::string filename = format_filename(params->in_filename, CSV);
     const std::vector<block_time_t>* sets[2] = { &g_block_ctime, &g_block_dtime };
     for (int s = 0; s < 2; s++)
     {
@@ -317,7 +343,7 @@ static void write_block_times(lzbench_params_t *params, const char* algname)
         for (const block_time_t& b : *sets[s])
         {
             if (b.chunk == 0) pass += 2;
-            fprintf(f, "%s,%s,%c,%ld,%u,%llu\n", algname, params->in_filename, "cd"[s], pass, (unsigned)b.chunk, (uint64)b.ns);
+            fprintf(f, "%s,%s,%c,%ld,%u,%llu\n", algname, filename.c_str(), "cd"[s], pass, (unsigned)b.chunk, (uint64)b.ns);
         }
     }
 
@@ -359,7 +385,7 @@ void print_stats(lzbench_params_t *params, const compressor_desc_t* desc, int le
         write_block_times(params, col1_algname.c_str());
 
     LZBENCH_PRINT(9, "ALL best_ctime=%llu best_dtime=%llu\n", (uint64)((comp_error)?0:best_ctime), (uint64)((decomp_error)?0:best_dtime));
-    params->results.push_back(string_table_t(col1_algname, (comp_error)?0:best_ctime, (decomp_error)?0:best_dtime, outsize, insize, params->in_filename, used_comp_threads, used_decomp_threads, used_codec_threads));
+    params->results.push_back(string_table_t(col1_algname, (comp_error)?0:best_ctime, (decomp_error)?0:best_dtime, outsize, insize, format_filename(params->in_filename, params->textformat), used_comp_threads, used_decomp_threads, used_codec_threads));
     if (params->show_speed)
         print_speed(params, params->results[params->results.size()-1]);
     else
