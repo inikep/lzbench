@@ -346,6 +346,12 @@ UTIL_STATIC int UTIL_prepareFileList(const char *dirName, char** bufStart, size_
         if (cFile.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
             if (strcmp (cFile.cFileName, "..") == 0 ||
                 strcmp (cFile.cFileName, ".") == 0) continue;
+            if (cFile.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
+                /* a link or junction may lead back into the tree: do not follow it */
+                fprintf(stderr, "warning: %s is a link to a directory, ignoring\n", path);
+                free(path);
+                continue;
+            }
 
             nbFiles += UTIL_prepareFileList(path, bufStart, pos, bufEnd);  /* Recursively call "UTIL_prepareFileList" with the new path. */
             if (*bufStart == NULL) { free(path); FindClose(hFile); return 0; }
@@ -375,6 +381,12 @@ UTIL_STATIC int UTIL_prepareFileList(const char *dirName, char** bufStart, size_
 #  define UTIL_HAS_CREATEFILELIST
 #  include <dirent.h>       /* opendir, readdir */
 
+UTIL_STATIC int UTIL_isLink(const char* infilename)
+{
+    struct stat statbuf;
+    return !lstat(infilename, &statbuf) && S_ISLNK(statbuf.st_mode);
+}
+
 UTIL_STATIC int UTIL_prepareFileList(const char *dirName, char** bufStart, size_t* pos, char** bufEnd)
 {
     DIR *dir;
@@ -402,8 +414,13 @@ UTIL_STATIC int UTIL_prepareFileList(const char *dirName, char** bufStart, size_
         path[pathLength] = 0;
 
         if (UTIL_isDirectory(path)) {
-            nbFiles += UTIL_prepareFileList(path, bufStart, pos, bufEnd);  /* Recursively call "UTIL_prepareFileList" with the new path. */
-            if (*bufStart == NULL) { free(path); closedir(dir); return 0; }
+            if (UTIL_isLink(path)) {
+                /* a link to a directory may lead back into the tree: do not follow it */
+                fprintf(stderr, "warning: %s is a symbolic link to a directory, ignoring\n", path);
+            } else {
+                nbFiles += UTIL_prepareFileList(path, bufStart, pos, bufEnd);  /* Recursively call "UTIL_prepareFileList" with the new path. */
+                if (*bufStart == NULL) { free(path); closedir(dir); return 0; }
+            }
         } else {
             if (*bufStart + *pos + pathLength >= *bufEnd) {
                 ptrdiff_t newListSize = (*bufEnd - *bufStart) + LIST_SIZE_INCREASE;
