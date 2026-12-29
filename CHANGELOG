@@ -1,3 +1,5 @@
+v2.x.y (work-in-progress)
+
 v2.5 (Dec 29, 2026)
 - added AOCL-Compression 6.0.0 (AMD optimized lz4/lz4hc/lzma/bzip2/snappy/zlib/zstd, prefixed aocl-)
 - added fluid 1.0.2 (FluidCompressor context-mixing codec, used cold; by @devkancheti4-design)
