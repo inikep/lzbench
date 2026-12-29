@@ -313,7 +313,7 @@ static const compressor_desc_t comp_desc[] =
     { "wlz4fast",   "wlz4 1.3.0 --fast",       "LZ77",                        1,  99,    0,  BENCH_POOL_MT, lzbench_wlz4fast_compress,   lzbench_wlz4_decompress,       lzbench_wlz4_init,       lzbench_wlz4_deinit, 0x7FFFFF00 },
     { "wlz4hc",     "wlz4hc 1.3.0",            "LZ77",                        0,  12,    0,  BENCH_POOL_MT, lzbench_wlz4hc_compress,     lzbench_wlz4_decompress,       lzbench_wlz4_init,       lzbench_wlz4_deinit, 0x7FFFFF00 },
     { "wzip",       "wzip 1.3.0",              "LZ77 + Huffman",              0,  13,    0, FULL_THREADING, lzbench_wzip_compress,       lzbench_wzip_decompress,       NULL,                    NULL,                0x7EEEE000 },
-    { "xz",         "xz 5.8.4",                "LZ77 + range",                0,   9,    0, FULL_THREADING, lzbench_xz_compress,         lzbench_xz_decompress,         NULL,                    NULL },
+    { "xz",         "xz 5.8.5",                "LZ77 + range",                0,   9,    0, FULL_THREADING, lzbench_xz_compress,         lzbench_xz_decompress,         NULL,                    NULL },
     { "yalz77",     "yalz77 2022-07-06",       "LZ77",                        1,  12,    0,  BENCH_POOL_MT, lzbench_yalz77_compress,     lzbench_yalz77_decompress,     NULL,                    NULL },
     { "yappy",      "yappy 2014-03-22",        "LZ77",                        1,  12,    0,   NO_THREADING, lzbench_yappy_compress,      lzbench_yappy_decompress,      lzbench_yappy_init,      NULL },
     { "zlib",       "zlib 1.4",                "LZ77 + Huffman",              1,   9,    0,  BENCH_POOL_MT, lzbench_zlib_compress,       lzbench_zlib_decompress,       NULL,                    NULL },

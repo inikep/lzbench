@@ -62,8 +62,10 @@ if(BUILD_TESTING)
         test_index_hash
         test_lzip_decoder
         test_memlimit
+        test_raw
         test_stream_buffer_decode
         test_stream_buffer_encode
+        test_stream_encoder_mt
         test_stream_flags
         test_vli
     )
@@ -74,7 +76,7 @@ if(BUILD_TESTING)
     # not possible in the Autotools build, so the test was not made to
     # support it since it would have required additional changes.
     if (XZ_MICROLZMA_ENCODER AND (XZ_MICROLZMA_DECODER
-            OR NOT "lzma1" IN_LIST DECODERS))
+            OR NOT "lzma1" IN_LIST XZ_DECODERS))
         list(APPEND LIBLZMA_TESTS test_microlzma)
     endif()
 
@@ -180,6 +182,18 @@ if(BUILD_TESTING)
         )
     endif()
 
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        add_test(NAME test_linux_cgroup.sh
+            COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_linux_cgroup.sh"
+                    "${CMAKE_CURRENT_BINARY_DIR}/xz"
+            WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+        )
+
+        set_tests_properties(test_linux_cgroup.sh PROPERTIES
+            SKIP_RETURN_CODE 77
+        )
+    endif()
+
     # The test_compress.sh based tests compress and decompress using different
     # filters so run it only if all encoders and decoders have been enabled.
     if(UNIX AND HAVE_ALL_ENCODERS AND HAVE_ALL_DECODERS)
@@ -215,6 +229,14 @@ if(BUILD_TESTING)
         # it checks if ../config.h exists. We don't want to read
         # files outside the build directory!
         file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/test_files")
+
+        # test_files.sh needs the decode_byte_by_byte program.
+        add_executable(decode_byte_by_byte tests/decode_byte_by_byte.c)
+        target_include_directories(decode_byte_by_byte PRIVATE
+            src/common
+            src/liblzma/api
+        )
+        target_link_libraries(decode_byte_by_byte PRIVATE liblzma tests_w32res)
 
         add_test(NAME test_files.sh
             COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_files.sh" ".."

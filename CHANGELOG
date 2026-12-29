@@ -17,6 +17,8 @@ v2.x.y (work-in-progress)
 - updated lzma and ppmd8 to 26.06 (7-Zip); no LZMA or PPMd source changed, compressed sizes are unchanged
 - updated memlz to 0.7 beta (2026-10-31); decompression is 8% faster and compressed sizes change; the local MinGW patch is no longer needed
 - updated tamp to 2.6.0; decompression is 12-28% faster, compressed sizes are unchanged
+- updated xz to 5.8.5; fixes a data corruption bug in the LZMA2 encoder (GHSA-vhhh-g38j-pr8q) and defects in the
+  multithreaded encoder and decoder; compression at levels 3-9 is 3-19% faster, compressed sizes are unchanged
 - updated zlib-turbo to 1.2.3; fixes inflateBack(), which lzbench does not use, so the results are unchanged
 - improvement: tamp is built with its match index on 64-bit x86 and ARM: the same output, compression is
   1.3 to 5 times faster

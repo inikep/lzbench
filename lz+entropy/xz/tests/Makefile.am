@@ -15,6 +15,7 @@ EXTRA_DIST = \
 	test_compress_generated_text \
 	test_scripts.sh \
 	test_suffix.sh \
+	test_linux_cgroup.sh \
 	xzgrep_expected_output
 
 AM_CPPFLAGS = \
@@ -39,8 +40,10 @@ check_PROGRAMS = \
 	create_compress_files \
 	test_check \
 	test_hardware \
+	test_raw \
 	test_stream_buffer_decode \
 	test_stream_buffer_encode \
+	test_stream_encoder_mt \
 	test_stream_flags \
 	test_filter_flags \
 	test_filter_str \
@@ -56,8 +59,10 @@ check_PROGRAMS = \
 TESTS = \
 	test_check \
 	test_hardware \
+	test_raw \
 	test_stream_buffer_decode \
 	test_stream_buffer_encode \
+	test_stream_encoder_mt \
 	test_stream_flags \
 	test_filter_flags \
 	test_filter_str \
@@ -71,9 +76,14 @@ TESTS = \
 	test_vli \
 	test_files.sh \
 	test_suffix.sh \
+	test_linux_cgroup.sh \
 	test_compress_generated_abc \
 	test_compress_generated_random \
 	test_compress_generated_text
+
+if COND_DECODER_LZMA1
+check_PROGRAMS += decode_byte_by_byte
+endif
 
 if COND_MICROLZMA
 check_PROGRAMS += test_microlzma
@@ -86,4 +96,5 @@ endif
 
 clean-local:
 	-rm -f compress_generated_* \
-		xzgrep_test_output xzgrep_test_1.xz xzgrep_test_2.xz
+		xzgrep_test_output xzgrep_test_1.xz xzgrep_test_2.xz \
+		xzdiff_test xzdiff_test.xz xzdiff_test_z
