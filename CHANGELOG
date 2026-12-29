@@ -1,5 +1,6 @@
 v2.x.y (work-in-progress)
 - updated AOCL-Compression to 6.0.1
+- updated lz4 to 1.12.0; lz4hc and lz4frame compress 4-7% faster at levels 4, 9 and 12, and the output of levels 9-10 changes slightly
 - fix: -R together with -m read more data than the input buffer holds
 - fix: an input whose size cannot be determined (a pipe, a FIFO) is skipped with a warning; on a 32-bit
   system so is a file too large to load, and -m and -R see the real size of a file over 4 GB
