@@ -564,6 +564,13 @@ inline int64_t lzbench_compress(lzbench_params_t *params, const std::vector<size
             return 0;
         }
 
+        if ((size_t)clen > outpart)
+        {
+            // only a codec that takes no output size can return more than outpart, as lzbench_compress_mt() checks
+            LZBENCH_PRINT(0, "Compression ERROR: incompressible data in=%zu out=%lld/%zu (in_bytes=%llu out_bytes=%zu)\n", part, (int64)clen, outpart, (uint64)(inbuf-start), sum);
+            return 0;
+        }
+
         inbuf += part;
         outbuf += clen;
         outsize -= clen;
