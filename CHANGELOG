@@ -1,4 +1,21 @@
 v2.x.y (work-in-progress)
+- fix: -R together with -m read more data than the input buffer holds
+- fix: an input whose size cannot be determined (a pipe, a FIFO) is skipped with a warning; on a 32-bit
+  system so is a file too large to load, and -m and -R see the real size of a file over 4 GB
+- fix: -r does not follow symbolic links to directories; a link into the scanned tree made every file
+  appear many times, and two such links made the scan endless
+- fix: the -v10 dump files are not written through an existing symbolic link
+- fix: control characters in a file name are printed as '?' in the result rows; a name with a comma or a
+  quote is quoted in the CSV output (-o4, -B) and '|' is escaped in the Markdown table
+- fix: gipfeli gets the size of the output buffer; data that it expands beyond it is reported as a
+  compression error
+- fix: lzlib did not finish on a chunk of 1.78 GB or more (sizes were kept in int)
+- fix: crush, lzmat, lzsse, tornado and wflz get chunks split at the size their 32-bit positions allow
+  (2 GB; crush 1.75 GB); wflz returns the decoded size instead of the expected one
+- fix: a codec that returns more than the output size it was given is reported as "Compression ERROR:
+  incompressible data" also without -T
+- fix: lzrw -4 (LZRW3) used undefined hash pointers for an input of 8 to 17 bytes
+- fix: glza failed on some inputs (e.g. 16 equal bytes), as its base symbol count was not reset between calls
 
 v2.5 (Dec 29, 2026)
 - added AOCL-Compression 6.0.0 (AMD optimized lz4/lz4hc/lzma/bzip2/snappy/zlib/zstd, prefixed aocl-)

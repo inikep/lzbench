@@ -45,7 +45,7 @@ OPTIONS
    -R
           read block/chunk size from random blocks (to estimate for large files)
    -r
-          operate recursively on directories
+          operate recursively on directories (symbolic links to directories are not followed)
    -s#
           use only compressors with compression speed over # MB {0 MB}
    -T#
