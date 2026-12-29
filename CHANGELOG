@@ -7,6 +7,8 @@ v2.x.y (work-in-progress)
 - updated AOCL-Compression to 6.0.1
 - updated brotli to 1.2.1; the decoder rejects a block switch in a stream with one block type (CVE-2026-111497);
   compressed sizes and speed are unchanged
+- updated bzip3 to 1.5.5; stricter validation of block headers and fixes for integer overflows in the LZP and RLE
+  decoders on malformed input; compressed sizes are unchanged
 - updated csc to 2026-12-21 (f1b9919d0d, upstream 3.4): new stream format, 0.2-1.7% smaller and 19-48% faster
   compression on silesia.tar; built as C++17; the two local build patches are no longer needed
 - updated libdeflate to 1.27; compression at levels 5-12 is 8% to 81% faster on silesia.tar, compressed sizes are
