@@ -13,6 +13,8 @@ v2.x.y (work-in-progress)
   compression on silesia.tar; built as C++17; the two local build patches are no longer needed
 - updated go-brrr to 1.3.1; the decoder rejects a command that runs past its metablock before returning output;
   compressed sizes and speed are unchanged
+- updated gpucompact to 1.2.0; about 3 times faster compression and 4 times faster decompression (Tesla T4,
+  source code); it now needs a GPU with compute capability 7.0 or higher (Volta or newer)
 - updated libdeflate to 1.27; compression at levels 5-12 is 8% to 81% faster on silesia.tar, compressed sizes are
   unchanged
 - updated lz4 to 1.12.0; lz4hc and lz4frame compress 4-7% faster at levels 4, 9 and 12, and the output of levels 9-10 changes slightly

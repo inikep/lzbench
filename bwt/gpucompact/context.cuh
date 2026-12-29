@@ -49,6 +49,10 @@ public:
   uint64_t *d_keys_alt = nullptr;
   int *d_diff = nullptr;
   int *d_unique_ranks = nullptr;
+  int *d_active_pos = nullptr;
+  int *d_active_pos_alt = nullptr;
+  int *d_active_sa = nullptr;
+  int *d_active_sa_alt = nullptr;
   uint8_t *d_bwt = nullptr;
   int *d_primary_idx = nullptr;
 
@@ -94,17 +98,16 @@ public:
 
 class DecompressionContext {
 public:
-  int macro_size;
-  int mini_size;
-  int L;
+  int macro_size = 0;
+  int mini_size = 0;
+  int L = 0;
   int max_chunks;
   int max_words;
 
   cudaStream_t stream = nullptr;
-  cudaEvent_t e_start = nullptr, e_end = nullptr;
-
   cudaGraph_t graph = nullptr;
   cudaGraphExec_t graph_exec = nullptr;
+  cudaEvent_t e_start = nullptr, e_end = nullptr;
 
   unsigned char *host_in = nullptr;
   unsigned char *host_out = nullptr;

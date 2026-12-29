@@ -37,6 +37,17 @@ char *lzbench_gpucompact_init(size_t insize, size_t level, size_t threads) {
     return NULL;
   }
 
+  // kernels.cu uses __match_any_sync, which needs compute capability 7.0
+  // (Volta); lzbench builds no code for older devices (see mk/gpucompact.mk).
+  int device = 0;
+  cudaDeviceProp prop;
+  if (cudaGetDevice(&device) != cudaSuccess ||
+      cudaGetDeviceProperties(&prop, device) != cudaSuccess || prop.major < 7) {
+    fprintf(stderr,
+            "gpucompact: needs a GPU with compute capability 7.0 or higher\n");
+    return NULL;
+  }
+
   GpucompactState *state = new (std::nothrow) GpucompactState();
   if (!state)
     return NULL;

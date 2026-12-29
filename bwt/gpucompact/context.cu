@@ -21,9 +21,18 @@
 #include <cmath>
 #include <cstring>
 #include <cub/cub.cuh>
+#include <thrust/iterator/counting_iterator.h>
 #include <iostream>
 #include <stdexcept>
 #include <string>
+
+namespace {
+struct MaxOp {
+  __device__ __forceinline__ int operator()(const int &a, const int &b) const {
+    return (a > b) ? a : b;
+  }
+};
+} // namespace
 
 #define CUDA_CHECK(call)                                                       \
   do {                                                                         \
@@ -62,6 +71,10 @@ CompressionContext::CompressionContext(int macro_bytes, int mini_bytes,
   CUDA_CHECK(cudaMalloc(&d_keys_alt, macro_size * sizeof(uint64_t)));
   CUDA_CHECK(cudaMalloc(&d_diff, macro_size * sizeof(int)));
   CUDA_CHECK(cudaMalloc(&d_unique_ranks, macro_size * sizeof(int)));
+  CUDA_CHECK(cudaMalloc(&d_active_pos, macro_size * sizeof(int)));
+  CUDA_CHECK(cudaMalloc(&d_active_pos_alt, macro_size * sizeof(int)));
+  CUDA_CHECK(cudaMalloc(&d_active_sa, macro_size * sizeof(int)));
+  CUDA_CHECK(cudaMalloc(&d_active_sa_alt, macro_size * sizeof(int)));
   CUDA_CHECK(cudaMalloc(&d_bwt, macro_size));
   CUDA_CHECK(cudaMalloc(&d_primary_idx, sizeof(int)));
 
@@ -89,15 +102,21 @@ CompressionContext::CompressionContext(int macro_bytes, int mini_bytes,
   CUDA_CHECK(cudaMalloc(&d_overflow_flag, sizeof(uint32_t)));
   CUDA_CHECK(cudaMallocHost(&host_overflow_flag, sizeof(uint32_t)));
 
-  size_t sort_bytes = 0, scan_bytes = 0;
+  size_t sort_bytes = 0, scan_bytes = 0, max_scan_bytes = 0, select_bytes = 0;
   cub::DoubleBuffer<uint64_t> d_keys_db(d_keys, d_keys_alt);
   cub::DoubleBuffer<int> d_sa_db(d_sa, d_sa_alt);
   cub::DeviceRadixSort::SortPairs(nullptr, sort_bytes, d_keys_db, d_sa_db,
                                   macro_size, 0, 64, stream);
   cub::DeviceScan::InclusiveSum(nullptr, scan_bytes, d_diff, d_unique_ranks,
                                 macro_size, stream);
+  cub::DeviceScan::InclusiveScan(nullptr, max_scan_bytes, d_diff,
+                                 d_unique_ranks, MaxOp(), macro_size, stream);
+  cub::DeviceSelect::Flagged(nullptr, select_bytes,
+                             thrust::counting_iterator<int>(0), d_bwt,
+                             d_active_pos, d_primary_idx, macro_size, stream);
 
-  temp_storage_bytes = std::max(sort_bytes, scan_bytes) + 65536;
+  temp_storage_bytes =
+      std::max({sort_bytes, scan_bytes, max_scan_bytes, select_bytes}) + 65536;
   CUDA_CHECK(cudaMalloc(&d_temp_storage, temp_storage_bytes));
 
   CUDA_CHECK(cudaEventCreate(&e_start));
@@ -120,6 +139,10 @@ CompressionContext::~CompressionContext() {
   cudaFree(d_keys_alt);
   cudaFree(d_diff);
   cudaFree(d_unique_ranks);
+  cudaFree(d_active_pos);
+  cudaFree(d_active_pos_alt);
+  cudaFree(d_active_sa);
+  cudaFree(d_active_sa_alt);
   cudaFree(d_bwt);
   cudaFree(d_primary_idx);
   cudaFree(d_out_symbols);
@@ -176,69 +199,83 @@ void CompressionContext::compress_chunk(int threads_comp, int mini_chunk_size) {
   cub::DoubleBuffer<uint64_t> d_keys_db(d_keys, d_keys_alt);
   cub::DoubleBuffer<int> d_sa_db(d_sa, d_sa_alt);
 
-  // PASS 0: 4-Byte Coarse Jumpstart (32-bit single-pass sort)
-  // Packs 4 consecutive cyclic bytes into uint32_t and sorts in one 32-bit pass
-  cub::DoubleBuffer<uint32_t> d_keys32_db(
-      reinterpret_cast<uint32_t *>(d_keys),
-      reinterpret_cast<uint32_t *>(d_keys_alt));
-  sa_4byte_keys_kernel<<<blocks, 256, 0, stream>>>(
-      d_data, d_keys32_db.Current(), d_sa_db.Current(), n);
+  // PASS 0: 8-Byte Coarse Jumpstart (64-bit single-pass sort)
+  sa_8byte_keys_kernel<<<blocks, 256, 0, stream>>>(
+      d_data, d_keys_db.Current(), d_sa_db.Current(), n);
 
   size_t t_bytes = temp_storage_bytes;
-  cub::DeviceRadixSort::SortPairs(d_temp_storage, t_bytes, d_keys32_db,
-                                  d_sa_db, n, 0, 32, stream);
+  cub::DeviceRadixSort::SortPairs(d_temp_storage, t_bytes, d_keys_db,
+                                  d_sa_db, n, 0, 64, stream);
 
-  sa_diff_32_kernel<<<blocks, 256, 0, stream>>>(d_keys32_db.Current(), d_diff, n);
+  int *d_sa_final = d_sa_db.Current();
+
+  sa_pass0_bucket_kernel<<<blocks, 256, 0, stream>>>(
+      d_keys_db.Current(), d_diff, d_bwt, n);
 
   t_bytes = temp_storage_bytes;
-  cub::DeviceScan::InclusiveSum(d_temp_storage, t_bytes, d_diff,
-                                d_unique_ranks, n, stream);
+  cub::DeviceScan::InclusiveScan(d_temp_storage, t_bytes, d_diff,
+                                 d_unique_ranks, MaxOp(), n, stream);
 
-  sa_rank_kernel<<<blocks, 256, 0, stream>>>(d_unique_ranks,
-                                             d_sa_db.Current(), d_rank, n);
+  sa_set_rank_kernel<<<blocks, 256, 0, stream>>>(d_unique_ranks, d_sa_final,
+                                                 d_rank, n);
 
-  bool sorted = false;
-  if (n <= 1024) {
-    CUDA_CHECK(cudaMemcpyAsync(host_last_rank, d_unique_ranks + n - 1,
-                               sizeof(int), cudaMemcpyDeviceToHost, stream));
-    CUDA_CHECK(cudaStreamSynchronize(stream));
-    if (*host_last_rank == n)
-      sorted = true;
-  }
+  t_bytes = temp_storage_bytes;
+  cub::DeviceSelect::Flagged(d_temp_storage, t_bytes,
+                             thrust::counting_iterator<int>(0), d_bwt,
+                             d_active_pos, d_primary_idx, n, stream);
 
-  // If 4-byte prefixes are not unique, continue doubling from k = 4 (skips k=1, 2)
+  CUDA_CHECK(cudaMemcpyAsync(host_last_rank, d_primary_idx, sizeof(int),
+                             cudaMemcpyDeviceToHost, stream));
+  CUDA_CHECK(cudaStreamSynchronize(stream));
+
+  int m_active = *host_last_rank;
+  bool sorted = (m_active == 0);
+
+  // Active-set doubling from k = 8 over only the remaining tied suffixes
   if (!sorted) {
-    int k = 4;
-    int max_iter = rank_bits + 2;
-    for (int iter = 0; iter < max_iter; iter++) {
-      sa_key_kernel<<<blocks, 256, 0, stream>>>(d_rank, d_sa_db.Current(),
-                                                d_keys_db.Current(), n, k,
-                                                rank_bits);
+    int *curr_pos = d_active_pos;
+    int *next_pos = d_active_pos_alt;
+
+    int k = 8;
+    while (k < n) {
+      int active_blocks = (m_active + 255) / 256;
+
+      sa_active_key_kernel<<<active_blocks, 256, 0, stream>>>(
+          d_rank, curr_pos, d_sa_final, d_keys_db.Current(), d_active_sa, n,
+          m_active, k % n, rank_bits);
+
+      cub::DoubleBuffer<int> active_sa_db(d_active_sa, d_active_sa_alt);
+      t_bytes = temp_storage_bytes;
+      cub::DeviceRadixSort::SortPairs(d_temp_storage, t_bytes, d_keys_db,
+                                      active_sa_db, m_active, 0, key_bits,
+                                      stream);
+
+      sa_active_bucket_kernel<<<active_blocks, 256, 0, stream>>>(
+          d_keys_db.Current(), curr_pos, active_sa_db.Current(), d_sa_final,
+          d_diff, d_bwt, m_active);
 
       t_bytes = temp_storage_bytes;
-      cub::DeviceRadixSort::SortPairs(d_temp_storage, t_bytes, d_keys_db, d_sa_db,
-                                      n, 0, key_bits, stream);
+      cub::DeviceScan::InclusiveScan(d_temp_storage, t_bytes, d_diff,
+                                     d_unique_ranks, MaxOp(), m_active,
+                                     stream);
 
-      sa_diff_kernel<<<blocks, 256, 0, stream>>>(d_keys_db.Current(), d_diff, n);
+      sa_set_rank_kernel<<<active_blocks, 256, 0, stream>>>(
+          d_unique_ranks, active_sa_db.Current(), d_rank, m_active);
 
       t_bytes = temp_storage_bytes;
-      cub::DeviceScan::InclusiveSum(d_temp_storage, t_bytes, d_diff,
-                                    d_unique_ranks, n, stream);
+      cub::DeviceSelect::Flagged(d_temp_storage, t_bytes, curr_pos, d_bwt,
+                                 next_pos, d_primary_idx, m_active, stream);
 
-      sa_rank_kernel<<<blocks, 256, 0, stream>>>(d_unique_ranks,
-                                                 d_sa_db.Current(), d_rank, n);
+      CUDA_CHECK(cudaMemcpyAsync(host_last_rank, d_primary_idx, sizeof(int),
+                                 cudaMemcpyDeviceToHost, stream));
+      CUDA_CHECK(cudaStreamSynchronize(stream));
 
-      // Only synchronize and poll for early exit starting at round 3 (effective prefix >= 64 bytes)
-      // or on the final iteration, allowing the GPU to queue early rounds back-to-back without CPU stalls.
-      if (iter >= 3 || n <= 1024 || iter == max_iter - 1) {
-        CUDA_CHECK(cudaMemcpyAsync(host_last_rank, d_unique_ranks + n - 1,
-                                   sizeof(int), cudaMemcpyDeviceToHost, stream));
-        CUDA_CHECK(cudaStreamSynchronize(stream));
+      m_active = *host_last_rank;
+      std::swap(curr_pos, next_pos);
 
-        if (*host_last_rank == n) {
-          sorted = true;
-          break; // Early exit when Suffix Array is 100% sorted
-        }
+      if (m_active == 0) {
+        sorted = true;
+        break;
       }
 
       k *= 2;
@@ -246,8 +283,10 @@ void CompressionContext::compress_chunk(int threads_comp, int mini_chunk_size) {
   }
 
   if (!sorted) {
-    // Input is strictly periodic (period P < n), so suffix ranks cannot be unique.
-    // Inverse BWT pointer jumping requires a single cycle of length n, so fall back to raw mode.
+    // Input is strictly periodic (period P < n), so suffix ranks cannot be
+    // unique. Inverse BWT pointer jumping requires a single cycle of length n,
+    // so fall back to raw mode.
+
     is_raw = 1;
     comp_size = n;
     std::memcpy(host_out, host_in, n);
@@ -256,8 +295,7 @@ void CompressionContext::compress_chunk(int threads_comp, int mini_chunk_size) {
     return;
   }
 
-
-  extract_bwt_kernel<<<blocks, 256, 0, stream>>>(d_sa_db.Current(), d_data,
+  extract_bwt_kernel<<<blocks, 256, 0, stream>>>(d_sa_final, d_data,
                                                  d_bwt, d_primary_idx, n);
   CUDA_CHECK(cudaMemcpyAsync(&primary_idx, d_primary_idx, sizeof(int),
                              cudaMemcpyDeviceToHost, stream));
@@ -275,24 +313,14 @@ void CompressionContext::compress_chunk(int threads_comp, int mini_chunk_size) {
       d_hist, d_p, d_prefix_p, d_max_x, d_symbol_spread, d_enc_table,
       d_dec_table, d_dec_symbol, d_next_state, L, 257);
   CUDA_CHECK(cudaMemsetAsync(d_overflow_flag, 0, sizeof(uint32_t), stream));
-  tabled_encode_kernel<<<z_blocks, threads_comp, (L + 514) * sizeof(int),
+  CUDA_CHECK(cudaMemsetAsync(d_chunk_bit_lens, 0, num_chunks * sizeof(uint32_t), stream));
+  tabled_encode_kernel<<<z_blocks, threads_comp, (L + 771) * sizeof(int),
                          stream>>>(d_out_symbols, d_chunk_sym_lens, d_out_words,
                                    d_chunk_bit_lens, d_p, d_prefix_p, d_max_x,
                                    d_enc_table, num_chunks, mini_chunk_size,
                                    max_words, L, d_overflow_flag);
   CUDA_CHECK(cudaMemcpyAsync(host_overflow_flag, d_overflow_flag,
                              sizeof(uint32_t), cudaMemcpyDeviceToHost, stream));
-  CUDA_CHECK(cudaStreamSynchronize(stream));
-
-  if (*host_overflow_flag != 0) {
-    // Bitstream overflow detected -> Fallback to Raw Mode
-    is_raw = 1;
-    comp_size = n;
-    std::memcpy(host_out, host_in, n);
-    CUDA_CHECK(cudaEventRecord(e_end, stream));
-    cudaStreamSynchronize(stream);
-    return;
-  }
 
   int c_blocks = (num_chunks + 255) / 256;
   bit_to_word_kernel<<<c_blocks, 256, 0, stream>>>(
@@ -314,7 +342,8 @@ void CompressionContext::compress_chunk(int threads_comp, int mini_chunk_size) {
   uint32_t b_len_words = total_words * 8;
   uint32_t header_total = 4 + b_len_bits + (b_len_dec * 2) + b_len_words;
 
-  if (header_total >= (uint32_t)n) {
+  if (*host_overflow_flag != 0 || header_total >= (uint32_t)n) {
+    // Bitstream overflow or expansion detected -> Fallback to Raw Mode!
     is_raw = 1;
     comp_size = n;
     std::memcpy(host_out, host_in, n);
@@ -451,9 +480,6 @@ DecompressionContext::DecompressionContext(int macro_bytes, int mini_bytes,
   // -------------------------------------------------------------------------
   CUDA_CHECK(cudaStreamSynchronize(stream));
   {
-    int blocks_u = (macro_size + 255) / 256;
-    int steps = (int)std::ceil(std::log2((double)macro_size));
-
     *host_uncomp_size = macro_size;
     *host_primary_idx = 0;
 
@@ -464,40 +490,41 @@ DecompressionContext::DecompressionContext(int macro_bytes, int mini_bytes,
     CUDA_CHECK(cudaMemcpyAsync(d_primary_idx, host_primary_idx, sizeof(int),
                                cudaMemcpyHostToDevice, stream));
 
-    int rank_bits = (int)std::ceil(std::log2((double)macro_size));
-    int key_bits = std::min(64, 8 + rank_bits);
+    int hist_blocks = (macro_size + 4095) / 4096;
+    uint32_t *d_block_hist = reinterpret_cast<uint32_t *>(d_keys);
+    uint32_t *d_block_offsets = reinterpret_cast<uint32_t *>(d_keys_alt);
 
-    dim3 grid_k(blocks_u, 1);
-    fill_key_kernel<<<grid_k, 256, 0, stream>>>(d_offsets, d_sizes, d_bwt,
-                                                d_keys, 1, rank_bits);
-    fill_sequence_kernel<<<blocks_u, 256, 0, stream>>>(
-        reinterpret_cast<int *>(d_JD_in), macro_size);
+    bwt_block_hist_kernel<<<hist_blocks, 256, 0, stream>>>(
+        d_bwt, d_block_hist, macro_size, hist_blocks);
 
-    cub::DoubleBuffer<uint64_t> keys_db(d_keys, d_keys_alt);
-    cub::DoubleBuffer<int> f_to_l_db(reinterpret_cast<int *>(d_JD_in),
-                                     reinterpret_cast<int *>(d_JD_out));
     size_t t_bytes = temp_storage_bytes;
-    cub::DeviceRadixSort::SortPairs(d_temp_storage, t_bytes, keys_db, f_to_l_db,
-                                    macro_size, 0, key_bits, stream);
+    cub::DeviceScan::ExclusiveSum(d_temp_storage, t_bytes, d_block_hist,
+                                  d_block_offsets, 256 * hist_blocks, stream);
 
-    build_lf_kernel<<<blocks_u, 256, 0, stream>>>(f_to_l_db.Current(),
-                                                  d_global_LF, macro_size);
+    bwt_scatter_lf_kernel<<<hist_blocks, 256, 0, stream>>>(
+        d_bwt, d_block_offsets, d_global_LF, macro_size, hist_blocks);
 
-    dim3 grid_p(blocks_u, 1);
-    dim3 block_p(256, 1);
-    jump_init_vec_kernel<<<grid_p, block_p, 0, stream>>>(
-        d_global_LF, d_primary_idx, d_offsets, d_sizes, d_JD_in);
+    int num_anchors = (macro_size + 127) / 128;
+    int total_anchors = num_anchors + 1;
+    int anchor_blocks = (total_anchors + 255) / 256;
+    int anchor_steps = (total_anchors > 1)
+                           ? (int)std::ceil(std::log2((double)total_anchors))
+                           : 0;
+
+    anchor_init_kernel<<<anchor_blocks, 256, 0, stream>>>(
+        d_global_LF, d_primary_idx, d_JD_in, macro_size, num_anchors);
 
     int2 *curr_JD = d_JD_in;
     int2 *next_JD = d_JD_out;
-    for (int s = 0; s < steps; s++) {
-      jump_step_vec_kernel<<<grid_p, block_p, 0, stream>>>(
-          curr_JD, next_JD, d_offsets, d_sizes);
+    for (int s = 0; s < anchor_steps; s++) {
+      anchor_jump_step_kernel<<<anchor_blocks, 256, 0, stream>>>(
+          curr_JD, next_JD, total_anchors);
       std::swap(curr_JD, next_JD);
     }
 
-    jump_scatter_vec_kernel<<<grid_p, block_p, 0, stream>>>(
-        curr_JD, d_bwt, d_data, d_primary_idx, d_offsets, d_sizes);
+    anchor_scatter_kernel<<<anchor_blocks, 256, 0, stream>>>(
+        curr_JD, d_global_LF, d_bwt, d_data, d_primary_idx, macro_size,
+        num_anchors);
 
     CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
 #if CUDART_VERSION >= 11040
@@ -567,7 +594,6 @@ bool DecompressionContext::decompress_chunk(int threads_decomp,
   if (comp_size <= 0 || uncomp_size <= 0 || uncomp_size > macro_size) {
     return false;
   }
-
   CUDA_CHECK(cudaEventRecord(e_start, stream));
 
   CUDA_CHECK(cudaMemcpyAsync(d_payload, host_in, comp_size,
@@ -576,8 +602,12 @@ bool DecompressionContext::decompress_chunk(int threads_decomp,
   if (is_raw == 1) {
     CUDA_CHECK(cudaMemcpyAsync(d_data, d_payload, comp_size,
                                cudaMemcpyDeviceToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(host_out, d_data, uncomp_size,
+                               cudaMemcpyDeviceToHost, stream));
   } else if (is_raw == 2) {
     CUDA_CHECK(cudaMemsetAsync(d_data, host_in[0], uncomp_size, stream));
+    CUDA_CHECK(cudaMemcpyAsync(host_out, d_data, uncomp_size,
+                               cudaMemcpyDeviceToHost, stream));
   } else {
     num_chunks = (uncomp_size + mini_chunk_size - 1) / mini_chunk_size;
 
@@ -618,7 +648,7 @@ bool DecompressionContext::decompress_chunk(int threads_decomp,
       }
 
       int blocks = (num_chunks + threads_decomp - 1) / threads_decomp;
-      size_t smem_size = (2 * L * sizeof(int)) + (size_t)threads_decomp * 256;
+      size_t smem_size = (2 * L * sizeof(int)) + (size_t)threads_decomp * 260;
 
       if (smem_size > 49152) {
         CUDA_CHECK(cudaFuncSetAttribute(
@@ -630,9 +660,7 @@ bool DecompressionContext::decompress_chunk(int threads_decomp,
           d_dense_words, d_word_offsets, d_chunk_bit_lengths, d_bwt,
           d_decoding_table, d_decoding_symbol, uncomp_size, mini_chunk_size, L);
     }
-  }
 
-  if (is_raw == 0) {
     *host_uncomp_size = uncomp_size;
     *host_primary_idx = primary_idx;
 
@@ -644,48 +672,47 @@ bool DecompressionContext::decompress_chunk(int threads_decomp,
       CUDA_CHECK(cudaMemcpyAsync(d_primary_idx, host_primary_idx, sizeof(int),
                                  cudaMemcpyHostToDevice, stream));
 
-      int rank_bits = (int)std::ceil(std::log2((double)uncomp_size));
-      int key_bits = std::min(64, 8 + rank_bits);
-      int blocks_u = (uncomp_size + 255) / 256;
+      int hist_blocks = (uncomp_size + 4095) / 4096;
+      uint32_t *d_block_hist = reinterpret_cast<uint32_t *>(d_keys);
+      uint32_t *d_block_offsets = reinterpret_cast<uint32_t *>(d_keys_alt);
 
-      dim3 grid_k(blocks_u, 1);
-      fill_key_kernel<<<grid_k, 256, 0, stream>>>(d_offsets, d_sizes, d_bwt,
-                                                  d_keys, 1, rank_bits);
-      fill_sequence_kernel<<<blocks_u, 256, 0, stream>>>(
-          reinterpret_cast<int *>(d_JD_in), uncomp_size);
+      bwt_block_hist_kernel<<<hist_blocks, 256, 0, stream>>>(
+          d_bwt, d_block_hist, uncomp_size, hist_blocks);
 
-      cub::DoubleBuffer<uint64_t> keys_db(d_keys, d_keys_alt);
-      cub::DoubleBuffer<int> f_to_l_db(reinterpret_cast<int *>(d_JD_in),
-                                       reinterpret_cast<int *>(d_JD_out));
       size_t t_bytes = temp_storage_bytes;
-      cub::DeviceRadixSort::SortPairs(d_temp_storage, t_bytes, keys_db,
-                                      f_to_l_db, uncomp_size, 0, key_bits, stream);
+      cub::DeviceScan::ExclusiveSum(d_temp_storage, t_bytes, d_block_hist,
+                                    d_block_offsets, 256 * hist_blocks, stream);
 
-      build_lf_kernel<<<blocks_u, 256, 0, stream>>>(f_to_l_db.Current(),
-                                                    d_global_LF, uncomp_size);
+      bwt_scatter_lf_kernel<<<hist_blocks, 256, 0, stream>>>(
+          d_bwt, d_block_offsets, d_global_LF, uncomp_size, hist_blocks);
 
-      dim3 grid_p(blocks_u, 1);
-      dim3 block_p(256, 1);
-      jump_init_vec_kernel<<<grid_p, block_p, 0, stream>>>(
-          d_global_LF, d_primary_idx, d_offsets, d_sizes, d_JD_in);
+      int num_anchors = (uncomp_size + 127) / 128;
+      int total_anchors = num_anchors + 1;
+      int anchor_blocks = (total_anchors + 255) / 256;
+      int anchor_steps = (total_anchors > 1)
+                             ? (int)std::ceil(std::log2((double)total_anchors))
+                             : 0;
+
+      anchor_init_kernel<<<anchor_blocks, 256, 0, stream>>>(
+          d_global_LF, d_primary_idx, d_JD_in, uncomp_size, num_anchors);
 
       int2 *curr_JD = d_JD_in;
       int2 *next_JD = d_JD_out;
-      int steps = (int)std::ceil(std::log2(uncomp_size));
-
-      for (int s = 0; s < steps; s++) {
-        jump_step_vec_kernel<<<grid_p, block_p, 0, stream>>>(
-            curr_JD, next_JD, d_offsets, d_sizes);
+      for (int s = 0; s < anchor_steps; s++) {
+        anchor_jump_step_kernel<<<anchor_blocks, 256, 0, stream>>>(
+            curr_JD, next_JD, total_anchors);
         std::swap(curr_JD, next_JD);
       }
 
-      jump_scatter_vec_kernel<<<grid_p, block_p, 0, stream>>>(
-          curr_JD, d_bwt, d_data, d_primary_idx, d_offsets, d_sizes);
+      anchor_scatter_kernel<<<anchor_blocks, 256, 0, stream>>>(
+          curr_JD, d_global_LF, d_bwt, d_data, d_primary_idx, uncomp_size,
+          num_anchors);
     }
+
+    CUDA_CHECK(cudaMemcpyAsync(host_out, d_data, uncomp_size,
+                               cudaMemcpyDeviceToHost, stream));
   }
 
-  CUDA_CHECK(cudaMemcpyAsync(host_out, d_data, uncomp_size,
-                             cudaMemcpyDeviceToHost, stream));
   CUDA_CHECK(cudaEventRecord(e_end, stream));
   return true;
 }
