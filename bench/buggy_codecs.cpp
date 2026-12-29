@@ -115,15 +115,37 @@ int64_t lzbench_csc_decompress(char *inbuf, size_t insize, char *outbuf, size_t 
 #ifndef BENCH_REMOVE_GIPFELI
 #include "lz+entropy/gipfeli/gipfeli.h"
 
+// A Sink that writes to a flat array of a known size. The gipfeli API cannot be told to
+// stop, so data that does not fit is dropped and reported by overflow().
+class lzbench_gipfeli_sink : public util::compression::Sink
+{
+public:
+    lzbench_gipfeli_sink(char* dest, size_t size) : dest_(dest), left_(size), overflow_(false) {}
+    virtual void Append(const char* data, size_t n)
+    {
+        if (overflow_ || n > left_) { overflow_ = true; return; }
+        if (data != dest_) memcpy(dest_, data, n);
+        dest_ += n;
+        left_ -= n;
+    }
+    bool overflow() const { return overflow_; }
+
+private:
+    char* dest_;
+    size_t left_;
+    bool overflow_;
+};
+
 int64_t lzbench_gipfeli_compress(char *inbuf, size_t insize, char *outbuf, size_t outsize, codec_options_t *codec_options)
 {
     int64_t res;
     util::compression::Compressor *gipfeli = util::compression::NewGipfeliCompressor();
     if (gipfeli)
     {
-        util::compression::UncheckedByteArraySink sink((char*)outbuf);
+        lzbench_gipfeli_sink sink(outbuf, outsize);
         util::compression::ByteArraySource src((const char*)inbuf, insize);
         res = gipfeli->CompressStream(&src, &sink);
+        if (sink.overflow()) res = 0; // the compressed data is larger than outsize
         delete gipfeli;
     }
     else res=0;
@@ -136,9 +158,9 @@ int64_t lzbench_gipfeli_decompress(char *inbuf, size_t insize, char *outbuf, siz
     util::compression::Compressor *gipfeli = util::compression::NewGipfeliCompressor();
     if (gipfeli)
     {
-        util::compression::UncheckedByteArraySink sink((char*)outbuf);
+        lzbench_gipfeli_sink sink(outbuf, outsize);
         util::compression::ByteArraySource src((const char*)inbuf, insize);
-        if (gipfeli->UncompressStream(&src, &sink))
+        if (gipfeli->UncompressStream(&src, &sink) && !sink.overflow())
             res = outsize;
         delete gipfeli;
     }
