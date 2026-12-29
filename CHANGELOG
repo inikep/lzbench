@@ -1,4 +1,9 @@
 v2.x.y (work-in-progress)
+- added aceapex_cm (levels 1-2), the context mixing profile of aceapex, and level 9 of aceapex_fast
+- updated aceapex to 2.14.0; aceapex_fast writes the same bytes and decompresses levels 1-2 7-10% faster;
+  aceapex (levels 1-4) adds a 4-byte checksum to every zstd frame (+0.001% on silesia.tar, up to +2% with -b1),
+  decompresses 6-7% slower and compresses levels 1, 2 and 4 about 7% faster; the library renumbered its levels
+  in 2.8.0, the lzbench levels mean what they did
 - updated AOCL-Compression to 6.0.1
 - updated brotli to 1.2.1; the decoder rejects a block switch in a stream with one block type (CVE-2026-111497);
   compressed sizes and speed are unchanged

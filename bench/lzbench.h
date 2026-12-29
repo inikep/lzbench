@@ -184,8 +184,9 @@ static const compressor_desc_t comp_desc[] =
      //                                                                      last_level,       mt_mode,
      // name,       name_version,    algorithm,                     first_level,  additional_param,  compress_func,               decompress_func,               init_func,               deinit_func,             max_input_size
     { "memcpy",     "memcpy",                  "copy",                        0,   0,    0,  BENCH_POOL_MT, lzbench_memcpy,              lzbench_memcpy,                NULL,                    NULL },
-    { "aceapex",    "aceapex 2.6.6",           "LZ77 + FSE/Huffman",          1,   4,    0, FULL_THREADING, lzbench_aceapex_compress,    lzbench_aceapex_decompress,    lzbench_aceapex_init,    lzbench_aceapex_deinit },
-    { "aceapex_fast","aceapex 2.6.6 fast",      "LZ77",                        1,   8,    0, FULL_THREADING, lzbench_aceapex_compress,    lzbench_aceapex_decompress,    lzbench_aceapex_fast_init, lzbench_aceapex_deinit },
+    { "aceapex",    "aceapex 2.14.0",          "LZ77 + FSE/Huffman",          1,   4,    0, FULL_THREADING, lzbench_aceapex_compress,    lzbench_aceapex_decompress,    lzbench_aceapex_init,    lzbench_aceapex_deinit },
+    { "aceapex_fast","aceapex 2.14.0 fast",     "LZ77",                        1,   9,    0, FULL_THREADING, lzbench_aceapex_compress,    lzbench_aceapex_decompress,    lzbench_aceapex_fast_init, lzbench_aceapex_deinit },
+    { "aceapex_cm", "aceapex 2.14.0 cm",       "CM",                          1,   2,    0, FULL_THREADING, lzbench_aceapex_compress,    lzbench_aceapex_decompress,    lzbench_aceapex_cm_init, lzbench_aceapex_deinit },
     { "aceapex_cuda","aceapex_cuda 0.9",       "LZ77 + FSE/Huffman",          1,   2,    0,  NO_THREADING,  lzbench_aceapex_compress,    lzbench_aceapex_cuda_decompress, lzbench_aceapex_cuda_init, lzbench_aceapex_cuda_deinit },
 #ifndef BENCH_REMOVE_AOCL
     { "aocl-lz4",   "aocl-lz4 6.0.1",          "LZ77",                        0,   0,    0,  BENCH_POOL_MT, lzbench_aocl_lz4_compress,   lzbench_aocl_lz4_decompress,   lzbench_aocl_lz4_init,   lzbench_aocl_lz4_deinit },
@@ -415,7 +416,7 @@ static const alias_desc_t alias_desc[] =
               "slz_deflate,1/uz_turbo,1/wzip,0/xz,0/zlib,1/zlib-ng,1/zlib-turbo,1/zling,0/zmash,1/zstd_fast,-5/zstd,1/zxc,1/" \
   /* SYMMETR */ "bsc1/bzip2,1/bzip3,1/density,1/indexed_bzip2,1/lbzip2,1/ppmd8,1/skim" },
     { "SLOW", "Lists very slow compressors.",
-              "memcpy/glza/kitten-red,16,22/krapfli" },
+              "memcpy/aceapex_cm/glza/kitten-red,16,22/krapfli" },
     { "BUGGY", "Lists potentially unstable codecs that may cause segmentation faults.",
               "memcpy/csc/gipfeli/lzmat/lzrw/lzsse8fast/wflz/yappy" }, // these can SEGFAULT
     { "POPULAR", "Includes commonly used compressors.",

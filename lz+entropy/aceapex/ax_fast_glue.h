@@ -4,9 +4,15 @@
 #pragma once
 #include "ax_fast.h"
 #include "ax_fast_enc.h"
+#include "ax_fast_wide.h"   // ax_fast_dec_block: decoder A (AVX2, min match 5) or axf_dec_block
 
-// Public level numbers 11..18 select the fast profile at its levels 1..8 (aceapex.h); 0 = not the fast profile.
-static inline int ax_fast_level(int level) { return level >= 11 && level <= 18 ? level - 10 : 0; }
+// Internal level numbers 11..19 select the fast profile at its levels 1..9 (public 1..9, aceapex.h); 0 = not the fast profile.
+// PARSE-1 (word of Yakiv 11.12): public level 10 (internal 20) = fast 10, PARSE-1 with level 1's minimum match. Public 20 stays
+// unlisted (falls back to the default profile, as 15-19 and 24 and above).
+static const int AX_P1_L1_INTERNAL = 20;
+static inline int ax_fast_level(int level) {   // internal (2.7.x) numbers; 19 = fast 9 (public level 9, 2.8.x)
+    if (level == AX_P1_L1_INTERNAL) return 10;
+    return level >= 11 && level <= 19 ? level - 10 : 0; }
 
 // src -> blocks (header + table are written by the caller from the vector). false: bad level.
 static bool ax_fast_encode(const uint8_t* src, size_t n, int flevel, int threads,
@@ -71,8 +77,8 @@ static void* ax_fast_dec_worker(void* arg) {
         const uint32_t b = j->next.fetch_add(1); if (b >= j->b1 || j->err.load()) break;
         uint8_t* d = j->dst + (size_t)(b - j->b0) * j->a.bs;
         if (j->gbase) { const uint64_t o = axf_boff(&j->a, b) - j->gz0, e = axf_boff(&j->a, b + 1) - j->gz0;
-            if (!axf_dec_block(j->gbase + o, (size_t)(e - o), d, axf_block_len(&j->a, b), j->a.mm)) j->err = 1; }
-        else if (!axf_dec_block_of(&j->a, b, d)) j->err = 1;
+            if (!ax_fast_dec_block(j->gbase + o, (size_t)(e - o), d, axf_block_len(&j->a, b), j->a.mm)) j->err = 1; }
+        else if (!ax_fast_dec_block_of(&j->a, b, d)) j->err = 1;
     }
     return nullptr;
 }
@@ -120,7 +126,7 @@ static void* ax_fast_rg_worker(void* arg) {
             uint64_t pos = r->offset; const uint64_t end = r->offset + r->length; uint8_t* out = (uint8_t*)r->dst; int64_t st = 0;
             while (pos < end) {
                 const uint64_t b = pos / a.bs;
-                if (b != cur) { cur = ~0ull; if (!axf_dec_block_of(&a, (uint32_t)b, blk.data())) { st = -2; break; } cur = b; }
+                if (b != cur) { cur = ~0ull; if (!ax_fast_dec_block_of(&a, (uint32_t)b, blk.data())) { st = -2; break; } cur = b; }
                 const uint64_t bst = b * a.bs; uint64_t take = bst + a.bs - pos; if (take > end - pos) take = end - pos;
                 memcpy(out, blk.data() + (pos - bst), (size_t)take); out += take; pos += take;
             }
@@ -171,7 +177,7 @@ static int64_t ax_fast_stream(aceapex_read_fn rd, void* rctx, aceapex_write_fn w
             if (!rdv(zb, need + z0, z1 - z0)) { rc = -2; break; }
             if (!ax_fast_decode_blocks(a, b0, b1, ob.data(), T, zb.data(), z0)) { rc = -2; break; }   // block b at zb + (boff[b] - z0)
             const size_t n = (size_t)(std::min<uint64_t>((uint64_t)b1 * a.bs, a.orig) - (uint64_t)b0 * a.bs);
-            if (xs) XXH3_64bits_update(xs, ob.data(), n);
+            if (xs) ax_xxh3_update(xs, ob.data(), n);
             if (wr(wctx, ob.data(), n) != 0) { rc = -1; break; }
             b0 = b1;
         }

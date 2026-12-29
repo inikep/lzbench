@@ -4105,7 +4105,11 @@ typedef uint64x2_t xxh_aliasing_uint64x2_t XXH_ALIASING;
 #if defined(__aarch64__) && defined(__GNUC__) && !defined(__clang__)
 XXH_FORCE_INLINE uint64x2_t XXH_vld1q_u64(void const* ptr) /* silence -Wcast-align */
 {
-    return *(xxh_aliasing_uint64x2_t const *)ptr;
+    /* ACEAPEX change to xxHash 0.8.3 (ARMSAN-1), as proposed upstream in Cyan4973/xxHash#1199: the load goes through an unaligned
+     * type. uint64x2_t keeps a 16-byte alignment, and XXH3 passes pointers without it - undefined behaviour in C, reported by
+     * UBSan (-fsanitize=alignment) on every input above 240 bytes. The instructions are the same unaligned loads. */
+    typedef uint64x2_t xxh_unaligned_uint64x2_t XXH_ALIASING __attribute__((__aligned__(1)));
+    return *(xxh_unaligned_uint64x2_t const *)ptr;
 }
 #else
 XXH_FORCE_INLINE uint64x2_t XXH_vld1q_u64(void const* ptr)
