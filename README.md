@@ -105,7 +105,7 @@ sources, the Notes column says so.
 | [skim 0.1.0](https://github.com/vantorrewannes/skim) | 2026-06-07 | Linux x86-64 and macOS only — requires the [Zig](https://ziglang.org) compiler |
 | [slz 1.4.0](http://www.libslz.org/) | 2026-11-25 | Emits a gzip/deflate-compatible stream |
 | [snappy 1.3.1](https://github.com/google/snappy) | 2026-09-18 | |
-| [tamp 2.3.0](https://github.com/BrianPugh/tamp) | 2026-07-09 | |
+| [tamp 2.6.0](https://github.com/BrianPugh/tamp) | 2026-11-09 | 64-bit x86 and ARM: built with the optional match index (`TAMP_MATCH_INDEX`), which gives the same output faster |
 | [tornado 0.6a](https://encode.su/threads/231-FreeArc-compression-suite-%284x4-Tornado-REP-Delta-Dict-%29) | 2014-03-08 | Disabled on RISC-V unless the target does misaligned access at full speed (a native build asks the kernel via the hwprobe syscall; a cross build leaves it disabled); such a build is then not portable to a slower RISC-V machine |
 | [ucl 1.03](http://www.oberhumer.com/opensource/ucl/) | 2004-07-20 | |
 | [ultrazip 0.671.2](https://gitlab.com/ultrazip/ultrazip/-/tags/v0.671.2) | 2026-12-26 | Apache-2.0; Rust 1.95+, skipped for 32-bit, cross-compiled and Windows builds. Includes only Turbo (`uz_turbo`, levels 1-9, 64 MiB segments) with zero external crate dependencies; built through `ultrazip-ffi` C ABI; workspace and `uz-models` manifests trimmed in lzbench (`cb`/`cc`/`cm` codecs and dev-dependencies removed) |

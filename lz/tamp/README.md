@@ -89,7 +89,8 @@ install, are small, and are incredibly fast.
 Download the appropriate `.mpy` file from the
 [release page](https://github.com/BrianPugh/tamp/releases).
 
-- Match the micropython version.
+- Match the `.mpy` version to your micropython version: `mpy6.3` for v1.23+,
+  `mpy6.2` for v1.22, `mpy6.1` for v1.20-v1.21.
 - Match the architecture to the microcontroller (e.g. `armv6m` for a pi pico).
 
 Rename the file to `tamp.mpy` and transfer it to your board. If using
@@ -98,13 +99,41 @@ following to `pyproject.toml`.
 
 ```toml
 [tool.belay.dependencies]
-tamp = "https://github.com/BrianPugh/tamp/releases/download/v1.7.0/tamp-1.7.0-mpy1.23-armv6m.mpy"
+tamp = "https://github.com/BrianPugh/tamp/releases/download/v2.6.0/tamp-2.6.0-mpy6.3-armv6m.mpy"
 ```
 
 ## C
 
 Copy the `tamp/_c_src/tamp` folder into your project. For more information, see
 [the documentation](https://tamp.readthedocs.io/en/latest/c_library.html).
+
+### Zephyr
+
+Tamp is a
+[Zephyr module](https://docs.zephyrproject.org/latest/develop/modules.html). Add
+it to your `west.yml`:
+
+```yaml
+manifest:
+  remotes:
+    - name: brianpugh
+      url-base: https://github.com/BrianPugh
+  projects:
+    - name: tamp
+      remote: brianpugh
+      revision: main # pin to a release tag or commit
+      path: modules/lib/tamp
+```
+
+Then enable it in `prj.conf`:
+
+```
+CONFIG_TAMP=y
+```
+
+`CONFIG_TAMP_COMPRESSOR` and `CONFIG_TAMP_DECOMPRESSOR` (both default `y`)
+select which halves get compiled. Include the headers as `"tamp/compressor.h"`
+and `"tamp/decompressor.h"`.
 
 # Usage
 
@@ -300,6 +329,10 @@ window buffer, but are implementation-specific and ignored for clarity here.
 Tamp uses significantly less memory than ZLib, and half the memory of
 Heatshrink.
 
+On 64-bit x86_64/aarch64, the Python package and CLI additionally allocate a
+compression match index (about 128 KB plus 6 bytes per window byte) for faster
+compression; output is unchanged. Embedded builds don't use it.
+
 ## Runtime
 
 As a rough benchmark, here is the performance (in seconds) of these different
@@ -336,6 +369,10 @@ speed Tamp can achieve. In all tests, a 1KB window (10 bit) was used.
 Tamp resulted in a **50841** byte archive, while Micropython's builtin `deflate`
 resulted in a larger, **59442** byte archive.
 
+See
+[devices/BENCHMARKS.md](https://github.com/BrianPugh/tamp/blob/main/devices/BENCHMARKS.md)
+for this benchmark across various hardware.
+
 ## Binary Size
 
 To give an idea on the resulting binary sizes, Tamp and other libraries were
@@ -361,3 +398,10 @@ buffer-looping functions (like `tamp_compressor_compress`) that Heatshrink lacks
 ## Acknowledgement
 
 - Thanks @BitsForPeople for the esp32-optimized compressor implementation.
+
+## License
+
+Tamp is dual-licensed under either the
+[Apache License 2.0](https://github.com/BrianPugh/tamp/blob/main/LICENSE-APACHE)
+or the [MIT License](https://github.com/BrianPugh/tamp/blob/main/LICENSE-MIT),
+at your option.

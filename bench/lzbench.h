@@ -301,7 +301,7 @@ static const compressor_desc_t comp_desc[] =
     { "slz_gzip",   "slz_gzip 1.4.0",          "LZ77 + Huffman",              1,   4,    1,  BENCH_POOL_MT, lzbench_slz_compress,        lzbench_slz_decompress,        NULL,                    NULL },
     { "slz_zlib",   "slz_zlib 1.4.0",          "LZ77 + Huffman",              1,   4,    0,  BENCH_POOL_MT, lzbench_slz_compress,        lzbench_slz_decompress,        NULL,                    NULL },
     { "snappy",     "snappy 1.3.1",            "LZ77",                        0,   0,    0,  BENCH_POOL_MT, lzbench_snappy_compress,     lzbench_snappy_decompress,     NULL,                    NULL },
-    { "tamp",       "tamp 2.3.0",              "LZ77",                        8,  15,    0,  BENCH_POOL_MT, lzbench_tamp_compress,       lzbench_tamp_decompress,       lzbench_tamp_init,       lzbench_tamp_deinit },
+    { "tamp",       "tamp 2.6.0",              "LZ77",                        8,  15,    0,  BENCH_POOL_MT, lzbench_tamp_compress,       lzbench_tamp_decompress,       lzbench_tamp_init,       lzbench_tamp_deinit },
     { "tornado",    "tornado 0.6a",            "LZ77 (+ Huffman/arithmetic)", 1,  16,    0,   NO_THREADING, lzbench_tornado_compress,    lzbench_tornado_decompress,    NULL,                    NULL,                    0x7FFF0000 },
     { "ucl_nrv2b",  "ucl_nrv2b 1.03",          "LZ77",                        1,   9,    0,  BENCH_POOL_MT, lzbench_ucl_nrv2b_compress,  lzbench_ucl_nrv2b_decompress,  NULL,                    NULL },
     { "ucl_nrv2d",  "ucl_nrv2d 1.03",          "LZ77",                        1,   9,    0,  BENCH_POOL_MT, lzbench_ucl_nrv2d_compress,  lzbench_ucl_nrv2d_decompress,  NULL,                    NULL },

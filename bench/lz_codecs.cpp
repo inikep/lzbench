@@ -822,9 +822,14 @@ int64_t lzbench_snappy_decompress(char *inbuf, size_t insize, char *outbuf, size
 #include "lz/tamp/compressor.h"
 #include "lz/tamp/decompressor.h"
 
+// the window, followed by the compressor's match index when tamp is built with it
 char* lzbench_tamp_init(size_t, size_t level, size_t)
 {
-    return (char*) malloc(1 << level);
+#if TAMP_MATCH_INDEX
+    return (char*) malloc(((size_t)1 << level) + TAMP_MATCH_INDEX_SIZE(level));
+#else
+    return (char*) malloc((size_t)1 << level);
+#endif
 }
 
 void lzbench_tamp_deinit(char* workmem)
@@ -845,6 +850,9 @@ int64_t lzbench_tamp_compress(char *inbuf, size_t insize, char *outbuf, size_t o
     };
     TampCompressor compressor;
     tamp_compressor_init(&compressor, &conf, (unsigned char *)codec_options->work_mem);
+#if TAMP_MATCH_INDEX
+    tamp_compressor_set_match_index(&compressor, codec_options->work_mem + ((size_t)1 << codec_options->level));
+#endif
 
     tamp_compressor_compress_and_flush(
             &compressor,

@@ -63,7 +63,32 @@ typedef struct TampCompressor {
     // unrelated functions. The ESP32 variant keeps it inline (free in WARM-section padding).
     uint8_t last_was_flush;
 #endif
+#if TAMP_MATCH_INDEX
+    uint16_t *match_index;  // Optional caller-provided hash-chain index; see tamp_compressor_set_match_index.
+#endif
 } TampCompressor;
+
+#if TAMP_MATCH_INDEX
+#if TAMP_ESP32 || TAMP_USE_EMBEDDED_MATCH || \
+    !(defined(__x86_64__) || defined(__aarch64__) || defined(_M_X64) || defined(_M_ARM64))
+#error "TAMP_MATCH_INDEX is only supported with the desktop 64-bit match finder"
+#endif
+
+/** Bytes of index memory tamp_compressor_set_match_index needs for a window of 2^window_bits bytes. */
+#define TAMP_MATCH_INDEX_SIZE(window_bits) ((65536 + 3 * ((size_t)1 << (window_bits))) * sizeof(uint16_t))
+
+/**
+ * @brief Speed up compression with a hash-chain index over the window.
+ *
+ * Output is byte-identical to compressing without an index. Call after
+ * tamp_compressor_init; init and tamp_compressor_reset_dictionary detach the index,
+ * so call again after either to keep using it.
+ *
+ * @param[in,out] compressor Initialized compressor.
+ * @param[in] buffer At least TAMP_MATCH_INDEX_SIZE(conf.window) bytes, 2-byte aligned.
+ */
+void tamp_compressor_set_match_index(TampCompressor *compressor, void *buffer);
+#endif
 
 /**
  * @brief Initialize Tamp Compressor object.
@@ -77,7 +102,8 @@ typedef struct TampCompressor {
  * @param[in] conf Compressor configuration. Set to NULL for default (window=10, literal=8).
  * @param[in] window Pre-allocated window buffer. Size must agree with conf->window.
  *                   If conf.use_custom_dictionary is true, then the window must be
- *                   externally initialized.
+ *                   externally initialized, and every byte must fit in conf->literal
+ *                   bits (not validated; wider bytes can corrupt the output).
  *
  * @return Tamp Status Code. Returns TAMP_INVALID_CONF if an invalid conf state is provided.
  */
@@ -130,7 +156,14 @@ void tamp_compressor_sink(TampCompressor *compressor, const unsigned char *input
  * as many whole-bytes as possible from this buffer. After this flush, there remains up to 7 bits,
  * to which the current call's compressed token/literal is added to.
  *
- * A 3-byte output buffer should be able to handle any compressor configuration.
+ * The above bound covers literals and standard tokens. With conf.extended (the default), an
+ * extended-match token is up to 33 bits, and poll only starts writing one when at least 6 bytes
+ * of output space remain after the leading partial flush; with less it returns TAMP_OUTPUT_FULL
+ * without making progress.
+ *
+ * A 3-byte output buffer handles any configuration with conf.extended=false; use at least
+ * 6 bytes when conf.extended is set. With a 3-5 byte buffer, an extended compressor stops
+ * making progress at the first extended match.
  *
  * @param[in,out] compressor TampCompressor object to perform compression with.
  * @param[out] output Pointer to a pre-allocated buffer to hold the output compressed data.
