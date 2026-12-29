@@ -46,14 +46,21 @@ int64_t lzbench_cuda_memcpy(char *inbuf, size_t insize, char *outbuf, size_t out
 #include "misc/glza/GLZAcomp.h"
 #include "misc/glza/GLZAdecode.h"
 
+// GLZAmodel.c counts the base symbols of a stream in this global and never sets it back to 0.
+// The GLZA tool runs once per process; lzbench calls the coder many times, so it resets the
+// count itself before each call.
+extern "C" uint8_t NumBaseSymbols;
+
 int64_t lzbench_glza_compress(char *inbuf, size_t insize, char *outbuf, size_t outsize, codec_options_t *codec_options)
 {
+    NumBaseSymbols = 0;
     if (GLZAcomp(insize, (uint8_t *)inbuf, &outsize, (uint8_t *)outbuf, (FILE *)0, NULL) == 0) return(0);
     return outsize;
 }
 
 int64_t lzbench_glza_decompress(char *inbuf, size_t insize, char *outbuf, size_t outsize, codec_options_t *codec_options)
 {
+    NumBaseSymbols = 0;
     if (GLZAdecode(insize, (uint8_t *)inbuf, &outsize, (uint8_t *)outbuf, (FILE *)0, NULL) == 0) return(0);
     return outsize;
 }
