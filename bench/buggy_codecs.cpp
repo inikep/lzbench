@@ -273,6 +273,8 @@ int64_t lzbench_wflz_compress(char *inbuf, size_t insize, char *outbuf, size_t o
     int64_t res;
     if (!workmem)
         return 0;
+    if (insize > UINT32_MAX) // wfLZ takes the size as uint32_t
+        return 0;
 
     if (codec_options->level == 0)
         res = wfLZ_CompressFast((const uint8_t*)inbuf, insize, (uint8_t*)outbuf, (uint8_t*)workmem, 0);
@@ -284,8 +286,13 @@ int64_t lzbench_wflz_compress(char *inbuf, size_t insize, char *outbuf, size_t o
 
 int64_t lzbench_wflz_decompress(char *inbuf, size_t insize, char *outbuf, size_t outsize, codec_options_t *codec_options)
 {
+    // wfLZ_Decompress() takes no output size and returns nothing: use the size in the header
+    const uint32_t decomplen = wfLZ_GetDecompressedSize((const uint8_t*)inbuf);
+    if (decomplen == 0 || decomplen > outsize)
+        return 0;
+
     wfLZ_Decompress((const uint8_t*)inbuf, (uint8_t*)outbuf);
-    return outsize;
+    return decomplen;
 }
 
 #endif // BENCH_REMOVE_WFLZ
