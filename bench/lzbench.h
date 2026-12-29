@@ -219,7 +219,7 @@ static const compressor_desc_t comp_desc[] =
     { "bzip2",      "bzip2 1.0.8",             "BWT + Huffman",               1,   9,    0,  BENCH_POOL_MT, lzbench_bzip2_compress,      lzbench_bzip2_decompress,      NULL,                    NULL },
     { "bzip3",      "bzip3 1.5.4",             "BWT + CM",                    1,  10,    0,  BENCH_POOL_MT, lzbench_bzip3_compress,      lzbench_bzip3_decompress,      NULL,                    NULL },
     { "crush",      "crush 1.0",               "LZ77",                        0,   2,    0,   NO_THREADING, lzbench_crush_compress,      lzbench_crush_decompress,      NULL,                    NULL,                    0x70000000 },
-    { "csc",        "csc 2016-10-13",          "LZ77 + range",                1,   5,    0,  BENCH_POOL_MT, lzbench_csc_compress,        lzbench_csc_decompress,        NULL,                    NULL },
+    { "csc",        "csc 2026-12-21",          "LZ77 + range",                1,   5,    0,  BENCH_POOL_MT, lzbench_csc_compress,        lzbench_csc_decompress,        NULL,                    NULL },
     { "cudaMemcpy", "cudaMemcpy",              "copy",                        0,   0,    0,  BENCH_POOL_MT, lzbench_cuda_memcpy,         lzbench_cuda_memcpy,           lzbench_cuda_init,       lzbench_cuda_deinit },
     { "density",    "density 0.16.6",          "dictionary",                  1,   3,    0,  BENCH_POOL_MT, lzbench_density_compress,    lzbench_density_decompress,    lzbench_density_init,    lzbench_density_deinit },
     { "fastlz",     "fastlz 0.5.0",            "LZ77",                        1,   2,    0,  BENCH_POOL_MT, lzbench_fastlz_compress,     lzbench_fastlz_decompress,     NULL,                    NULL },

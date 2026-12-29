@@ -125,7 +125,7 @@ sources, the Notes column says so.
 
 | Compressor | Last update | Notes |
 | :--- | :--- | :--- |
-| [csc 2016-10-13](https://github.com/fusiyuan2010/CSC) | 2016-10-13 | Build fixed in lzbench (SSE intrinsics header, 7-Zip type guards). Disabled on macOS — segfaults with Apple LLVM 7.3.0 (clang-703.0.31) |
+| [csc 2026-12-21 (f1b9919d0d)](https://github.com/fusiyuan2010/CSC) | 2026-12-21 | Disabled on macOS — segfaults with Apple LLVM 7.3.0 (clang-703.0.31) |
 | [gipfeli 2016-08-16](https://github.com/google/gipfeli) | 2016-08-16 | Decompression file mismatch when compiled with GCC 14.2 using -O3 |
 | [lzmat 1.01 v1.0](https://github.com/nemequ/lzmat) | 2008-07-08 | Build fixed in lzbench for 64-bit (pointer arithmetic truncated through `MP_U32`). Decompression bugs; may segfault with GCC 4.9+ using -O3 |
 | [lzrw 15-Jul-1991](https://en.wikipedia.org/wiki/LZRW) | 1991-07-15 | Fixed in lzbench: LZRW3 used undefined hash pointers for inputs of 8 to 17 bytes. May segfault with GCC 4.9+ using -O3 |

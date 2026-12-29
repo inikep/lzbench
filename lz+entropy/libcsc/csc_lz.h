@@ -5,31 +5,24 @@
 
 class Model;
 
-class LZ
-{
-public:
+class LZ {
+  public:
     int Init(const CSCProps *p, Model *model, ISzAlloc *alloc);
     void EncodeNormal(uint8_t *src, uint32_t size, uint32_t lz_mode);
-    bool IsDuplicateBlock(uint8_t *src,uint32_t size);
-    void DuplicateInsert(uint8_t *src,uint32_t size);
+    bool IsDuplicateBlock(uint8_t *src, uint32_t size);
 
     void Reset(void);
     void Destroy(void);
     uint32_t wnd_curpos_;
 
-private:
+  private:
     ISzAlloc *alloc_;
-    uint8_t  *wnd_;
+    uint8_t *wnd_;
     uint32_t rep_dist_[4];
     uint32_t wnd_size_;
-    uint32_t curblock_endpos;
     uint32_t good_len_;
-    uint32_t bt_cyc_;
-    uint32_t ht_cyc_;
     Model *model_;
 
-    // New LZ77 Algorithm====================================
-// ============== OPTIMAL ====
     struct APUnit {
         uint32_t dist;
         uint32_t state;
@@ -39,7 +32,7 @@ private:
         uint32_t lit;
         uint32_t rep_dist[4];
     };
-// ===========================
+
     static const int AP_LIMIT = 2048;
     APUnit apunits_[AP_LIMIT + 1];
 
@@ -54,6 +47,4 @@ private:
     MFUnit *appt_;
 };
 
-
 #endif
-

@@ -5,4 +5,3 @@
 extern ISzAlloc *default_alloc;
 
 #endif
-
