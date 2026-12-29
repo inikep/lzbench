@@ -955,6 +955,16 @@ void lzbench_process_mem_blocks(lzbench_params_t *params, size_t max_chunk_size,
 }
 
 
+/* Size of an open file; -1 when it cannot be determined (a pipe, a FIFO, a terminal). */
+static int64_t get_open_file_size(FILE* in)
+{
+    if (fseeko(in, 0L, SEEK_END) != 0) return -1;
+    int64_t size = ftello(in);
+    rewind(in);
+    return size;
+}
+
+
 int lzbench_join(lzbench_params_t* params, const char** inFileNames, unsigned ifnIdx, char* encoder_list)
 {
     bench_rate_t rate;
@@ -965,11 +975,16 @@ int lzbench_join(lzbench_params_t* params, const char** inFileNames, unsigned if
     FILE* in;
     const char* pch;
 
-    totalsize = UTIL_getTotalFileSize(inFileNames, ifnIdx);
-    if (totalsize == 0) {
+    uint64_t total_file_size = UTIL_getTotalFileSize(inFileNames, ifnIdx);
+    if (total_file_size == 0) {
         printf("Could not find input files\n");
         return 1;
     }
+    if (total_file_size > SIZE_MAX - PAD_SIZE) { // only on a 32-bit system
+        printf("The input files are too large to join in memory\n");
+        return 2;
+    }
+    totalsize = total_file_size;
 
     inbuf = (uint8_t*)alloc_and_touch(totalsize + PAD_SIZE, false);
 
@@ -994,15 +1009,19 @@ int lzbench_join(lzbench_params_t* params, const char** inFileNames, unsigned if
             continue;
         }
 
-        fseeko(in, 0L, SEEK_END);
-        insize = ftello(in);
-        rewind(in);
+        int64_t file_size = get_open_file_size(in);
+        if (file_size < 0) {
+            fprintf(stderr, "warning: cannot get the size of %s, skipping\n", inFileNames[i]);
+            fclose(in);
+            continue;
+        }
 
-        if (inpos + insize > totalsize) {
-            printf("ERROR: inpos=%llu + insize=%llu > totalsize=%llu\n", (uint64)inpos, (uint64)insize, (uint64)totalsize);
+        if ((uint64_t)file_size > totalsize - inpos) {
+            printf("ERROR: inpos=%llu + insize=%llu > totalsize=%llu\n", (uint64)inpos, (uint64)file_size, (uint64)totalsize);
+            fclose(in);
             goto _clean;
         }
-        insize = fread(inbuf+inpos, 1, insize, in);
+        insize = fread(inbuf+inpos, 1, (size_t)file_size, in);
         file_sizes.push_back(insize);
         inpos += insize;
         fclose(in);
@@ -1030,7 +1049,8 @@ _clean:
 int lzbench_main(lzbench_params_t* params, const char** inFileNames, unsigned ifnIdx, char* encoder_list)
 {
     bench_rate_t rate;
-    size_t insize, real_insize;
+    size_t insize;
+    uint64_t real_insize; // the file can be larger than size_t holds on a 32-bit system
     uint8_t *inbuf;
     std::vector<size_t> file_sizes;
     FILE* in;
@@ -1053,14 +1073,23 @@ int lzbench_main(lzbench_params_t* params, const char** inFileNames, unsigned if
 
         InitTimer(rate);
 
-        fseeko(in, 0L, SEEK_END);
-        real_insize = ftello(in);
-        rewind(in);
+        int64_t file_size = get_open_file_size(in);
+        if (file_size < 0) {
+            fprintf(stderr, "warning: cannot get the size of %s, skipping\n", inFileNames[i]);
+            fclose(in);
+            continue;
+        }
+        real_insize = file_size;
 
         if (i == 0) print_header(params);
 
         if (params->mem_limit && real_insize > params->mem_limit)
             insize = params->mem_limit;
+        else if (real_insize > SIZE_MAX - PAD_SIZE) {
+            fprintf(stderr, "warning: %s is too large to load, please use -m option, skipping\n", inFileNames[i]);
+            fclose(in);
+            continue;
+        }
         else
             insize = real_insize;
 
