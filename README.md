@@ -114,7 +114,7 @@ sources, the Notes column says so.
 | [yalz77 2022-07-06](https://github.com/ivan-tkatchev/yalz77) | 2022-07-06 | |
 | [zlib 1.4](http://zlib.net) | 2026-11-04 | |
 | [zlib-ng 2.3.3](https://github.com/zlib-ng/zlib-ng) | 2026-02-03 | |
-| [zlib-turbo 1.2.2](https://github.com/icodywu/zlib-turbo) | 2026-11-10 | Built with `Z_PREFIX`; levels 1-9 give zlib 1.4's output, also with `-I#` |
+| [zlib-turbo 1.2.3](https://github.com/icodywu/zlib-turbo) | 2026-11-20 | Built with `Z_PREFIX`; levels 1-9 give zlib 1.4's output, also with `-I#` |
 | [zling 2018-10-12](https://github.com/richox/libzling) | 2018-10-12 | Build fixed in lzbench (missing `<functional>` include). Disabled on big-endian PowerPC; not recommended for production use (per author) |
 | [zmash 0.0.3](https://github.com/ptweezy/zmash) | 2026-12-28 | DEFLATE in Rust. Requires the Rust toolchain 1.100+ (skipped for 32-bit, cross-compiled and Windows builds). Built through a small C ABI of lzbench's own, `zmash-ffi`; manifest trimmed in lzbench |
 | [zpaq 7.15](https://github.com/zpaq/zpaq) | 2016-08-17 | Slower on non-x86 — built with `-DNOJIT` (x86-only JIT, portable interpreter elsewhere) |
