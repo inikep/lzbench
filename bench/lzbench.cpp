@@ -19,6 +19,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <thread> // this_thread::yield
+#include <fcntl.h> // open, O_NOFOLLOW
 
 
 int g_exit_result = 0; // global variable
@@ -486,6 +487,21 @@ inline int64_t lzbench_decompress_mt(ThreadPool& pool, lzbench_params_t *params,
 }
 #endif // #ifndef DISABLE_THREADING
 
+/* Opens a diagnostic dump (-v10) for writing. The dumps have fixed names in the current
+ * directory, so a symbolic link that already has that name is not followed. */
+static FILE* fopen_dump(const char* name)
+{
+#ifdef O_NOFOLLOW
+    int fd = open(name, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0644);
+    if (fd < 0) return NULL;
+    FILE* f = fdopen(fd, "wb");
+    if (!f) close(fd);
+    return f;
+#else
+    return fopen(name, "wb");
+#endif
+}
+
 // time_blocks (-B) is a template parameter so the default loop is free of per-chunk checks
 template <bool time_blocks>
 inline int64_t lzbench_compress(lzbench_params_t *params, const std::vector<size_t>& chunk_sizes, compress_func compress, std::vector<size_t> &compr_sizes, uint8_t *inbuf, uint8_t *outbuf, size_t outsize, codec_options_t *codec_options, bench_rate_t rate)
@@ -549,7 +565,7 @@ inline int64_t lzbench_decompress(lzbench_params_t *params, const std::vector<si
 
 #ifndef NDEBUG
         if (params->verbose >= 10) {
-            FILE *f = fopen("last_to_decomp", "wb");
+            FILE *f = fopen_dump("last_to_decomp");
             if (f) fwrite(inbuf, 1, part, f), fclose(f);
         }
 #endif
@@ -801,7 +817,7 @@ void lzbench_process_single_codec(ThreadPool& pool, int numThreads, lzbench_para
                 size_t err_size = MIN(insize, (cmn+1)*max_chunk_size);
                 err_size -= cmn*max_chunk_size;
                 printf("ERROR: fwrite %llu-%llu to %s\n", (uint64)(cmn*max_chunk_size), (uint64)(cmn*max_chunk_size+err_size), text);
-                FILE *f = fopen(text, "wb");
+                FILE *f = fopen_dump(text);
                 if (f) fwrite(decomp+cmn*max_chunk_size, 1, err_size, f), fclose(f);
                 exit(1);
             }
