@@ -113,9 +113,9 @@ void print_header(lzbench_params_t *params)
     {
         case CSV:
             if (params->show_speed)
-                printf("Compressor name,Compression speed,Decompression speed,Original size,Compressed size,Ratio%s,Filename\n", mem ? ",Compression memory,Decompression memory" : "");
+                printf("Compressor name,Compression speed,Decompression speed,Original size,Compressed size,Ratio%s,Filename\n", mem ? ",Compression memory in bytes,Decompression memory in bytes" : "");
             else
-                printf("Compressor name,Compression time in us,Decompression time in us,Original size,Compressed size,Ratio%s,Filename\n", mem ? ",Compression memory,Decompression memory" : ""); break;
+                printf("Compressor name,Compression time in us,Decompression time in us,Original size,Compressed size,Ratio%s,Filename\n", mem ? ",Compression memory in bytes,Decompression memory in bytes" : ""); break;
             break;
         case TURBOBENCH:
             printf("  Compressed  Ratio   Cspeed   Dspeed         Compressor name%s Filename\n", mem ? "    Comp. mem  Decomp. mem" : "");
@@ -171,9 +171,10 @@ static std::string format_memory_cells(const lzbench_params_t *params, const str
     char text[80];
     switch (params->textformat)
     {
-        case CSV:       snprintf(text, sizeof(text), ",%lld,%lld", (long long)row.cmem, (long long)row.dmem); break;
+        case CSV: // empty when not measured
+            return "," + (row.cmem < 0 ? "" : std::to_string(row.cmem)) + "," + (row.dmem < 0 ? "" : std::to_string(row.dmem));
         case MARKDOWN:
-        case MARKDOWN2: snprintf(text, sizeof(text), "%11s |%12s |", c.c_str(), d.c_str()); break;
+        case MARKDOWN2: snprintf(text, sizeof(text), "%12s |%12s |", c.c_str(), d.c_str()); break;
         default:        snprintf(text, sizeof(text), "%13s%13s", c.c_str(), d.c_str()); break;
     }
     return text;
@@ -418,7 +419,7 @@ void print_stats(lzbench_params_t *params, const compressor_desc_t* desc, int le
     LZBENCH_PRINT(9, "ALL best_ctime=%llu best_dtime=%llu\n", (uint64)((comp_error)?0:best_ctime), (uint64)((decomp_error)?0:best_dtime));
     params->results.push_back(string_table_t(col1_algname, (comp_error)?0:best_ctime, (decomp_error)?0:best_dtime, outsize, insize, format_filename(params->in_filename, params->textformat), used_comp_threads, used_decomp_threads, used_codec_threads));
     params->results.back().cmem = comp_error ? -1 : cmem;
-    params->results.back().dmem = decomp_error || params->compress_only ? -1 : dmem;
+    params->results.back().dmem = decomp_error ? -1 : dmem;
     if (params->show_speed)
         print_speed(params, params->results[params->results.size()-1]);
     else
@@ -709,7 +710,7 @@ void lzbench_process_single_codec(ThreadPool& pool, int numThreads, lzbench_para
 
     // before init(), so that what it allocates counts; the buffers are already resident
     const int64_t mem_start = params->show_memory ? memusage_current() : -1;
-    int64_t cmem = -1, dmem = -1;
+    int64_t cmem = -1, dmem = -1, dmem_start = -1;
 
     if (desc->init) {
         for (int i = 0; i < numThreads; i++) {
@@ -817,25 +818,34 @@ void lzbench_process_single_codec(ThreadPool& pool, int numThreads, lzbench_para
     while (true);
 
 
-    if (mem_start >= 0) {
-        cmem = MAX(memusage_peak() - mem_start, 0);
-        // decompress with fresh state, so that what compression allocated does not count
-        if (desc->init && desc->deinit) {
-            for (int i = 0; i < numThreads; i++) {
-                desc->deinit(workmems[i]);
-                workmems[i] = nullptr;
-            }
-            memusage_current(); // give the freed memory back before init() allocates again
-            for (int i = 0; i < numThreads; i++) {
-                workmems[i] = desc->init(effective_max_chunk_size, param1, param2);
-                if (!workmems[i]) {
-                    LZBENCH_PRINT(0, "ERROR in %s: initialization failed\n", desc->name);
-                    goto done;
+    cmem = memusage_extra(mem_start);
+    if (mem_start >= 0 && !params->compress_only) {
+        if (desc->keep_state) {
+            memusage_current(); // restart the peak only: the state is part of what decompression needs
+            dmem_start = mem_start;
+        }
+        else {
+            // decompress with fresh state, so that what compression allocated does not count
+            if (desc->init && desc->deinit) {
+                for (int i = 0; i < numThreads; i++) {
+                    desc->deinit(workmems[i]);
+                    workmems[i] = nullptr;
                 }
             }
-            codec_options.work_mem = workmems[0];
+            dmem_start = memusage_current();
+            if (desc->init && desc->deinit) {
+                for (int i = 0; i < numThreads; i++) {
+                    workmems[i] = desc->init(effective_max_chunk_size, param1, param2);
+                    if (!workmems[i]) {
+                        LZBENCH_PRINT(0, "ERROR in %s: initialization failed\n", desc->name);
+                        decomp_error = true;
+                        g_exit_result = 11; // lzbench will return 11 to shell
+                        goto stats;
+                    }
+                }
+                codec_options.work_mem = workmems[0];
+            }
         }
-        memusage_current(); // restart the peak
     }
 
     total_d_iters = 0;
@@ -928,7 +938,7 @@ void lzbench_process_single_codec(ThreadPool& pool, int numThreads, lzbench_para
     }
     while (true);
 
-    if (mem_start >= 0) dmem = MAX(memusage_peak() - mem_start, 0);
+    dmem = memusage_extra(dmem_start);
 
 stats:
 #ifndef DISABLE_THREADING
@@ -1275,7 +1285,7 @@ void usage(lzbench_params_t* params)
     fprintf(stdout, "  -iX,Y set min. number of compression and decompression iterations {%d, %d}\n", params->c_iters, params->d_iters);
     fprintf(stdout, "  -j    join files in memory but compress them independently (for many small files)\n");
     fprintf(stdout, "  -l    list of available compressors and aliases\n");
-    fprintf(stdout, "  --memory  show each codec's peak extra memory (Linux and macOS)\n");
+    fprintf(stdout, "  --memory  show the peak extra memory of each codec; speeds may be lower (Linux and macOS)\n");
     fprintf(stdout, "  -m#   set memory limit to # MB {no limit}\n");
     fprintf(stdout, "  -o#   output text format 1=Markdown, 2=text, 3=text+origSize, 4=CSV {%d}\n", params->textformat);
     fprintf(stdout, "  -p#   print time for all iterations: 1=fastest 2=average 3=median {%d}\n", params->timetype);

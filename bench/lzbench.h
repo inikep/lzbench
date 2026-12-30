@@ -159,6 +159,7 @@ typedef struct
     init_func init;
     deinit_func deinit;
     size_t max_input_size;
+    bool keep_state;         // decompress() needs what compress() left in the state of init()
 } compressor_desc_t;
 
 
@@ -284,7 +285,7 @@ static const compressor_desc_t comp_desc[] =
     { "misa77ec",   "misa77ec 0.9.0",          "LZ77 + Huffman",             11,  13,    0,  BENCH_POOL_MT, lzbench_misa77_compress,     lzbench_misa77_decompress,     NULL,                    NULL },
     { "mzstd",      "mzstd 0.2.20",            "LZ77 + FSE/Huffman",          1,  22,    0,  BENCH_POOL_MT, lzbench_mzstd_compress,      lzbench_mzstd_decompress,      NULL,                    NULL },
     { "mzstd_fast", "mzstd 0.2.20 --fast",     "LZ77 + FSE/Huffman",         -5,  -1,    0,  BENCH_POOL_MT, lzbench_mzstd_compress,      lzbench_mzstd_decompress,      NULL,                    NULL },
-    { "nvcomp_lz4", "nvcomp_lz4 2.2.0",        "LZ77",                        0,   7,    0,  BENCH_POOL_MT, lzbench_nvcomp_compress,     lzbench_nvcomp_decompress,     lzbench_nvcomp_init,     lzbench_nvcomp_deinit },
+    { "nvcomp_lz4", "nvcomp_lz4 2.2.0",        "LZ77",                        0,   7,    0,  BENCH_POOL_MT, lzbench_nvcomp_compress,     lzbench_nvcomp_decompress,     lzbench_nvcomp_init,     lzbench_nvcomp_deinit, 0, true }, // the compressed chunk sizes
     { "openzl_u8",      "openzl 0.3.0 -p u8",      "field LZ + FSE/Huffman",      0,   0,    0,  BENCH_POOL_MT, lzbench_openzl_compress,     lzbench_openzl_decompress,     lzbench_openzl_init_integer(uint8_t),  lzbench_openzl_deinit },
     { "openzl_i8",      "openzl 0.3.0 -p i8",      "field LZ + FSE/Huffman",      0,   0,    0,  BENCH_POOL_MT, lzbench_openzl_compress,     lzbench_openzl_decompress,     lzbench_openzl_init_integer(int8_t),   lzbench_openzl_deinit },
     { "openzl_le_u16",  "openzl 0.3.0 -p le-u16",  "field LZ + FSE/Huffman",      0,   0,    0,  BENCH_POOL_MT, lzbench_openzl_compress,     lzbench_openzl_decompress,     lzbench_openzl_init_integer(uint16_t), lzbench_openzl_deinit },

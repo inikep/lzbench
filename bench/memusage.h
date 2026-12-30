@@ -44,24 +44,30 @@ static int64_t memusage_status(const char* key)
 }
 #endif
 
-// Call first in main(). macOS keeps large freed blocks for reuse, which would
-// hide what a codec allocates; that is only turned off at startup, so restart.
+// Call first in main(). The allocator keeps freed memory for reuse, which would
+// hide what the next codec allocates, so with --memory make it return the memory.
 static void memusage_setup(int argc, char** argv)
 {
+    bool show_memory = false;
+    for (int i = 1; i < argc && argv[i][0] == '-'; i++)
+        if (strcmp(argv[i], "--memory") == 0) show_memory = true;
+    if (!show_memory) return;
+
 #if defined(__APPLE__)
-    if (getenv("MallocLargeCache")) return;
-    for (int i = 1; i < argc; i++)
-        if (strcmp(argv[i], "--memory") == 0) {
-            char path[4096];
-            uint32_t size = sizeof(path);
-            setenv("MallocLargeCache", "0", 1);
-            if (_NSGetExecutablePath(path, &size) == 0) execv(path, argv);
-            perror("--memory: cannot restart, the figures may be too low");
-            return;
-        }
-#else
-    (void)argc;
-    (void)argv;
+    // read only when a process starts, so restart; an unknown setting is ignored
+    if (getenv("LZBENCH_MEMORY_RESTARTED")) return;
+    setenv("LZBENCH_MEMORY_RESTARTED", "1", 1);
+    setenv("MallocLargeCache", "0", 1);
+    setenv("MallocMediumZone", "0", 1);
+    setenv("MallocZeroOnFree", "0", 1);
+    char path[4096];
+    uint32_t size = sizeof(path);
+    if (_NSGetExecutablePath(path, &size) == 0) execv(path, argv);
+    fprintf(stderr, "--memory: cannot restart lzbench, the figures may be too low\n");
+#elif defined(__GLIBC__)
+    // glibc raises this threshold as large blocks are freed, and then keeps such
+    // blocks; malloc_trim() does not return the top of the arenas of other threads
+    mallopt(M_MMAP_THRESHOLD, 128 * 1024);
 #endif
 }
 
@@ -99,6 +105,14 @@ static int64_t memusage_peak(void)
 #else
     return -1;
 #endif
+}
+
+// the highest use since memusage_current() returned start, less start
+static int64_t memusage_extra(int64_t start)
+{
+    const int64_t peak = start < 0 ? -1 : memusage_peak();
+    if (peak < 0) return -1;
+    return peak > start ? peak - start : 0;
 }
 
 #endif // LZBENCH_MEMUSAGE_H

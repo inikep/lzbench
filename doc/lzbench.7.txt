@@ -35,8 +35,19 @@ OPTIONS
    -l
           list of available compressors and aliases
    --memory
-          show the peak extra memory used by compression and decompression
-          (Linux and macOS)
+          show the peak extra memory used by compression and decompression: how
+          far the resident memory of lzbench rises above its level before each of
+          them, without the input and output buffers. Linux and macOS only; "-"
+          (empty in CSV) means not measured. Please note:
+          - Freed memory is returned to the system at once, which can make codecs
+            slower. Measure speed without this option.
+          - The figures are approximate. Differences below about 1 MB mean little,
+            and Linux counts pages in batches per CPU, so with many CPUs (e.g. 128)
+            the error can reach several MB.
+          - Memory that a codec never frees, such as static buffers, counts only the
+            first time it runs (e.g. crush), so run such a codec once per process.
+          - With -T, the figures vary with how many blocks are in work at once.
+          - Memory of a GPU is not included.
    -m#
           set memory limit to # MB {no limit}
    -o#
