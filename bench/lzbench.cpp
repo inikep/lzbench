@@ -9,6 +9,7 @@
 
 #include "lzbench.h"
 #include "util.h"
+#include "memusage.h"
 #include "cpuid1.h"
 #include "threadpool.h"
 
@@ -97,18 +98,27 @@ static size_t max_limited_chunk_overhead(size_t insize) {
     return overhead;
 }
 
+static std::string format_memory(int64_t bytes)
+{
+    char text[32] = "-";
+    if (bytes >= 0) snprintf(text, sizeof(text), "%.2f MB", bytes / 1000000.0);
+    return text;
+}
+
+
 void print_header(lzbench_params_t *params)
 {
+    const bool mem = params->show_memory;
     switch (params->textformat)
     {
         case CSV:
             if (params->show_speed)
-                printf("Compressor name,Compression speed,Decompression speed,Original size,Compressed size,Ratio,Filename\n");
+                printf("Compressor name,Compression speed,Decompression speed,Original size,Compressed size,Ratio%s,Filename\n", mem ? ",Compression memory,Decompression memory" : "");
             else
-                printf("Compressor name,Compression time in us,Decompression time in us,Original size,Compressed size,Ratio,Filename\n"); break;
+                printf("Compressor name,Compression time in us,Decompression time in us,Original size,Compressed size,Ratio%s,Filename\n", mem ? ",Compression memory,Decompression memory" : ""); break;
             break;
         case TURBOBENCH:
-            printf("  Compressed  Ratio   Cspeed   Dspeed         Compressor name Filename\n");
+            printf("  Compressed  Ratio   Cspeed   Dspeed         Compressor name%s Filename\n", mem ? "    Comp. mem  Decomp. mem" : "");
             break;
         case TEXT:
         case TEXT_FULL:
@@ -124,9 +134,9 @@ void print_header(lzbench_params_t *params)
                 threads_format = "       ";
 
             if (params->textformat == TEXT)
-                printf("Compressor name %s Compress. Decompress. Compr. size  Ratio Filename\n", threads_format.c_str());
+                printf("Compressor name %s Compress. Decompress. Compr. size  Ratio%s Filename\n", threads_format.c_str(), mem ? "    Comp. mem  Decomp. mem" : "");
             else
-                printf("Compressor name %s Compress. Decompress.  Orig. size  Compr. size  Ratio Filename\n", threads_format.c_str());
+                printf("Compressor name %s Compress. Decompress.  Orig. size  Compr. size  Ratio%s Filename\n", threads_format.c_str(), mem ? "    Comp. mem  Decomp. mem" : "");
             break;
         }
         case MARKDOWN:
@@ -141,15 +151,32 @@ void print_header(lzbench_params_t *params)
             } else {
                 threads_format = line_format = "      ";
             }
-            printf("| Compressor name   %s| Compression| Decompress.| Compr. size | Ratio | Filename |\n", threads_format.c_str());
-            printf("| ---------------   %s| -----------| -----------| ----------- | ----- | -------- |\n", line_format.c_str());
+            printf("| Compressor name   %s| Compression| Decompress.| Compr. size | Ratio |%s Filename |\n", threads_format.c_str(), mem ? "   Comp. mem | Decomp. mem |" : "");
+            printf("| ---------------   %s| -----------| -----------| ----------- | ----- |%s -------- |\n", line_format.c_str(), mem ? " ----------- | ----------- |" : "");
             break;
         }
         case MARKDOWN2:
-            printf("| Compressor name         | Ratio | Compression| Decompress.|\n");
-            printf("| ---------------         | ------| -----------| ---------- |\n");
+            printf("| Compressor name         | Ratio | Compression| Decompress.|%s\n", mem ? "   Comp. mem | Decomp. mem |" : "");
+            printf("| ---------------         | ------| -----------| ---------- |%s\n", mem ? " ----------- | ----------- |" : "");
             break;
     }
+}
+
+
+// the --memory columns of a result row, empty without --memory
+static std::string format_memory_cells(const lzbench_params_t *params, const string_table_t& row)
+{
+    if (!params->show_memory) return "";
+    const std::string c = format_memory(row.cmem), d = format_memory(row.dmem);
+    char text[80];
+    switch (params->textformat)
+    {
+        case CSV:       snprintf(text, sizeof(text), ",%lld,%lld", (long long)row.cmem, (long long)row.dmem); break;
+        case MARKDOWN:
+        case MARKDOWN2: snprintf(text, sizeof(text), "%11s |%12s |", c.c_str(), d.c_str()); break;
+        default:        snprintf(text, sizeof(text), "%13s%13s", c.c_str(), d.c_str()); break;
+    }
+    return text;
 }
 
 
@@ -160,12 +187,14 @@ void print_speed(lzbench_params_t *params, string_table_t& row)
     dspeed = (!row.col3_dtime) ? 0 : (row.col5_origsize * 1000.0 / row.col3_dtime);
     ratio = row.col4_comprsize * 100.0 / row.col5_origsize;
 
+    const std::string mem = format_memory_cells(params, row);
+
     switch (params->textformat)
     {
         case CSV:
-            printf("%s,%.2f,%.2f,%llu,%llu,%.2f,%s\n", row.col1_algname.c_str(), cspeed, dspeed, (unsigned long long)row.col5_origsize, (unsigned long long)row.col4_comprsize, ratio, row.col6_filename.c_str()); break;
+            printf("%s,%.2f,%.2f,%llu,%llu,%.2f%s,%s\n", row.col1_algname.c_str(), cspeed, dspeed, (unsigned long long)row.col5_origsize, (unsigned long long)row.col4_comprsize, ratio, mem.c_str(), row.col6_filename.c_str()); break;
         case TURBOBENCH:
-            printf("%12llu %6.1f%9.2f%9.2f  %22s %s\n", (unsigned long long)row.col4_comprsize, ratio, cspeed, dspeed, row.col1_algname.c_str(), row.col6_filename.c_str()); break;
+            printf("%12llu %6.1f%9.2f%9.2f  %22s%s %s\n", (unsigned long long)row.col4_comprsize, ratio, cspeed, dspeed, row.col1_algname.c_str(), mem.c_str(), row.col6_filename.c_str()); break;
         case TEXT:
         case TEXT_FULL:
             printf("%-23s", row.col1_algname.c_str());
@@ -191,9 +220,9 @@ void print_speed(lzbench_params_t *params, string_table_t& row)
                 printf("      ERROR");
             }
             if (params->textformat == TEXT_FULL)
-                printf("%12llu %12llu %6.2f %s\n", (unsigned long long) row.col5_origsize, (unsigned long long)row.col4_comprsize, ratio, row.col6_filename.c_str());
+                printf("%12llu %12llu %6.2f%s %s\n", (unsigned long long) row.col5_origsize, (unsigned long long)row.col4_comprsize, ratio, mem.c_str(), row.col6_filename.c_str());
             else
-                printf("%12llu %6.2f %s\n", (unsigned long long)row.col4_comprsize, ratio, row.col6_filename.c_str());
+                printf("%12llu %6.2f%s %s\n", (unsigned long long)row.col4_comprsize, ratio, mem.c_str(), row.col6_filename.c_str());
             break;
         case MARKDOWN:
             printf("| %-23s ", row.col1_algname.c_str());
@@ -222,7 +251,7 @@ void print_speed(lzbench_params_t *params, string_table_t& row)
             } else {
                 printf("|      ERROR ");
             }
-            printf("|%12llu |%6.2f | %-s|\n", (unsigned long long)row.col4_comprsize, ratio, row.col6_filename.c_str());
+            printf("|%12llu |%6.2f |%s %-s|\n", (unsigned long long)row.col4_comprsize, ratio, mem.c_str(), row.col6_filename.c_str());
             break;
         case MARKDOWN2:
             ratio = 1.0*row.col5_origsize / row.col4_comprsize;
@@ -241,7 +270,7 @@ void print_speed(lzbench_params_t *params, string_table_t& row)
             } else {
                 printf("|      ERROR ");
             }
-            printf("|\n");
+            printf("|%s\n", mem.c_str());
             break;
     }
 }
@@ -253,12 +282,14 @@ void print_time(lzbench_params_t *params, string_table_t& row)
     uint64_t ctime = row.col2_ctime / 1000;
     uint64_t dtime = row.col3_dtime / 1000;
 
+    const std::string mem = format_memory_cells(params, row);
+
     switch (params->textformat)
     {
         case CSV:
-            printf("%s,%llu,%llu,%llu,%llu,%.2f,%s\n", row.col1_algname.c_str(), (unsigned long long)ctime, (unsigned long long)dtime,  (unsigned long long) row.col5_origsize, (unsigned long long)row.col4_comprsize, ratio, row.col6_filename.c_str()); break;
+            printf("%s,%llu,%llu,%llu,%llu,%.2f%s,%s\n", row.col1_algname.c_str(), (unsigned long long)ctime, (unsigned long long)dtime,  (unsigned long long) row.col5_origsize, (unsigned long long)row.col4_comprsize, ratio, mem.c_str(), row.col6_filename.c_str()); break;
         case TURBOBENCH:
-            printf("%12llu %6.1f%9llu%9llu  %22s %s\n", (unsigned long long)row.col4_comprsize, ratio, (unsigned long long)ctime, (unsigned long long)dtime, row.col1_algname.c_str(), row.col6_filename.c_str()); break;
+            printf("%12llu %6.1f%9llu%9llu  %22s%s %s\n", (unsigned long long)row.col4_comprsize, ratio, (unsigned long long)ctime, (unsigned long long)dtime, row.col1_algname.c_str(), mem.c_str(), row.col6_filename.c_str()); break;
         case TEXT:
         case TEXT_FULL:
             printf("%-23s", row.col1_algname.c_str());
@@ -268,9 +299,9 @@ void print_time(lzbench_params_t *params, string_table_t& row)
             else
                 printf("%8llu us", (unsigned long long)dtime);
             if (params->textformat == TEXT_FULL)
-                printf("%12llu %12llu %6.2f %s\n", (unsigned long long) row.col5_origsize, (unsigned long long)row.col4_comprsize, ratio, row.col6_filename.c_str());
+                printf("%12llu %12llu %6.2f%s %s\n", (unsigned long long) row.col5_origsize, (unsigned long long)row.col4_comprsize, ratio, mem.c_str(), row.col6_filename.c_str());
             else
-                printf("%12llu %6.2f %s\n", (unsigned long long)row.col4_comprsize, ratio, row.col6_filename.c_str());
+                printf("%12llu %6.2f%s %s\n", (unsigned long long)row.col4_comprsize, ratio, mem.c_str(), row.col6_filename.c_str());
             break;
         case MARKDOWN:
         case MARKDOWN2:
@@ -280,7 +311,7 @@ void print_time(lzbench_params_t *params, string_table_t& row)
                 printf("|      ERROR ");
             else
                 printf("|%8llu us ", (unsigned long long)dtime);
-            printf("|%12llu |%6.2f | %-s|\n", (unsigned long long)row.col4_comprsize, ratio, row.col6_filename.c_str());
+            printf("|%12llu |%6.2f |%s %-s|\n", (unsigned long long)row.col4_comprsize, ratio, mem.c_str(), row.col6_filename.c_str());
             break;
     }
 }
@@ -352,7 +383,7 @@ static void write_block_times(lzbench_params_t *params, const char* algname)
         LZBENCH_PRINT(0, "ERROR: cannot write dump file %s\n", params->dump_block_file);
 }
 
-void print_stats(lzbench_params_t *params, const compressor_desc_t* desc, int level, std::vector<uint64_t> &ctime, std::vector<uint64_t> &dtime, size_t insize, size_t outsize, bool comp_error, bool decomp_error, int used_comp_threads, int used_decomp_threads, int used_codec_threads)
+void print_stats(lzbench_params_t *params, const compressor_desc_t* desc, int level, std::vector<uint64_t> &ctime, std::vector<uint64_t> &dtime, size_t insize, size_t outsize, bool comp_error, bool decomp_error, int used_comp_threads, int used_decomp_threads, int used_codec_threads, int64_t cmem, int64_t dmem)
 {
     std::string col1_algname;
     std::sort(ctime.begin(), ctime.end());
@@ -386,6 +417,8 @@ void print_stats(lzbench_params_t *params, const compressor_desc_t* desc, int le
 
     LZBENCH_PRINT(9, "ALL best_ctime=%llu best_dtime=%llu\n", (uint64)((comp_error)?0:best_ctime), (uint64)((decomp_error)?0:best_dtime));
     params->results.push_back(string_table_t(col1_algname, (comp_error)?0:best_ctime, (decomp_error)?0:best_dtime, outsize, insize, format_filename(params->in_filename, params->textformat), used_comp_threads, used_decomp_threads, used_codec_threads));
+    params->results.back().cmem = comp_error ? -1 : cmem;
+    params->results.back().dmem = decomp_error || params->compress_only ? -1 : dmem;
     if (params->show_speed)
         print_speed(params, params->results[params->results.size()-1]);
     else
@@ -674,6 +707,10 @@ void lzbench_process_single_codec(ThreadPool& pool, int numThreads, lzbench_para
         return;
     }
 
+    // before init(), so that what it allocates counts; the buffers are already resident
+    const int64_t mem_start = params->show_memory ? memusage_current() : -1;
+    int64_t cmem = -1, dmem = -1;
+
     if (desc->init) {
         for (int i = 0; i < numThreads; i++) {
             workmems[i] = desc->init(effective_max_chunk_size, param1, param2);
@@ -780,6 +817,27 @@ void lzbench_process_single_codec(ThreadPool& pool, int numThreads, lzbench_para
     while (true);
 
 
+    if (mem_start >= 0) {
+        cmem = MAX(memusage_peak() - mem_start, 0);
+        // decompress with fresh state, so that what compression allocated does not count
+        if (desc->init && desc->deinit) {
+            for (int i = 0; i < numThreads; i++) {
+                desc->deinit(workmems[i]);
+                workmems[i] = nullptr;
+            }
+            memusage_current(); // give the freed memory back before init() allocates again
+            for (int i = 0; i < numThreads; i++) {
+                workmems[i] = desc->init(effective_max_chunk_size, param1, param2);
+                if (!workmems[i]) {
+                    LZBENCH_PRINT(0, "ERROR in %s: initialization failed\n", desc->name);
+                    goto done;
+                }
+            }
+            codec_options.work_mem = workmems[0];
+        }
+        memusage_current(); // restart the peak
+    }
+
     total_d_iters = 0;
     GetTime(timer_ticks);
     if (!params->compress_only)
@@ -870,6 +928,8 @@ void lzbench_process_single_codec(ThreadPool& pool, int numThreads, lzbench_para
     }
     while (true);
 
+    if (mem_start >= 0) dmem = MAX(memusage_peak() - mem_start, 0);
+
 stats:
 #ifndef DISABLE_THREADING
     for (size_t i = 0; i < numThreads; ++i) {
@@ -879,7 +939,7 @@ stats:
     }
     pool.clear();
 #endif // #ifndef DISABLE_THREADING
-    print_stats(params, desc, level, ctime, dtime, insize, complen, comp_error, decomp_error, compThreadsUsed, decompThreadsUsed, codecThreadsUsed);
+    print_stats(params, desc, level, ctime, dtime, insize, complen, comp_error, decomp_error, compThreadsUsed, decompThreadsUsed, codecThreadsUsed, cmem, dmem);
 
 done:
     if (desc->deinit) {
@@ -1215,6 +1275,7 @@ void usage(lzbench_params_t* params)
     fprintf(stdout, "  -iX,Y set min. number of compression and decompression iterations {%d, %d}\n", params->c_iters, params->d_iters);
     fprintf(stdout, "  -j    join files in memory but compress them independently (for many small files)\n");
     fprintf(stdout, "  -l    list of available compressors and aliases\n");
+    fprintf(stdout, "  --memory  show each codec's peak extra memory (Linux and macOS)\n");
     fprintf(stdout, "  -m#   set memory limit to # MB {no limit}\n");
     fprintf(stdout, "  -o#   output text format 1=Markdown, 2=text, 3=text+origSize, 4=CSV {%d}\n", params->textformat);
     fprintf(stdout, "  -p#   print time for all iterations: 1=fastest 2=average 3=median {%d}\n", params->timetype);
@@ -1301,6 +1362,7 @@ char* cpu_brand_string(void)
 
 int main( int argc, char** argv)
 {
+    memusage_setup(argc, argv);
     FILE *in;
     char* encoder_list = NULL;
     int result = 0, sort_col = 0, real_time = 1;
@@ -1340,6 +1402,7 @@ int main( int argc, char** argv)
     while ((argc>1) && (argv[1][0]=='-')) {
     char* argument = argv[1]+1;
     if (!strcmp(argument, "-compress-only")) params->compress_only = 1;
+    else if (!strcmp(argument, "-memory")) params->show_memory = 1;
     else while (argument[0] != 0) {
         char* numPtr = argument + 1;
         unsigned number = 0;

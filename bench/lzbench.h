@@ -104,6 +104,7 @@ typedef struct string_table
     uint64_t col2_ctime, col3_dtime, col4_comprsize, col5_origsize;
     std::string col6_filename;
     int usedCompThreads, usedDecompThreads, usedCodecThreads;
+    int64_t cmem = -1, dmem = -1; // --memory: peak extra bytes, -1 when not measured
     string_table(std::string c1, uint64_t c2, uint64_t c3, uint64_t c4, uint64_t c5, std::string filename, int compThreads, int decompThreads, int codecThreads) :
         col1_algname(c1), col2_ctime(c2), col3_dtime(c3), col4_comprsize(c4), col5_origsize(c5), col6_filename(filename), usedCompThreads(compThreads), usedDecompThreads(decompThreads), usedCodecThreads(codecThreads) {}
 } string_table_t;
@@ -121,6 +122,7 @@ typedef struct
     uint32_t c_iters, d_iters, cspeed, verbose, cmintime, dmintime, cloop_time, dloop_time;
     size_t mem_limit;
     int random_read;
+    int show_memory; // --memory
     const char* dump_block_file; /* -B: append per-block (chunk) times (ns) as CSV */
     std::vector<string_table_t> results;
     const char* in_filename;
