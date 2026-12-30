@@ -81,7 +81,11 @@ endif
 
 vpath %.asm $(SOURCE_PATH)
 
-$(ISA_L_DIR)/%.o: $(ISA_L_DIR)/%.asm
+# The .asm files include each other and NASM's -MD does not list the included
+# ones, so every assembly object depends on all of them
+ISA_L_ASM_SRCS := $(wildcard $(addprefix $(SRC)$(ISA_L_DIR)/,igzip/*.asm crc/*.asm include/*.asm))
+
+$(ISA_L_DIR)/%.o: $(ISA_L_DIR)/%.asm $(ISA_L_ASM_SRCS)
 	@$(MKDIR) $(dir $@)
 	$(NASM) $(ISA_L_NASMFLAGS) $(CODEC_FLAGS) $< -o $@
 

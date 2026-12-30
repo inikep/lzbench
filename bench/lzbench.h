@@ -233,7 +233,7 @@ static const compressor_desc_t comp_desc[] =
     { "gpucompact", "gpucompact 1.2.0",        "BWT + tANS",                  1,   5,    0,  NO_THREADING,  lzbench_gpucompact_compress, lzbench_gpucompact_decompress, lzbench_gpucompact_init,  lzbench_gpucompact_deinit },
 #endif
     { "indexed_bzip2", "indexed_bzip2 2.1.0",  "BWT + Huffman",               1,   9,    0,  FULL_THREADING, lzbench_indexed_bzip2_compress, lzbench_indexed_bzip2_decompress, NULL,               NULL },
-    { "isa-l",      "isa-l 2.32.1",            "LZ77 + Huffman",              0,   3,    0,  BENCH_POOL_MT, lzbench_isal_compress,       lzbench_isal_decompress,       NULL,                    NULL },
+    { "isa-l",      "isa-l 2.32.1",            "LZ77 + Huffman",              0,   3,    0,  BENCH_POOL_MT, lzbench_isal_compress,       lzbench_isal_decompress,       NULL,                    NULL,                    0xFF000000 },
     { "kanzi",      "kanzi 2.6.0",             "LZ77, ROLZ, BWT or CM",       1,   9,    0, FULL_THREADING, lzbench_kanzi_compress,      lzbench_kanzi_decompress,      NULL,                    NULL },
     // kitten-red: NO_THREADING is specified because the decoder may write past the end of a chunk, so parallel chunks would overwrite each other
     { "kitten-red", "kitten-red 1.0.2",        "LZ77",                        1,  22,    0,  NO_THREADING,  lzbench_kitten_red_compress, lzbench_kitten_red_decompress, NULL,                    NULL },
