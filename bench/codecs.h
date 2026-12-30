@@ -323,6 +323,16 @@ void lzbench_aocl_zstd_deinit(char* workmem);
 #endif // BENCH_REMOVE_INDEXED_BZIP2
 
 
+#ifndef BENCH_REMOVE_ISA_L
+    int64_t lzbench_isal_compress(char *inbuf, size_t insize, char *outbuf, size_t outsize, codec_options_t *codec_options);
+    int64_t lzbench_isal_decompress(char *inbuf, size_t insize, char *outbuf, size_t outsize, codec_options_t *codec_options);
+#else
+    #define lzbench_isal_compress NULL
+    #define lzbench_isal_decompress NULL
+#endif // BENCH_REMOVE_ISA_L
+
+
+
 #ifndef BENCH_REMOVE_KANZI
     int64_t lzbench_kanzi_compress(char *inbuf, size_t insize, char *outbuf, size_t outsize, codec_options_t *codec_options);
     int64_t lzbench_kanzi_decompress(char *inbuf, size_t insize, char *outbuf, size_t outsize, codec_options_t *codec_options);
