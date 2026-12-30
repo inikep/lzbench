@@ -94,6 +94,59 @@ int64_t lzbench_gobrrr_decompress(char *inbuf, size_t insize, char *outbuf, size
 
 
 
+#ifndef BENCH_REMOVE_ISA_L
+#include "lz+entropy/isa-l/include/igzip_lib.h"
+int64_t lzbench_isal_compress(char *inbuf, size_t insize, char *outbuf, size_t outsize, codec_options_t *codec_options)
+{
+    static const uint32_t level_buf_sizes[] = { ISAL_DEF_LVL0_DEFAULT, ISAL_DEF_LVL1_DEFAULT,
+                                                ISAL_DEF_LVL2_DEFAULT, ISAL_DEF_LVL3_DEFAULT };
+    // isal_zstream counts input and output in 32 bits
+    if (insize > UINT32_MAX)
+        return 0;
+
+    struct isal_zstream *stream = (struct isal_zstream *)malloc(sizeof(*stream));
+    uint32_t level_buf_size = level_buf_sizes[codec_options->level];
+    uint8_t *level_buf = level_buf_size ? (uint8_t *)malloc(level_buf_size) : NULL;
+    int64_t res = 0;
+
+    if (stream && (level_buf || !level_buf_size)) {
+        isal_deflate_stateless_init(stream);
+        stream->level = codec_options->level;
+        stream->level_buf = level_buf;
+        stream->level_buf_size = level_buf_size;
+        stream->end_of_stream = 1;
+        stream->next_in = (uint8_t *)inbuf;
+        stream->avail_in = insize;
+        stream->next_out = (uint8_t *)outbuf;
+        stream->avail_out = outsize > UINT32_MAX ? UINT32_MAX : outsize;
+        if (isal_deflate_stateless(stream) == COMP_OK)
+            res = stream->total_out;
+    }
+
+    free(level_buf);
+    free(stream);
+    return res;
+}
+int64_t lzbench_isal_decompress(char *inbuf, size_t insize, char *outbuf, size_t outsize, codec_options_t *codec_options)
+{
+    struct inflate_state *state = (struct inflate_state *)malloc(sizeof(*state));
+    if (!state)
+        return 0;
+
+    isal_inflate_init(state);
+    state->next_in = (uint8_t *)inbuf;
+    state->avail_in = insize;
+    state->next_out = (uint8_t *)outbuf;
+    state->avail_out = outsize > UINT32_MAX ? UINT32_MAX : outsize;
+    int64_t res = isal_inflate_stateless(state) == ISAL_DECOMP_OK ? state->total_out : 0;
+
+    free(state);
+    return res;
+}
+#endif // BENCH_REMOVE_ISA_L
+
+
+
 #ifndef BENCH_REMOVE_KANZI
 #include "misc/kanzi-cpp/src/types.hpp"
 #include "misc/kanzi-cpp/src/InputStream.hpp"
