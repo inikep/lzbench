@@ -34,6 +34,9 @@ OPTIONS
           join files in memory but compress them independently (for many small files)
    -l
           list of available compressors and aliases
+   --memory
+          show the peak extra memory used by compression and decompression
+          (Linux and macOS)
    -m#
           set memory limit to # MB {no limit}
    -o#
