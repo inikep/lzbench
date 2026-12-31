@@ -104,6 +104,7 @@ typedef struct string_table
     uint64_t col2_ctime, col3_dtime, col4_comprsize, col5_origsize;
     std::string col6_filename;
     int usedCompThreads, usedDecompThreads, usedCodecThreads;
+    int64_t cmem = -1, dmem = -1; // --memory: peak extra bytes, -1 when not measured
     string_table(std::string c1, uint64_t c2, uint64_t c3, uint64_t c4, uint64_t c5, std::string filename, int compThreads, int decompThreads, int codecThreads) :
         col1_algname(c1), col2_ctime(c2), col3_dtime(c3), col4_comprsize(c4), col5_origsize(c5), col6_filename(filename), usedCompThreads(compThreads), usedDecompThreads(decompThreads), usedCodecThreads(codecThreads) {}
 } string_table_t;
@@ -121,6 +122,7 @@ typedef struct
     uint32_t c_iters, d_iters, cspeed, verbose, cmintime, dmintime, cloop_time, dloop_time;
     size_t mem_limit;
     int random_read;
+    int show_memory; // --memory
     const char* dump_block_file; /* -B: append per-block (chunk) times (ns) as CSV */
     std::vector<string_table_t> results;
     const char* in_filename;
@@ -157,6 +159,7 @@ typedef struct
     init_func init;
     deinit_func deinit;
     size_t max_input_size;
+    bool keep_state;         // decompress() needs what compress() left in the state of init()
 } compressor_desc_t;
 
 
@@ -282,7 +285,7 @@ static const compressor_desc_t comp_desc[] =
     { "misa77ec",   "misa77ec 0.9.0",          "LZ77 + Huffman",             11,  13,    0,  BENCH_POOL_MT, lzbench_misa77_compress,     lzbench_misa77_decompress,     NULL,                    NULL },
     { "mzstd",      "mzstd 0.2.20",            "LZ77 + FSE/Huffman",          1,  22,    0,  BENCH_POOL_MT, lzbench_mzstd_compress,      lzbench_mzstd_decompress,      NULL,                    NULL },
     { "mzstd_fast", "mzstd 0.2.20 --fast",     "LZ77 + FSE/Huffman",         -5,  -1,    0,  BENCH_POOL_MT, lzbench_mzstd_compress,      lzbench_mzstd_decompress,      NULL,                    NULL },
-    { "nvcomp_lz4", "nvcomp_lz4 2.2.0",        "LZ77",                        0,   7,    0,  BENCH_POOL_MT, lzbench_nvcomp_compress,     lzbench_nvcomp_decompress,     lzbench_nvcomp_init,     lzbench_nvcomp_deinit },
+    { "nvcomp_lz4", "nvcomp_lz4 2.2.0",        "LZ77",                        0,   7,    0,  BENCH_POOL_MT, lzbench_nvcomp_compress,     lzbench_nvcomp_decompress,     lzbench_nvcomp_init,     lzbench_nvcomp_deinit, 0, true }, // the compressed chunk sizes
     { "openzl_u8",      "openzl 0.3.0 -p u8",      "field LZ + FSE/Huffman",      0,   0,    0,  BENCH_POOL_MT, lzbench_openzl_compress,     lzbench_openzl_decompress,     lzbench_openzl_init_integer(uint8_t),  lzbench_openzl_deinit },
     { "openzl_i8",      "openzl 0.3.0 -p i8",      "field LZ + FSE/Huffman",      0,   0,    0,  BENCH_POOL_MT, lzbench_openzl_compress,     lzbench_openzl_decompress,     lzbench_openzl_init_integer(int8_t),   lzbench_openzl_deinit },
     { "openzl_le_u16",  "openzl 0.3.0 -p le-u16",  "field LZ + FSE/Huffman",      0,   0,    0,  BENCH_POOL_MT, lzbench_openzl_compress,     lzbench_openzl_decompress,     lzbench_openzl_init_integer(uint16_t), lzbench_openzl_deinit },

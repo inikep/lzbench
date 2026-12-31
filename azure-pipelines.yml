@@ -440,6 +440,13 @@ jobs:
     displayName: '*** Run AOCL'
     condition: and(succeeded(), contains(variables['MORE_OPTIONS'], 'DONT_BUILD_AOCL=0'))
 
+  # --memory re-creates the state of a codec between compression and decompression,
+  # so check the round trips with it as well.
+  - script: |
+      $QEMU_INTERPRETER ./lzbench --memory -eFASTEST -t0,0 -i1,1 README.md || exit 1
+      $QEMU_INTERPRETER ./lzbench --memory -eFASTEST -t0,0 -i1,1 -T2 -b64 README.md || exit 1
+    displayName: '*** Run FASTEST (--memory)'
+
   # Every built codec at its first level, on data it cannot compress. The codec
   # list comes from 'lzbench -l', so this also covers codecs that are missing
   # from the LZ/LZ+ENTROPY/SYMMETRIC/FASTEST aliases used above. A compressor must

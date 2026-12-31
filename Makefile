@@ -390,7 +390,7 @@ bench/buggy_codecs.o:     CODEC_FLAGS = -I$(SRC)lz+entropy/libcsc
 bench/symmetric_codecs.o: CODEC_FLAGS = $(OPENMP_CXXFLAGS)
 bench/lzbench.o:          CODEC_FLAGS = $(OPENMP_CXXFLAGS) $(if $(GIT_COMMIT),-DLZBENCH_GIT_COMMIT=\"$(GIT_COMMIT)\")
 
-bench/lzbench.o: bench/lzbench.cpp bench/lzbench.h bench/threadpool.h bench/codecs.h
+bench/lzbench.o: bench/lzbench.cpp bench/lzbench.h bench/threadpool.h bench/codecs.h bench/memusage.h
 
 # The commit lzbench is built from, shown by "lzbench -V": the short hash, with
 # "-dirty" when tracked files differ from it. Empty when the sources are not the
