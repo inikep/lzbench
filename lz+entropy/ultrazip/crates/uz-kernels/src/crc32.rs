@@ -1,6 +1,8 @@
-//! Fast IEEE 802.3 CRC-32 (0xEDB8_8320) matching `src/lz/lz.h` and `src/bwt/crc32.h`.
-//! Uses 4x128-bit PCLMULQDQ folding + Barrett reduction on x86_64 (when supported),
-//! with a compile-time `const fn` slice-by-8 fallback (zero `OnceLock` overhead).
+//! Fast IEEE 802.3 CRC-32 (reflected polynomial 0xEDB8_8320), the one of zlib, gzip and ZIP.
+//! Uses 4x128-bit PCLMULQDQ folding + Barrett reduction on x86_64 (constants from Vinodh Gopal
+//! et al., Intel White Paper 2009), 4x256-bit folding ahead of it where the CPU has VPCLMULQDQ, and
+//! a compile-time `const fn` Slicing-by-8 fallback
+//! (Michael E. Kounavis & Frank L. Berry, Intel 2005/2008; zero `OnceLock` overhead).
 
 const fn make_tables() -> [[u32; 256]; 8] {
     let mut t = [[0u32; 256]; 8];
@@ -176,7 +178,64 @@ fn crc32_pclmul(crc: u32, buf: &[u8]) -> u32 {
     state
 }
 
-#[inline]
+/// `x^n mod P`, bit-reflected and shifted left by one, as the folding constants are.
+#[cfg(target_arch = "x86_64")]
+const fn fold_constant(n: u32) -> i64 {
+    let mut rem = 1u32;
+    let mut i = 0;
+    while i < n {
+        rem = (rem << 1) ^ (0x04C1_1DB7 & 0u32.wrapping_sub(rem >> 31));
+        i += 1;
+    }
+    (rem.reverse_bits() as i64) << 1
+}
+
+/// Folds `buf`, up to its last whole 128 bytes, into 64 bytes with the same remainder. Returns them
+/// and the rest of `buf`. `crc` is that of the bytes before. `None`: `buf` is shorter than that.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,vpclmulqdq")]
+fn fold_wide(crc: u32, buf: &[u8]) -> Option<([u8; 64], &[u8])> {
+    use std::arch::x86_64::*;
+    // Over 128 bytes, and over the 64 between the first and the second half of a block.
+    const FAR: [i64; 2] = [fold_constant(1024 + 32), fold_constant(1024 - 32)];
+    const NEAR: [i64; 2] = [fold_constant(512 + 32), fold_constant(512 - 32)];
+
+    #[inline(always)]
+    fn load(b: &[u8; 32]) -> __m256i {
+        // SAFETY: `b` has 32 readable bytes, the load needs no alignment, and the callers have AVX.
+        unsafe { _mm256_loadu_si256(b.as_ptr().cast()) }
+    }
+    let (blocks, tail) = buf.as_chunks::<128>();
+    let (first, blocks) = blocks.split_first()?;
+    let quarters = |block: &[u8; 128]| {
+        let (q, _) = block.as_chunks::<32>();
+        [load(&q[0]), load(&q[1]), load(&q[2]), load(&q[3])]
+    };
+    let mut x = quarters(first);
+    x[0] = _mm256_xor_si256(x[0], _mm256_zextsi128_si256(_mm_cvtsi32_si128(!crc as i32)));
+    let far = _mm256_broadcastsi128_si256(_mm_set_epi64x(FAR[1], FAR[0]));
+    for block in blocks {
+        let y = quarters(block);
+        for i in 0..4 {
+            let low = _mm256_clmulepi64_epi128::<0x00>(x[i], far);
+            let high = _mm256_clmulepi64_epi128::<0x11>(x[i], far);
+            x[i] = _mm256_xor_si256(_mm256_xor_si256(low, high), y[i]);
+        }
+    }
+    let near = _mm256_broadcastsi128_si256(_mm_set_epi64x(NEAR[1], NEAR[0]));
+    let mut folded = [0; 64];
+    for (i, out) in folded.as_chunks_mut::<32>().0.iter_mut().enumerate() {
+        let low = _mm256_clmulepi64_epi128::<0x00>(x[i], near);
+        let high = _mm256_clmulepi64_epi128::<0x11>(x[i], near);
+        let sum = _mm256_xor_si256(_mm256_xor_si256(low, high), x[i + 2]);
+        // SAFETY: `out` has 32 writable bytes, and the store needs no alignment.
+        unsafe { _mm256_storeu_si256(out.as_mut_ptr().cast(), sum) };
+    }
+    Some((folded, tail))
+}
+
+/// Continues a CRC-32 with the bytes of `p`: `crc32_update(crc32(a), b)` is the CRC-32 of `a`
+/// followed by `b`. The CRC-32 of nothing, to start with, is 0.
 pub fn crc32_update(crc: u32, p: &[u8]) -> u32 {
     #[cfg(target_arch = "x86_64")]
     {
@@ -184,6 +243,18 @@ pub fn crc32_update(crc: u32, p: &[u8]) -> u32 {
             && std::is_x86_feature_detected!("pclmulqdq")
             && std::is_x86_feature_detected!("sse4.1")
         {
+            if p.len() >= 512
+                && std::is_x86_feature_detected!("avx2")
+                && std::is_x86_feature_detected!("vpclmulqdq")
+                // SAFETY: the CPU has both features.
+                && let Some((folded, tail)) = unsafe { fold_wide(crc, p) }
+            {
+                // `folded` begins with the inverted CRC-32 of the bytes before: that of nothing
+                // cancels the inversion of the next step.
+                // SAFETY: as below.
+                let crc = unsafe { crc32_pclmul(!0, &folded) };
+                return crc32_update(crc, tail);
+            }
             // SAFETY: crc32_pclmul's only precondition is CPU support for its target
             // features; pclmulqdq and sse4.1 were just verified via is_x86_feature_detected!.
             return unsafe { crc32_pclmul(crc, p) };
@@ -192,11 +263,13 @@ pub fn crc32_update(crc: u32, p: &[u8]) -> u32 {
     crc32_slice_by_8(crc, p)
 }
 
+/// CRC-32 of `p`, `0xCBF4_3926` for the bytes of `123456789`.
 #[inline]
 pub fn crc32(p: &[u8]) -> u32 {
     crc32_update(0, p)
 }
 
+/// GF(2) matrix-vector multiply; ported to Rust from Mark Adler's `zlib` (`crc32.c`, Zlib License).
 #[inline]
 fn gf2_matrix_times(mat: &[u32; 32], mut vec: u32) -> u32 {
     let mut sum = 0u32;
@@ -220,6 +293,7 @@ fn gf2_matrix_square(square: &mut [u32; 32], mat: &[u32; 32]) {
 
 /// Combine two IEEE 802.3 CRC-32 values: `crc32(A || B) = crc32_combine(crc32(A), crc32(B), B.len())`.
 /// Runs in O(log(len2)) time via GF(2) matrix squaring.
+/// Ported to Rust from Mark Adler's `zlib` (`crc32.c`, Zlib License).
 pub fn crc32_combine(mut crc1: u32, crc2: u32, mut len2: u64) -> u32 {
     if len2 == 0 {
         return crc1;
@@ -309,6 +383,27 @@ mod tests {
         assert_eq!(crc32_slice_by_8(0, &big), exp_big);
         let split = crc32_update(crc32(&big[..123_457]), &big[123_457..]);
         assert_eq!(split, exp_big);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn fold_constants_are_those_of_the_paper() {
+        assert_eq!([fold_constant(544), fold_constant(480)], [0x1_5444_2BD4, 0x1_C6E4_1596]);
+        assert_eq!([fold_constant(160), fold_constant(96)], [0x1_7519_97D0, 0x0_CCAA_009E]);
+    }
+
+    /// Around the lengths where the wide folding starts, takes one block more, or leaves a tail.
+    #[test]
+    fn wide_folding_matches_scalar() {
+        let bytes: Vec<u8> = (0..1600u32).map(|i| (i.wrapping_mul(0x9E37_79B1) >> 21) as u8).collect();
+        for offset in [0, 1, 17, 31] {
+            for len in (500..530).chain(630..650).chain([767, 768, 769, 1024, 1500]) {
+                let p = &bytes[offset..offset + len];
+                for crc in [0, 0x1234_5678, u32::MAX] {
+                    assert_eq!(crc32_update(crc, p), crc32_scalar_ref(crc, p), "{len} bytes from {offset}, {crc:x}");
+                }
+            }
+        }
     }
 
     #[cfg(target_arch = "x86_64")]

@@ -1,4 +1,6 @@
 //! Predictive-Case + Sentence-Start Case-Flip + Multilingual + Space-Swallowing WRT (`pred_wrt.h`).
+//! Inspired by Przemysław Skibiński (`WRT`/`XWRT`), StarNT (Kruse & Mukherjee 1997), `phda9`,
+//! `StarLIT`, and `cmix`; AVX2 `vpshufb` classification inspired by Wojciech Muła / `simdjson`.
 
 use super::sem_cluster::semantic_cluster_mdl;
 
@@ -580,16 +582,25 @@ impl Params {
     }
 }
 
-/// Text gate on a 64 KiB sample of `p` (from `n / 4` when `p` is larger than 128 KiB).
-/// Returns `(lim, high_bytes, word_ends, word_space_ends)` when `p` looks like prose.
-fn text_sample(p: &[u8]) -> Option<(usize, usize, usize, usize)> {
-    let n = p.len();
+/// The bytes of an input of `n` bytes that the text gate samples: 64 KiB, from `n / 4` when it
+/// is larger than 128 KiB. `None` for an input too short for the word transform.
+fn sample_range(n: usize) -> Option<std::ops::Range<usize>> {
     if n < 8192 {
         return None;
     }
-
     let samp_off = if n > 131072 { n / 4 } else { 0 };
-    let lim = (n - samp_off).min(65536);
+    Some(samp_off..samp_off + (n - samp_off).min(65536))
+}
+
+/// Text gate on the sample of `p`.
+/// Returns `(lim, high_bytes, word_ends, word_space_ends)` when `p` looks like prose.
+fn text_sample(p: &[u8]) -> Option<(usize, usize, usize, usize)> {
+    text_sample_of(&p[sample_range(p.len())?])
+}
+
+/// [`text_sample`] given the sampled bytes ([`sample_range`]).
+fn text_sample_of(s: &[u8]) -> Option<(usize, usize, usize, usize)> {
+    let lim = s.len();
     let mut printable = 0usize;
     let mut alpha = 0usize;
     let mut spaces = 0usize;
@@ -598,14 +609,14 @@ fn text_sample(p: &[u8]) -> Option<(usize, usize, usize, usize)> {
     let mut word_ends = 0usize;
     let mut word_space_ends = 0usize;
     for i in 0..lim {
-        let c = p[samp_off + i];
+        let c = s[i];
         if (32..127).contains(&c) || c == b'\n' || c == b'\r' || c == b'\t' {
             printable += 1;
             if is_ascii_alpha(c) {
                 alpha += 1;
-                if i + 1 < lim && !is_ascii_alpha(p[samp_off + i + 1]) {
+                if i + 1 < lim && !is_ascii_alpha(s[i + 1]) {
                     word_ends += 1;
-                    if p[samp_off + i + 1] == b' ' {
+                    if s[i + 1] == b' ' {
                         word_space_ends += 1;
                     }
                 }
@@ -647,7 +658,12 @@ fn analyze(p: &[u8], cfg: &Config) -> Option<Params> {
 /// `(use_multi, use_impsp)` of `p` under `cfg`, from the text gate's sample, or `None` when
 /// `p` fails the gate.
 fn sample_modes(p: &[u8], cfg: &Config) -> Option<(bool, bool)> {
-    let (lim, high_bytes, word_ends, word_space_ends) = text_sample(p)?;
+    sample_modes_of(&p[sample_range(p.len())?], cfg)
+}
+
+/// [`sample_modes`] given the sampled bytes ([`sample_range`]).
+fn sample_modes_of(sample: &[u8], cfg: &Config) -> Option<(bool, bool)> {
+    let (lim, high_bytes, word_ends, word_space_ends) = text_sample_of(sample)?;
     let use_multi = cfg.multilingual && (high_bytes * 1000 >= lim * 5);
     let use_impsp = cfg.implicit_space && word_ends >= 64 && (word_space_ends * 100 >= word_ends * 60);
     Some((use_multi, use_impsp))
@@ -867,7 +883,7 @@ fn finish_select(p: &[u8], cfg: &Config, mut words: Vec<WordEntry>, arena: &[u8]
     let n1_slots = cfg.n1_slots;
     let n2_leads = cfg.n2_leads;
     let max_2b = n1_slots + n2_leads * 128;
-    let cap_words = (n1_slots + n2_leads * 128 + cfg.n3_leads * 16384).min(60000);
+    let cap_words = (n1_slots + n2_leads * 128 + cfg.n3_leads * 16384).min(MAX_DICT_WORDS);
 
     words.sort_unstable_by_key(|w| std::cmp::Reverse(w.score));
     if words.len() > cap_words {
@@ -1111,6 +1127,20 @@ impl EncDict {
         if num_words >= EMPTY_ID as usize {
             return None;
         }
+        Some(Self::from_parts(list, params, cfg, list.arena.clone())?)
+    }
+
+    fn from_owned(list: WordList, params: Params, cfg: &Config) -> Option<Self> {
+        let arena = list.arena;
+        let borrowed = WordList { arena: Vec::new(), words: list.words };
+        Self::from_parts(&borrowed, params, cfg, arena)
+    }
+
+    fn from_parts(list: &WordList, params: Params, cfg: &Config, arena: Vec<u8>) -> Option<Self> {
+        let num_words = list.words.len();
+        if num_words >= EMPTY_ID as usize {
+            return None;
+        }
         let mut d_bits = 14usize;
         while (1usize << d_bits) < num_words * 3 {
             d_bits += 1;
@@ -1128,10 +1158,20 @@ impl EncDict {
             };
             d_size
         ];
+        let arena_len = arena.len();
+        let arena_ptr = arena.as_ptr();
         for (id, we) in list.words.iter().enumerate() {
-            let w = list.spelling(we);
-            let key = if w.len() <= 8 {
-                pack_u64_le(w)
+            let off = we.off as usize;
+            let wl = we.len as usize;
+            let w = &arena[off..off + wl];
+            let key = if wl <= 8 {
+                if off + 8 <= arena_len {
+                    // SAFETY: off + 8 <= arena_len, so 8 bytes are readable; wl in 1..=8.
+                    let raw = unsafe { (arena_ptr.add(off) as *const u64).read_unaligned() };
+                    raw & (u64::MAX >> ((8 - wl) * 8))
+                } else {
+                    pack_u64_le(w)
+                }
             } else {
                 fxhash_bytes64(w)
             };
@@ -1140,7 +1180,7 @@ impl EncDict {
                 let e = dtab[pos];
                 if e.key == key
                     && e.len == we.len
-                    && list.arena[e.off as usize..e.off as usize + e.len as usize] == *w
+                    && arena[e.off as usize..e.off as usize + e.len as usize] == *w
                 {
                     return None;
                 }
@@ -1162,7 +1202,7 @@ impl EncDict {
             dtab,
             d_mask,
             d_shift,
-            arena: list.arena.clone(),
+            arena,
         })
     }
 
@@ -1441,7 +1481,8 @@ struct Header {
     num_words: usize,
 }
 
-/// Parses the `PW` header; `None` if `p` is too short or lacks the magic.
+/// Parses the `PW` header; `None` if `p` is too short, lacks the magic or announces more
+/// members than its band sizes can name or [`encode`] keeps.
 fn parse_header(p: &[u8]) -> Option<Header> {
     let (hdr, _) = p.split_first_chunk::<22>()?;
     let [m0, m1, flags, n1, n2, esc, fl_alt1, fl_alt2, fl_nosp, fl_expsp, rest @ ..] = *hdr;
@@ -1449,26 +1490,38 @@ fn parse_header(p: &[u8]) -> Option<Header> {
         return None;
     }
     let [s0, s1, s2, s3, s4, s5, s6, s7, w0, w1, w2, w3] = rest;
+    let (n1, n2) = (n1 as usize, n2 as usize);
+    let num_words = u32::from_le_bytes([w0, w1, w2, w3]) as usize;
+    // The header has no `n3`: every lead byte from `n1 + n2` up starts a 3-byte code.
+    let n3 = 128usize.saturating_sub(n1 + n2);
+    if num_words > (n1 + n2 * 128 + n3 * 16384).min(MAX_DICT_WORDS) {
+        return None;
+    }
     Some(Header {
         flags,
-        n1: n1 as usize,
-        n2: n2 as usize,
+        n1,
+        n2,
         esc,
         fl_alt1,
         fl_alt2,
         fl_nosp,
         fl_expsp,
         orig_size: u64::from_le_bytes([s0, s1, s2, s3, s4, s5, s6, s7]),
-        num_words: u32::from_le_bytes([w0, w1, w2, w3]) as usize,
+        num_words,
     })
 }
 
 pub fn decode(p: &[u8], out: &mut Vec<u8>) -> bool {
+    decode_bounded(p, out, usize::MAX)
+}
+
+/// [`decode`] for at most `max_out` bytes: a stream that announces more is refused.
+pub fn decode_bounded(p: &[u8], out: &mut Vec<u8>, max_out: usize) -> bool {
     let n = p.len();
     let Some(h) = parse_header(p) else {
         return false;
     };
-    if h.num_words > (n - 22) / 2 {
+    if h.num_words > (n - 22) / 2 || h.orig_size > max_out as u64 {
         return false;
     }
     let mut pos = 22usize;
@@ -1522,7 +1575,8 @@ impl BodyCfg {
 /// longest member length.
 fn parse_words(p: &[u8], pos: &mut usize, num_words: usize, pred_case: bool) -> Option<(Vec<DecWord>, usize)> {
     let n = p.len();
-    let mut words: Vec<DecWord> = Vec::with_capacity(num_words);
+    let mut words: Vec<DecWord> = Vec::new();
+    words.try_reserve_exact(num_words).ok()?;
     let mut max_wl = 0usize;
 
     for _ in 0..num_words {
@@ -1566,9 +1620,16 @@ fn parse_words(p: &[u8], pos: &mut usize, num_words: usize, pred_case: bool) -> 
         } else {
             -1
         };
-        let mut inline = [0u8; 8];
         let copy_n = wl.min(8);
-        inline[..copy_n].copy_from_slice(&w[..copy_n]);
+        let inline = if (*pos) + 8 <= n {
+            // SAFETY: *pos + 8 <= n == p.len(), and copy_n is in 1..=8 (wl >= 1 checked above).
+            let raw = unsafe { (p.as_ptr().add(*pos) as *const u64).read_unaligned() };
+            (raw & (u64::MAX >> ((8 - copy_n) * 8))).to_le_bytes()
+        } else {
+            let mut b = [0u8; 8];
+            b[..copy_n].copy_from_slice(&w[..copy_n]);
+            b
+        };
         let src_case = if !pure_ascii {
             0
         } else if form >= 0 {
@@ -1804,12 +1865,9 @@ fn decode_body_scalar(
 /// Bitmap-driven body decoder (AVX2). Each step classifies 64 input bytes into bit masks:
 /// bytes that end a literal run (codes, escape, case flags), the implicit-space decision and
 /// the consumed flag after a word, non-spaces, and the bytes after which a sentence starts.
-/// Plain literal runs are copied 16 bytes at a time and dictionary members are stored 32
-/// bytes at a time from a pre-cased table; the sentence state is only walked byte by byte
-/// when it is not the neutral state. Anything unusual (a member that is long, mixed-case or
-/// not alphabetic, a malformed code, the last 64 bytes of input or output) is left to
-/// [`slow_token`], which is one step of [`decode_body_scalar`] with the same checks, so
-/// output and rejections are those of the scalar decoder.
+/// Short members and their optional space fit in one 16-byte store. Longer members
+/// use the original dictionary without interrupting the window. Only the input and
+/// output tails need the token-by-token bounds checks of [`slow_token`].
 #[cfg(target_arch = "x86_64")]
 mod fast {
     use super::{
@@ -1818,35 +1876,58 @@ mod fast {
     };
     use std::arch::x86_64::*;
 
-    /// The kernel runs while the output has this much room left: it stores at most 48 bytes
-    /// past its output position, and its last word ends at most 45 bytes past it.
+    /// At most 16 literals, a 32-byte member and a space per step (`16 + 33 = 49 <= 64`).
     pub(super) const KERNEL_ROOM: usize = 64;
-    /// The kernel reads a 64-byte window at its input position.
-    const WINDOW: usize = 64;
+    /// Classify 64 bytes. A 16-byte literal load may start as late as offset 56.
+    pub(super) const WINDOW: usize = 56 + 16;
 
-    /// One dictionary member, pre-cased: lowercase spelling (raw bytes when not ASCII) padded
-    /// to 28 bytes, so a member is one 32-byte load. `state`: 0 = not built yet, 1 = the
-    /// kernel may emit it, 2 = always left to the slow path.
-    #[repr(C, align(32))]
-    #[derive(Clone, Copy)]
-    pub(super) struct Fw {
-        b: [u8; 28],
+    /// A short spelling followed by a space. ASCII spellings are lowercased, other
+    /// bytes are verbatim. Longer members use only the metadata. No padding: a single
+    /// SIMD load reads the entire entry, including the three initialized fields.
+    #[repr(C, align(16))]
+    #[derive(Clone, Copy, Debug)]
+    struct Fw {
+        b: [u8; 13],
         len: u8,
         cls: u8,
-        state: u8,
-        _pad: u8,
+        /// Sentence state without a space (low nibble) and with one (high nibble).
+        ends: u8,
     }
 
     /// XOR masks that turn a lowercase alphabetic member into case form 0, 1 or 2.
-    static CASEX: [[u8; 32]; 4] = {
-        let mut t = [[0u8; 32]; 4];
+    static CASEX: [[u8; 16]; 4] = {
+        let mut t = [[0u8; 16]; 4];
         t[1][0] = 0x20;
         let mut i = 0;
-        while i < 32 {
+        while i < 16 {
             t[2][i] = 0x20;
             i += 1;
         }
         t
+    };
+
+    /// Byte masks keeping bytes `0..wl` of a 16-byte load for `wl` in `0..=12`.
+    static PREFIX_MASK: [[u8; 16]; 13] = {
+        let mut t = [[0u8; 16]; 13];
+        let mut wl = 0usize;
+        while wl < 13 {
+            let mut i = 0usize;
+            while i < wl {
+                t[wl][i] = 0xff;
+                i += 1;
+            }
+            wl += 1;
+        }
+        t
+    };
+
+    const _: () = {
+        let mut c = 0usize;
+        while c < 256 {
+            let end = WORD_END_STATE[c];
+            assert!(SENT_TRANS[(end as usize) << 8 | b' ' as usize] == ((end == 2) as u8));
+            c += 1;
+        }
     };
 
     /// `true` when the fast path may decode a body with this header on this CPU.
@@ -1873,15 +1954,23 @@ mod fast {
         }
     }
 
-    /// Per-header tables of the kernel.
-    pub(super) struct Tab {
-        /// Per lead byte - 128: base id (bits 0-31), shift of the 14-bit tail (32-36), code
-        /// length (40-41), required high bits of bytes 1 and 2 (48-63).
+    /// Reusable per-dictionary tables of the AVX2 kernel (cacheable on [`super::SharedPwDict`]).
+    #[derive(Clone, Debug)]
+    pub(super) struct DictTab {
+        fw: Vec<Fw>,
+        /// Per lead byte - 128: base id (bits 0-31), shift of the 14-bit tail (32-36),
+        /// required high bits of bytes 1 and 2 (48-63).
         lead: [u64; 128],
         /// Case form by `pend << 3 | cls << 1 | at_start`.
         form: [u8; 64],
-        /// Nibble tables of `NOSPACE_PUNCT_TBL` for `pshufb`.
-        np_lo: [u8; 16],
+        /// Nibble table for `(NOSPACE_PUNCT \ {expsp}) U {nosp}` (`!in_set64` = implicit space).
+        nospc_lo: [u8; 16],
+        /// Enabled `u64::MAX` when `alt1 != esc && alt2 != esc`, else `0` so `esc` keeps priority.
+        alt_mask: u64,
+        /// Signed byte thresholds for two- and three-byte codes. High bytes
+        /// compare as -128..=-1, so a band past the last lead has threshold 0.
+        lim1: i8,
+        lim2: i8,
         esc: u8,
         alt1: u8,
         alt2: u8,
@@ -1890,19 +1979,24 @@ mod fast {
         imp: bool,
     }
 
-    impl Tab {
-        pub(super) fn new(bc: &BodyCfg) -> Self {
+    impl DictTab {
+        pub(super) fn new(bc: &BodyCfg, words: &[DecWord], wsrc: &[u8]) -> Option<Self> {
+            if !usable(bc) {
+                return None;
+            }
+            // SAFETY: usable(bc) verified AVX2 support.
+            let fw = unsafe { build_fw_vec(words, wsrc)? };
             let (n1, n2) = (bc.n1, bc.n2);
             let max_2b = n1 + n2 * 128;
             let mut lead = [0u64; 128];
             for (l, e) in lead.iter_mut().enumerate() {
                 // Same bands as decode_body_scalar, computed in usize: no wrap for any n1, n2.
                 *e = if l < n1 {
-                    l as u64 | 14 << 32 | 1 << 40
+                    l as u64 | 14 << 32
                 } else if l < n1 + n2 {
-                    (n1 + ((l - n1) << 7)) as u64 | 7 << 32 | 2 << 40 | 0x0080 << 48
+                    (n1 + ((l - n1) << 7)) as u64 | 7 << 32 | 0x0080 << 48
                 } else {
-                    (max_2b + ((l - n1 - n2) << 14)) as u64 | 3 << 40 | 0x8080 << 48
+                    (max_2b + ((l - n1 - n2) << 14)) as u64 | 0x8080 << 48
                 };
             }
             let sent_flip = bc.flags & 2 != 0;
@@ -1918,29 +2012,110 @@ mod fast {
                     }
                 }
             }
-            let mut np_lo = [0u8; 16];
+            let mut nospc_lo = [0u8; 16];
             for c in 0..128u8 {
-                if NOSPACE_PUNCT_TBL[c as usize] {
-                    np_lo[(c & 15) as usize] |= 1 << (c >> 4);
+                if c == bc.fl_nosp || (c != bc.fl_expsp && NOSPACE_PUNCT_TBL[c as usize]) {
+                    nospc_lo[(c & 15) as usize] |= 1 << (c >> 4);
                 }
             }
-            Tab {
+            let alt_mask = if bc.fl_alt1 != bc.esc && bc.fl_alt2 != bc.esc {
+                u64::MAX
+            } else {
+                0
+            };
+            Some(DictTab {
+                fw,
                 lead,
                 form,
-                np_lo,
+                nospc_lo,
+                alt_mask,
+                lim1: (n1.min(128) as i16 - 128) as i8,
+                lim2: ((n1 + n2).min(128) as i16 - 128) as i8,
                 esc: bc.esc,
                 alt1: bc.fl_alt1,
                 alt2: bc.fl_alt2,
                 nosp: bc.fl_nosp,
                 expsp: bc.fl_expsp,
                 imp: bc.flags & 4 != 0,
+            })
+        }
+
+        fn for_stream(bc: &BodyCfg, words: &[DecWord], wsrc: &[u8], body_len: usize) -> Option<Self> {
+            // Avoid scanning a large dictionary for a tiny body.
+            if body_len < WINDOW || body_len < words.len() {
+                return None;
+            }
+            Self::new(bc, words, wsrc)
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    unsafe fn build_fw_vec(words: &[DecWord], wsrc: &[u8]) -> Option<Vec<Fw>> {
+        let mut fw: Vec<Fw> = Vec::new();
+        fw.try_reserve_exact(words.len()).ok()?;
+        let dst = fw.as_mut_ptr();
+        let wlen = wsrc.len();
+        let wptr = wsrc.as_ptr();
+        let shift_a = _mm_set1_epi8((128u8.wrapping_sub(b'A')) as i8);
+        let lim_z = _mm_set1_epi8(i8::MIN + 26);
+        let bit20 = _mm_set1_epi8(0x20);
+        let zero = _mm_setzero_si128();
+        for (i, we) in words.iter().enumerate() {
+            let wl = we.len as usize;
+            let off = we.off as usize;
+            let ascii = we.is_ascii != 0;
+            let cls = if ascii { we.def_case } else { 3 };
+            let last = wsrc[off + wl - 1];
+            let end = WORD_END_STATE[last as usize];
+            let ends = end | (((end == 2) as u8) << 4);
+            // SAFETY: fw has capacity == words.len() and i < words.len().
+            let slot = unsafe { dst.add(i) };
+            if wl < 13 {
+                if off + 16 <= wlen {
+                    // SAFETY: off + 16 <= wsrc.len(), slot is 16-byte aligned, wl <= 12.
+                    unsafe {
+                        let raw = _mm_loadu_si128(wptr.add(off).cast());
+                        let v = if ascii {
+                            let up = _mm_cmpgt_epi8(lim_z, _mm_add_epi8(raw, shift_a));
+                            _mm_or_si128(raw, _mm_and_si128(up, bit20))
+                        } else {
+                            raw
+                        };
+                        let m = _mm_loadu_si128(PREFIX_MASK[wl].as_ptr().cast());
+                        _mm_store_si128(slot.cast(), _mm_and_si128(v, m));
+                        (*slot).b[wl] = b' ';
+                        (*slot).len = we.len;
+                        (*slot).cls = cls;
+                        (*slot).ends = ends;
+                    }
+                } else {
+                    let mut f = Fw { b: [0; 13], len: we.len, cls, ends };
+                    f.b[wl] = b' ';
+                    f.b[..wl].copy_from_slice(&wsrc[off..off + wl]);
+                    if ascii {
+                        f.b[..wl].make_ascii_lowercase();
+                    }
+                    // SAFETY: slot is within reserved capacity.
+                    unsafe { slot.write(f) };
+                }
+            } else {
+                // SAFETY: slot is within reserved capacity and 16-byte aligned.
+                unsafe {
+                    _mm_store_si128(slot.cast(), zero);
+                    (*slot).len = we.len;
+                    (*slot).cls = cls;
+                    (*slot).ends = ends;
+                }
             }
         }
+        // SAFETY: every element in 0..words.len() was initialized above.
+        unsafe { fw.set_len(words.len()) };
+        Some(fw)
     }
 
     /// Kernel state, carried across the slow path.
     #[derive(Clone, Copy)]
-    pub(super) struct St {
+    struct St {
         pos: usize,
         opos: usize,
         /// Sentence state (`SentState::state`).
@@ -1954,6 +2129,11 @@ mod fast {
     struct Win {
         /// Ends a literal run: >= 128, escape or case flag.
         h: u64,
+        /// Case flag (`alt1` or `alt2`, not `esc`) immediately followed by a code byte (`>= 128`).
+        alt_code: u64,
+        /// At code leads only: at least two bytes, or three bytes, respectively.
+        wide: u64,
+        triple: u64,
         /// Right after a word: an implicit space goes first.
         spc: u64,
         /// Right after a word: the byte is consumed (no-space or explicit-space flag).
@@ -2003,25 +2183,58 @@ mod fast {
     /// `p..p + 64` must be readable.
     #[inline]
     #[target_feature(enable = "avx2")]
-    unsafe fn classify(p: *const u8, t: &Tab) -> Win {
+    unsafe fn classify<const IMP: bool>(p: *const u8, t: &DictTab) -> Win {
         // SAFETY: the caller guarantees 64 readable bytes at p.
         let v = unsafe { [_mm256_loadu_si256(p.cast()), _mm256_loadu_si256(p.add(32).cast())] };
-        let h = mask64(v[0], v[1]) | eq64(v, t.esc) | eq64(v, t.alt1) | eq64(v, t.alt2);
-        let (spc, con) = if t.imp {
-            let np = in_set64(v, &t.np_lo);
-            let ns = eq64(v, t.nosp);
-            let es = eq64(v, t.expsp);
-            (!ns & (es | !np), ns | es)
+        let code = mask64(v[0], v[1]);
+        let a1 = _mm256_set1_epi8(t.alt1 as i8);
+        let a2 = _mm256_set1_epi8(t.alt2 as i8);
+        let esc = _mm256_set1_epi8(t.esc as i8);
+        let alt0 = _mm256_or_si256(_mm256_cmpeq_epi8(v[0], a1), _mm256_cmpeq_epi8(v[0], a2));
+        let alt1 = _mm256_or_si256(_mm256_cmpeq_epi8(v[1], a1), _mm256_cmpeq_epi8(v[1], a2));
+        let h0 = _mm256_or_si256(_mm256_or_si256(v[0], _mm256_cmpeq_epi8(v[0], esc)), alt0);
+        let h1 = _mm256_or_si256(_mm256_or_si256(v[1], _mm256_cmpeq_epi8(v[1], esc)), alt1);
+        let h = mask64(h0, h1);
+        let alt_code = mask64(alt0, alt1) & t.alt_mask & (code >> 1);
+        let (spc, con) = if IMP {
+            let spc = !in_set64(v, &t.nospc_lo);
+            let ns = _mm256_set1_epi8(t.nosp as i8);
+            let es = _mm256_set1_epi8(t.expsp as i8);
+            let c0 = _mm256_or_si256(_mm256_cmpeq_epi8(v[0], ns), _mm256_cmpeq_epi8(v[0], es));
+            let c1 = _mm256_or_si256(_mm256_cmpeq_epi8(v[1], ns), _mm256_cmpeq_epi8(v[1], es));
+            (spc, mask64(c0, c1))
         } else {
             (0, 0)
         };
         let nsp = !eq64(v, b' ');
-        let nl = eq64(v, b'\n') | eq64(v, b'\r');
-        let b1 = eq64(v, b'[');
-        let b2 = eq64(v, b'=');
-        let a = nl | (b1 & (b1 << 1)) | (b2 & (b2 << 1));
-        let s1 = eq64(v, b'.') | eq64(v, b'!') | eq64(v, b'?') | eq64(v, b'>');
-        Win { h, spc, con, nsp, a: a << 1, s1: s1 << 1 }
+        let newline = |x| {
+            _mm256_or_si256(
+                _mm256_cmpeq_epi8(x, _mm256_set1_epi8(b'\n' as i8)),
+                _mm256_cmpeq_epi8(x, _mm256_set1_epi8(b'\r' as i8)),
+            )
+        };
+        let nl = mask64(newline(v[0]), newline(v[1]));
+        let br = _mm256_set1_epi8(b'[' as i8);
+        let eqc = _mm256_set1_epi8(b'=' as i8);
+        let be = mask64(
+            _mm256_or_si256(_mm256_cmpeq_epi8(v[0], br), _mm256_cmpeq_epi8(v[0], eqc)),
+            _mm256_or_si256(_mm256_cmpeq_epi8(v[1], br), _mm256_cmpeq_epi8(v[1], eqc)),
+        );
+        let dbl = if (be & (be << 1)) == 0 {
+            0
+        } else {
+            let b1 = eq64(v, b'[');
+            let b2 = eq64(v, b'=');
+            (b1 & (b1 << 1)) | (b2 & (b2 << 1))
+        };
+        let a = nl | dbl;
+        // Bit (c >> 4) at index (c & 15) for ! . > ?
+        let s1 = in_set64(v, &[0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 12, 8]);
+        let wider = |limit: i8| {
+            let below = |x| _mm256_cmpgt_epi8(_mm256_set1_epi8(limit), x);
+            !mask64(below(v[0]), below(v[1]))
+        };
+        Win { h, alt_code, wide: wider(t.lim1), triple: wider(t.lim2), spc, con, nsp, a: a << 1, s1: s1 << 1 }
     }
 
     /// Sentence state after the `r` bytes at `p`.
@@ -2039,11 +2252,7 @@ mod fast {
     }
 
     /// Sentence-start bit after the `len` (<= 16) plain literals at window offset `q`, when
-    /// the state before them is the neutral state 0 (class 0, not at a start). The last
-    /// non-space byte decides (newline, or the second of `[[` / `==`); trailing spaces after
-    /// `.`, `!`, `?` or `>` start a sentence too. With no non-space byte the state stays 0:
-    /// the mask bits read then belong to the byte before `q`, which is a literal whose class
-    /// is 0, a code byte (>= 128) or a control byte, none of them in those sets.
+    /// the state before them is the neutral state 0 (class 0, not at a start).
     #[inline(always)]
     fn start_after(m: &Win, q: u32, len: u32) -> usize {
         let nz = (m.nsp >> q) & ((1u64 << len) - 1);
@@ -2052,34 +2261,69 @@ mod fast {
         (((m.a >> at) | ((m.s1 >> at) & (j < len) as u64)) & 1) as usize
     }
 
-    /// Decodes tokens while 64 input bytes are readable at the input position and the output
-    /// position is <= `olim`. Stops without consuming a token the slow path must judge.
+    /// Dispatch once per output buffer so explicit-spacing streams need no
+    /// implicit-space classification, space stores or consumed-flag dependency.
     ///
     /// # Safety
-    /// `dst..dst + olim + KERNEL_ROOM` must be writable.
-    #[target_feature(enable = "avx2")]
-    unsafe fn kernel(p: &[u8], dst: *mut u8, olim: usize, fw: &[Fw], t: &Tab, s: &mut St) {
-        let n = p.len();
-        if n < WINDOW {
-            return;
+    /// AVX2 must be available and `dst..dst + olim + KERNEL_ROOM` writable.
+    unsafe fn run(
+        p: &[u8],
+        dst: *mut u8,
+        olim: usize,
+        t: &DictTab,
+        words: &[DecWord],
+        wsrc: &[u8],
+        s: &mut St,
+    ) -> bool {
+        // SAFETY: the caller guarantees AVX2 and the output range for either variant.
+        unsafe {
+            if t.imp {
+                kernel::<true>(p, dst, olim, t, words, wsrc, s)
+            } else {
+                kernel::<false>(p, dst, olim, t, words, wsrc, s)
+            }
         }
-        let plim = n - WINDOW;
+    }
+
+    /// Returns false on an invalid dictionary code. Leaves the tail to slow_token.
+    ///
+    /// # Safety
+    /// Same as [`run`].
+    #[target_feature(enable = "avx2")]
+    unsafe fn kernel<const IMP: bool>(
+        p: &[u8],
+        dst: *mut u8,
+        olim: usize,
+        t: &DictTab,
+        words: &[DecWord],
+        wsrc: &[u8],
+        s: &mut St,
+    ) -> bool {
+        debug_assert_eq!(words.len(), t.fw.len());
         let pp = p.as_ptr();
         let St { mut pos, mut opos, mut st, mut pend } = *s;
-        // SAFETY (whole loop): reads stay below wp + 64 <= p.len(): the window load, the
-        // 16-byte copy at q <= 40 and the 4-byte read at q2 <= 56. Writes start at
-        // opos <= olim and end before opos + 48 (16 literals, or 16 literals then a 32-byte
-        // member store; the space byte is at most at opos + 16 + 28).
-        'outer: while pos <= plim {
+        // SAFETY (whole loop): pos + WINDOW <= p.len() (WINDOW == 72). The 64-byte classification,
+        // 16-byte literal load at q <= 55 and 8-byte read at q2 <= 59 all fit.
+        // qc <= 60 and q3 <= 63. At opos <= olim the widest step writes 16 + 32 + 1 bytes.
+        while pos + WINDOW <= p.len() && opos <= olim {
             let wp = unsafe { pp.add(pos) };
-            let m = unsafe { classify(wp, t) };
+            let m = unsafe { classify::<IMP>(wp, t) };
             let mut q = 0u32;
-            while q <= 40 && opos <= olim {
-                let r = (m.h >> q).trailing_zeros();
+            while q <= 55 && opos <= olim {
                 let rp = unsafe { wp.add(q as usize) };
-                unsafe { _mm_storeu_si128(dst.add(opos).cast(), _mm_loadu_si128(rp.cast())) };
-                if r > 16 {
-                    // 16 plain literals; the run goes on.
+                let h = m.h >> q;
+                let r = if h & 1 != 0 {
+                    0
+                } else {
+                    unsafe { _mm_storeu_si128(dst.add(opos).cast(), _mm_loadu_si128(rp.cast())) };
+                    h.trailing_zeros()
+                };
+                if r > 16 || q + r > 59 {
+                    // Reclassify if the next token or its lookahead may straddle
+                    // the window. At q <= 43 this guard implies r > 16.
+                    if q > 43 {
+                        break;
+                    }
                     st = if st == 0 {
                         let last = unsafe { *rp.add(15) };
                         WORD_END_STATE[last as usize] as usize | start_after(&m, q, 16)
@@ -2092,11 +2336,21 @@ mod fast {
                     continue;
                 }
                 let q2 = q + r;
-                let w = unsafe { (wp.add(q2 as usize) as *const u32).read_unaligned() };
+                let step_alt = ((m.alt_code >> q2) & 1) as u32;
+                let qc = q2 + step_alt;
+                let u = unsafe { (wp.add(q2 as usize) as *const u64).read_unaligned() };
+                let w = (u >> (step_alt << 3)) as u32;
                 let c = (w & 255) as usize;
                 if c < 128 {
-                    // r literals, then the escape or a case flag.
-                    st = unsafe { walk(st, rp, r as usize) };
+                    // r literals, then the escape or a lone case flag (step_alt == 0).
+                    if r != 0 {
+                        st = if st == 0 {
+                            let last = unsafe { *rp.add(r as usize - 1) };
+                            WORD_END_STATE[last as usize] as usize | start_after(&m, q, r)
+                        } else {
+                            unsafe { walk(st, rp, r as usize) }
+                        };
+                    }
                     opos += r as usize;
                     if c as u8 == t.esc {
                         let l = ((w >> 8) & 255) as usize;
@@ -2115,106 +2369,81 @@ mod fast {
                 let req = (li >> 48) as u32;
                 let x = ((w >> 8) & 0x7f) << 7 | ((w >> 16) & 0x7f);
                 let id = (li as u32 as usize) + (x >> ((li >> 32) & 31)) as usize;
-                let e = match fw.get(id) {
-                    Some(e) if (w >> 8) & req == req && e.state == 1 => e,
-                    _ => {
-                        // Consume the run; the token itself goes to the slow path.
-                        st = unsafe { walk(st, rp, r as usize) };
-                        if r > 0 {
-                            pend = 0;
-                        }
-                        opos += r as usize;
-                        pos += q2 as usize;
-                        break 'outer;
-                    }
+                let Some(e) = t.fw.get(id) else {
+                    return false;
                 };
-                // Code length from the lead table: the bands are computed in usize there, so
-                // n1 >= 128 or n1 + n2 > 128 cannot wrap.
-                let q3 = q2 + ((li >> 40) & 3) as u32;
-                let start = if st == 0 { start_after(&m, q, r) } else { (unsafe { walk(st, rp, r as usize) }) & 1 };
-                if r > 0 {
-                    pend = 0;
+                if (w >> 8) & req != req {
+                    return false;
                 }
-                let form = t.form[(pend << 3 | (e.cls as usize) << 1 | start) & 63] as usize;
-                let v = unsafe {
-                    _mm256_xor_si256(
-                        _mm256_loadu_si256((e as *const Fw).cast()),
-                        _mm256_loadu_si256(CASEX[form & 3].as_ptr().cast()),
-                    )
+                // Advance independently of the lead-table load and dictionary lookup.
+                let q3 = qc + 1 + ((m.wide >> qc) & 1) as u32 + ((m.triple >> qc) & 1) as u32;
+                let start = if r == 0 {
+                    st & 1
+                } else if st == 0 {
+                    start_after(&m, q, r)
+                } else {
+                    (unsafe { walk(st, rp, r as usize) }) & 1
                 };
+                let p0 = if r > 0 { 0 } else { pend };
+                let alt_p = 1 + ((u as u8 != t.alt1) as usize);
+                let use_pend = if step_alt != 0 { alt_p } else { p0 };
+                let form = t.form[(use_pend << 3 | (e.cls as usize) << 1 | start) & 63] as usize;
                 let o2 = opos + r as usize;
-                unsafe { _mm256_storeu_si256(dst.add(o2).cast(), v) };
+                if (e.len as usize) < e.b.len() {
+                    let bytes = unsafe { _mm_load_si128((e as *const Fw).cast()) };
+                    let case = unsafe { _mm_loadu_si128(CASEX[form & 3].as_ptr().cast()) };
+                    // Translate a..z to -128..=-103. Only those bytes may be
+                    // flipped: digits, punctuation and the appended space survive.
+                    let shifted = _mm_add_epi8(bytes, _mm_set1_epi8((128 - b'a') as i8));
+                    let lower = _mm_cmpgt_epi8(_mm_set1_epi8(i8::MIN + 26), shifted);
+                    let v = _mm_xor_si128(bytes, _mm_and_si128(case, lower));
+                    unsafe { _mm_storeu_si128(dst.add(o2).cast(), v) };
+                } else {
+                    unsafe { emit_long(words.get_unchecked(id), wsrc, form, dst.add(o2)) };
+                    if IMP {
+                        unsafe { *dst.add(o2 + e.len as usize) = b' ' };
+                    }
+                }
                 let o3 = o2 + e.len as usize;
-                unsafe { *dst.add(o3) = b' ' };
-                opos = o3 + ((m.spc >> q3) & 1) as usize;
-                q = q3 + ((m.con >> q3) & 1) as u32;
-                st = 0;
+
+                if IMP {
+                    let space = ((m.spc >> q3) & 1) as usize;
+                    opos = o3 + space;
+                    q = q3 + ((m.con >> q3) & 1) as u32;
+                    st = ((e.ends >> (space * 4)) & 7) as usize;
+                } else {
+                    opos = o3;
+                    q = q3;
+                    st = (e.ends & 7) as usize;
+                }
                 pend = 0;
             }
             pos += q as usize;
-            if opos > olim {
-                break;
-            }
         }
         *s = St { pos, opos, st, pend };
+        true
     }
 
-    /// The kernel entry of member `we`.
-    fn build_entry(we: &DecWord, wsrc: &[u8]) -> Fw {
+    /// # Safety
+    /// `dst` has room for the member and is disjoint from the word source.
+    #[cold]
+    unsafe fn emit_long(we: &DecWord, wsrc: &[u8], form: usize, dst: *mut u8) {
         let wl = we.len as usize;
-        let ascii = we.is_ascii != 0;
-        let mut f = Fw { b: [0; 28], len: we.len, cls: if ascii { we.def_case } else { 3 }, state: 2, _pad: 0 };
-        let src = if wl <= 8 { Some(&we.inline[..wl]) } else { wsrc.get(we.off as usize..we.off as usize + wl) };
-        let Some(src) = src else {
-            return f;
-        };
-        // The kernel leaves the sentence state at 0 after a member and cases it with one XOR
-        // mask, so it takes short members whose last byte has class 0 and, when ASCII, that
-        // are purely alphabetic in a single case form.
-        if wl == 0
-            || wl > 28
-            || WORD_END_STATE[src[wl - 1] as usize] != 0
-            || we.def_case > 2
-            || (ascii && (we.src_case > 2 || !src.iter().all(u8::is_ascii_alphabetic)))
-        {
-            return f;
-        }
-        f.b[..wl].copy_from_slice(src);
-        if ascii {
-            f.b[..wl].make_ascii_lowercase();
-        }
-        f.state = 1;
-        f
-    }
-
-    /// A table of `n` unbuilt entries. Zeroed memory from the allocator, so entries cost only
-    /// when a member is first decoded. `None` if the allocation fails.
-    fn unbuilt_table(n: usize) -> Option<Vec<Fw>> {
-        if n == 0 {
-            return Some(Vec::new());
-        }
-        let layout = std::alloc::Layout::array::<Fw>(n).ok()?;
-        // SAFETY: layout has a non-zero size (n > 0, Fw is 32 bytes). All-zero bytes are a
-        // valid Fw (plain u8 fields). The block comes from the global allocator with
-        // Layout::array::<Fw>(n), the layout a Vec<Fw> of capacity n frees with.
-        unsafe {
-            let ptr = std::alloc::alloc_zeroed(layout).cast::<Fw>();
-            if ptr.is_null() {
-                return None;
-            }
-            Some(Vec::from_raw_parts(ptr, n, n))
+        let src = &wsrc[we.off as usize..we.off as usize + wl];
+        // SAFETY: the caller provides wl writable bytes disjoint from src.
+        unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), dst, wl) };
+        if we.is_ascii != 0 && form != we.src_case as usize {
+            // SAFETY: the copy initialized all wl bytes and no other access overlaps.
+            transform_case(unsafe { std::slice::from_raw_parts_mut(dst, wl) }, we.src_case, form as u8);
         }
     }
 
-    /// One token of [`decode_body_scalar`], with the same checks; builds the kernel entry of
-    /// a member on its first use.
-    #[allow(clippy::too_many_arguments)]
+    /// One token of [`decode_body_scalar`], with the same checks.
     fn slow_token(
         p: &[u8],
         bc: &BodyCfg,
         words: &[DecWord],
         wsrc: &[u8],
-        fw: &mut [Fw],
         out_ptr: *mut u8,
         orig_size: usize,
         s: &mut St,
@@ -2254,22 +2483,28 @@ mod fast {
             let exp_c = expected_case(we.def_case, s.st & 1 != 0, flags & 2 != 0, is_ascii);
             let form = if is_ascii { (exp_c + s.pend as i32) % 3 } else { 0 };
             s.pend = 0;
-            let src = if wl <= 8 { Some(&we.inline[..wl]) } else { wsrc.get(we.off as usize..we.off as usize + wl) };
+            let src = if wl <= 8 {
+                Some(&we.inline[..wl])
+            } else {
+                wsrc.get(we.off as usize..we.off as usize + wl)
+            };
             let Some(src) = src else {
                 return false;
             };
-            // SAFETY: s.opos + wl <= orig_size <= the capacity of the output buffer, and the
-            // buffer is not otherwise accessed while `wd` is alive.
-            let wd = unsafe { std::slice::from_raw_parts_mut(out_ptr.add(s.opos), wl) };
-            wd.copy_from_slice(src);
+            // SAFETY: s.opos + wl <= orig_size <= the capacity of the output buffer, which `src`
+            // never aliases. The slice covers the `wl` bytes just written, and the buffer is not
+            // otherwise accessed while `wd` is alive.
+            let wd = unsafe {
+                let dst = out_ptr.add(s.opos);
+                std::ptr::copy_nonoverlapping(src.as_ptr(), dst, wl);
+                std::slice::from_raw_parts_mut(dst, wl)
+            };
             if is_ascii && form as u8 != we.src_case {
                 transform_case(wd, we.src_case, form as u8);
             }
             s.st = WORD_END_STATE[wd[wl - 1] as usize] as usize;
             s.opos += wl;
-            if fw[id].state == 0 {
-                fw[id] = build_entry(we, wsrc);
-            }
+
             if flags & 4 != 0 && s.pos < n {
                 let nxt = p[s.pos];
                 let space = if nxt == fl_nosp {
@@ -2320,6 +2555,46 @@ mod fast {
         true
     }
 
+    /// [`decode_body_scalar`] through the kernel using a prebuilt [`DictTab`].
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn decode_body_with_tab(
+        p: &[u8],
+        pos: usize,
+        bc: &BodyCfg,
+        t: &DictTab,
+        words: &[DecWord],
+        wsrc: &[u8],
+        orig_size: usize,
+        out: &mut Vec<u8>,
+    ) -> bool {
+        let n = p.len();
+        out.clear();
+        if out.try_reserve(orig_size).is_err() {
+            return false;
+        }
+        let out_ptr = out.as_mut_ptr();
+        let mut s = St { pos, opos: 0, st: 1, pend: 0 };
+        if let Some(olim) = orig_size.checked_sub(KERNEL_ROOM) {
+            // SAFETY: DictTab::new checked usable() (AVX2). Capacity >= olim + KERNEL_ROOM.
+            if !unsafe { run(p, out_ptr, olim, t, words, wsrc, &mut s) } {
+                return false;
+            }
+        }
+        while s.pos < n {
+            if !slow_token(p, bc, words, wsrc, out_ptr, orig_size, &mut s) {
+                return false;
+            }
+        }
+        if s.opos == orig_size {
+            // SAFETY: every byte in 0..orig_size has been written: each step writes its
+            // bytes at the current output position before advancing past them.
+            unsafe { out.set_len(orig_size) };
+            true
+        } else {
+            false
+        }
+    }
+
     /// [`decode_body_scalar`] through the kernel. Only called when [`usable`] holds.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn decode_body(
@@ -2340,45 +2615,69 @@ mod fast {
         let Ok(orig_size) = usize::try_from(orig_size_u64) else {
             return false;
         };
-        let Some(mut fw) = unbuilt_table(words.len()) else {
+        let Some(t) = DictTab::for_stream(bc, words, wsrc, n - pos) else {
             return decode_body_scalar(p, pos, bc, words, max_wl, wsrc, orig_size_u64, out);
         };
-        out.clear();
-        if out.try_reserve(orig_size).is_err() {
-            return false;
-        }
-        let t = Tab::new(bc);
-        let out_ptr = out.as_mut_ptr();
-        let olim = orig_size.checked_sub(KERNEL_ROOM);
+        decode_body_with_tab(p, pos, bc, &t, words, wsrc, orig_size, out)
+    }
+
+    /// Output bytes [`decodes_to_body`] decodes between two comparisons with the wanted text.
+    pub(super) const CHECK_CHUNK: usize = 8 << 10;
+
+    /// `decodes_to_body_scalar` through the kernel using a prebuilt [`DictTab`].
+    pub(super) fn decodes_to_body_with_tab(
+        p: &[u8],
+        pos: usize,
+        bc: &BodyCfg,
+        t: &DictTab,
+        words: &[DecWord],
+        wsrc: &[u8],
+        want: &[u8],
+    ) -> bool {
+        let n = p.len();
+        let mut buf = [0u8; CHECK_CHUNK + KERNEL_ROOM];
+        let mut matched = 0usize;
         let mut s = St { pos, opos: 0, st: 1, pend: 0 };
         while s.pos < n {
-            if let Some(olim) = olim
-                && s.opos <= olim
-                && s.pos + WINDOW <= n
-            {
-                // SAFETY: usable() checked AVX2. The capacity is >= orig_size =
-                // olim + KERNEL_ROOM, the room the kernel may write past s.opos <= olim.
-                unsafe { kernel(p, out_ptr, olim, &fw, &t, &mut s) };
-                if s.pos >= n {
-                    break;
+            if s.opos <= CHECK_CHUNK && s.pos + WINDOW <= n {
+                // SAFETY: DictTab::new checked AVX2, and buf has CHECK_CHUNK + KERNEL_ROOM bytes.
+                if !unsafe { run(p, buf.as_mut_ptr(), CHECK_CHUNK, t, words, wsrc, &mut s) } {
+                    return false;
                 }
             }
-            if !slow_token(p, bc, words, wsrc, &mut fw, out_ptr, orig_size, &mut s) {
+            if s.opos > CHECK_CHUNK {
+                if want.get(matched..matched + s.opos) != Some(&buf[..s.opos]) {
+                    return false;
+                }
+                matched += s.opos;
+                s.opos = 0;
+                continue;
+            }
+            if s.pos < n && !slow_token(p, bc, words, wsrc, buf.as_mut_ptr(), buf.len(), &mut s) {
                 return false;
             }
         }
-        if s.opos == orig_size {
-            // SAFETY: every byte in 0..orig_size has been written: each step writes its
-            // bytes at the current output position before advancing past them.
-            unsafe { out.set_len(orig_size) };
-            true
-        } else {
-            false
-        }
+        want[matched..] == buf[..s.opos]
+    }
+
+    /// `decodes_to_body_scalar` through the kernel: decodes into a small stack buffer and
+    /// compares it with `want` each time it fills up, so the check never holds the output.
+    /// `None` to use the scalar path for small inputs or allocation failure.
+    pub(super) fn decodes_to_body(
+        p: &[u8],
+        pos: usize,
+        bc: &BodyCfg,
+        words: &[DecWord],
+        wsrc: &[u8],
+        want: &[u8],
+    ) -> Option<bool> {
+        let n = p.len();
+        let t = DictTab::for_stream(bc, words, wsrc, n - pos)?;
+        Some(decodes_to_body_with_tab(p, pos, bc, &t, words, wsrc, want))
     }
 }
 
-/// Streaming zero-allocation verification that `decode(p)` equals `want`.
+/// Streaming verification that `decode(p)` equals `want`, without allocating the output.
 pub fn decodes_to(p: &[u8], want: &[u8]) -> bool {
     let n = p.len();
     let Some(h) = parse_header(p) else {
@@ -2397,8 +2696,30 @@ pub fn decodes_to(p: &[u8], want: &[u8]) -> bool {
     decodes_to_body(p, pos, &BodyCfg::of(&h), &words, p, want)
 }
 
-/// `decode_body` that compares with `want` instead of writing.
-fn decodes_to_body(p: &[u8], mut pos: usize, bc: &BodyCfg, words: &[DecWord], wsrc: &[u8], want: &[u8]) -> bool {
+/// `true` when the body `p[pos..]` decodes to exactly `want`. Takes the AVX2 path ([`fast`])
+/// under the same conditions as [`decode_body`]; the verdict is the one of
+/// [`decodes_to_body_scalar`].
+fn decodes_to_body(p: &[u8], pos: usize, bc: &BodyCfg, words: &[DecWord], wsrc: &[u8], want: &[u8]) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if want.len() >= fast::KERNEL_ROOM
+        && fast::usable(bc)
+        && let Some(verdict) = fast::decodes_to_body(p, pos, bc, words, wsrc, want)
+    {
+        return verdict;
+    }
+    decodes_to_body_scalar(p, pos, bc, words, wsrc, want)
+}
+
+/// [`decode_body_scalar`] that compares with `want` instead of writing: the reference for the
+/// kernel check in [`fast`], and the path where that one does not apply.
+fn decodes_to_body_scalar(
+    p: &[u8],
+    mut pos: usize,
+    bc: &BodyCfg,
+    words: &[DecWord],
+    wsrc: &[u8],
+    want: &[u8],
+) -> bool {
     let n = p.len();
     let BodyCfg { flags, n1, n2, esc, fl_alt1, fl_alt2, fl_nosp, fl_expsp } = *bc;
     let sent_flip = (flags & 2) != 0;
@@ -2581,21 +2902,113 @@ fn config_bits(cfg: &Config) -> u8 {
 /// | 9..14 | escape, case-flip 1, case-flip 2, no-space and explicit-space bytes |
 /// | 14..18 | member count (u32 LE) |
 /// | 18.. | members in ID order, each `len: u8` then its spelling in its default case |
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Lazily populated [`EncDict`] so [`SharedPwDict::from_bytes`] on archive decode never
+/// allocates or faults in the multi-MiB encoder hash table unless [`encode_with_shared_dict`]
+/// is actually called on the deserialized dictionary.
+#[derive(Clone, Debug)]
+struct LazyEnc {
+    cell: std::sync::OnceLock<EncDict>,
+    bytes: std::sync::Arc<[u8]>,
+    params: Params,
+    cfg: Config,
+    heap: usize,
+}
+
+impl LazyEnc {
+    fn build(&self) -> EncDict {
+        let mut pos = SHARED_DICT_HEADER_LEN;
+        let num_words = u32::from_le_bytes(self.bytes[14..18].try_into().unwrap()) as usize;
+        let (words, _) = parse_words(&self.bytes, &mut pos, num_words, self.cfg.pred_case)
+            .expect("validated SharedPwDict words");
+        let mut arena = Vec::with_capacity(self.bytes.len() - SHARED_DICT_HEADER_LEN - num_words);
+        let mut list = Vec::with_capacity(num_words);
+        let mut lbuf = [0u8; 24];
+        for w in &words {
+            let wl = w.len as usize;
+            let s = &self.bytes[w.off as usize..w.off as usize + wl];
+            let off = arena.len() as u32;
+            if w.is_ascii != 0 {
+                for (d, &b) in lbuf[..wl].iter_mut().zip(s) {
+                    *d = b.to_ascii_lowercase();
+                }
+                arena.extend_from_slice(&lbuf[..wl]);
+            } else {
+                arena.extend_from_slice(s);
+            }
+            list.push(ListWord {
+                off,
+                len: w.len,
+                def_case: w.def_case,
+                is_ascii: w.is_ascii,
+            });
+        }
+        let enc = EncDict::from_owned(WordList { arena, words: list }, self.params, &self.cfg)
+            .expect("validated SharedPwDict EncDict");
+        debug_assert_eq!(enc.heap_bytes(), self.heap);
+        enc
+    }
+}
+
+impl std::ops::Deref for LazyEnc {
+    type Target = EncDict;
+
+    #[inline]
+    fn deref(&self) -> &EncDict {
+        self.cell.get_or_init(|| self.build())
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct SharedPwDict {
     cfg: Config,
-    enc: EncDict,
+    enc: LazyEnc,
     body: BodyCfg,
     words: Vec<DecWord>,
     max_wl: usize,
-    bytes: Vec<u8>,
+    bytes: std::sync::Arc<[u8]>,
+    #[cfg(target_arch = "x86_64")]
+    fast_tab: std::sync::OnceLock<Option<fast::DictTab>>,
 }
+
+impl PartialEq for SharedPwDict {
+    fn eq(&self, other: &Self) -> bool {
+        self.cfg == other.cfg
+            && self.body == other.body
+            && self.words == other.words
+            && self.max_wl == other.max_wl
+            && self.bytes == other.bytes
+    }
+}
+
+impl Eq for SharedPwDict {}
 
 impl SharedPwDict {
     /// Chooses the dictionary from the statistics of `stats`, exactly as [`encode`] would for
     /// `stats` under `cfg`. `None` when `stats` fails the text gate or yields too few words.
     pub fn build(stats: &[u8], cfg: &Config) -> Option<Self> {
         let (params, list) = tape::choose_dictionary(stats, cfg)?;
+        Self::from_choice(&params, &list, cfg)
+    }
+
+    /// [`Self::build`] on the concatenation of `parts`, each given with the word tape
+    /// [`encode_keeping_tape`] kept: the same dictionary, without joining the text or tokenising
+    /// it again. Tapes under another word alphabet than the dictionary's are replaced. When the
+    /// tapes do not settle the choice (a missing tape, `sort_mode` 3, a word running through a
+    /// whole part, too many distinct words), it is made from the joined text.
+    pub(crate) fn build_from_tapes(parts: &mut [(&[u8], Option<WordTape>)], cfg: &Config) -> Option<Self> {
+        if let Ok(choice) = tape::choose_dictionary_from_tapes(parts, cfg) {
+            let (params, list) = choice?;
+            return Self::from_choice(&params, &list, cfg);
+        }
+        let mut stats = Vec::with_capacity(parts.iter().map(|(p, _)| p.len()).sum());
+        for (p, _) in parts.iter() {
+            stats.extend_from_slice(p);
+        }
+        Self::build(&stats, cfg)
+    }
+
+    /// Serializes a chosen dictionary and builds its tables.
+    fn from_choice(params: &Params, list: &WordList, cfg: &Config) -> Option<Self> {
         let mut bytes = Vec::with_capacity(SHARED_DICT_HEADER_LEN + list.arena.len() + list.words.len());
         bytes.extend_from_slice(&SHARED_DICT_MAGIC);
         bytes.push(SHARED_DICT_VERSION);
@@ -2610,7 +3023,8 @@ impl SharedPwDict {
         list.write_words(&mut bytes);
         // Rebuilding from the bytes makes the encoder tables exactly what a decoder derives.
         let dict = Self::from_bytes(&bytes)?;
-        debug_assert!(EncDict::new(&list, params, cfg).is_some_and(|e| e == dict.enc));
+        let _ = &*dict.enc;
+        debug_assert!(EncDict::new(list, *params, cfg).is_some_and(|e| e == *dict.enc));
         Some(dict)
     }
 
@@ -2679,43 +3093,91 @@ impl SharedPwDict {
             return None;
         }
 
-        // The encoder's members: lowercase spellings for pure ASCII words (their case comes
-        // from the default case), raw bytes otherwise, as `select_words` stores them.
+        if num_words >= EMPTY_ID as usize {
+            return None;
+        }
+        // Validate every member's length, alphabet, case form and lowercase uniqueness
+        // using a compact u16 index table, deferring the multi-MiB EncDict to first encode use.
         let word_tbl: &[bool; 256] = if params.use_multi {
             &WORD_MULTI_TBL
         } else {
             &WORD_ASCII_TBL
         };
-        let mut arena = Vec::with_capacity(bytes.len());
-        let mut list = Vec::with_capacity(num_words);
-        for w in &words {
+        let mut d_bits = 14usize;
+        while (1usize << d_bits) < num_words * 3 {
+            d_bits += 1;
+        }
+        let d_size = 1usize << d_bits;
+        let d_mask = d_size - 1;
+        let d_shift = 64 - d_bits;
+        let mut seen = vec![EMPTY_ID; d_size];
+        let mut lbuf = [0u8; 24];
+        let mut lbuf2 = [0u8; 24];
+        for (id, w) in words.iter().enumerate() {
             let wl = w.len as usize;
             if !(2..=24).contains(&wl) {
                 return None;
             }
             let s = &bytes[w.off as usize..w.off as usize + wl];
-            if !s.iter().all(|&b| word_tbl[b as usize]) {
-                return None;
-            }
-            let off = arena.len() as u32;
             if w.is_ascii != 0 {
                 // Mixed case never enters the dictionary; without predictive case every
                 // member is stored lowercase.
                 if w.src_case == 3 || (!cfg.pred_case && w.src_case != 0) {
                     return None;
                 }
-                arena.extend(s.iter().map(u8::to_ascii_lowercase));
+                for (d, &b) in lbuf[..wl].iter_mut().zip(s) {
+                    if !word_tbl[b as usize] {
+                        return None;
+                    }
+                    *d = b.to_ascii_lowercase();
+                }
             } else {
-                arena.extend_from_slice(s);
+                if !s.iter().all(|&b| word_tbl[b as usize]) {
+                    return None;
+                }
+                lbuf[..wl].copy_from_slice(s);
             }
-            list.push(ListWord {
-                off,
-                len: w.len,
-                def_case: w.def_case,
-                is_ascii: w.is_ascii,
-            });
+            let key = if wl <= 8 {
+                pack_u64_le(&lbuf[..wl])
+            } else {
+                fxhash_bytes64(&lbuf[..wl])
+            };
+            let mut hpos = (key.wrapping_mul(DICT_HASH_K) >> d_shift) as usize & d_mask;
+            loop {
+                let prev = seen[hpos];
+                if prev == EMPTY_ID {
+                    seen[hpos] = id as u16;
+                    break;
+                }
+                let pw = &words[prev as usize];
+                if pw.len == w.len {
+                    let ps = &bytes[pw.off as usize..pw.off as usize + wl];
+                    if pw.is_ascii != 0 {
+                        for (d, &b) in lbuf2[..wl].iter_mut().zip(ps) {
+                            *d = b.to_ascii_lowercase();
+                        }
+                        if lbuf2[..wl] == lbuf[..wl] {
+                            return None;
+                        }
+                    } else if ps == &lbuf[..wl] {
+                        return None;
+                    }
+                }
+                hpos = (hpos + 1) & d_mask;
+            }
         }
-        let enc = EncDict::new(&WordList { arena, words: list }, params, &cfg)?;
+        drop(seen);
+
+        let arena_len = bytes.len() - SHARED_DICT_HEADER_LEN - num_words;
+        let enc_heap = d_size * std::mem::size_of::<DEntry>() + arena_len;
+        let bytes: std::sync::Arc<[u8]> = std::sync::Arc::from(bytes);
+        let enc = LazyEnc {
+            cell: std::sync::OnceLock::new(),
+            bytes: std::sync::Arc::clone(&bytes),
+            params,
+            cfg: cfg.clone(),
+            heap: enc_heap,
+        };
         Some(Self {
             body: BodyCfg {
                 flags,
@@ -2731,13 +3193,15 @@ impl SharedPwDict {
             enc,
             words,
             max_wl,
-            bytes: bytes.to_vec(),
+            bytes,
+            #[cfg(target_arch = "x86_64")]
+            fast_tab: std::sync::OnceLock::new(),
         })
     }
 
     /// The serialized dictionary (see the type documentation).
     pub fn to_bytes(&self) -> Vec<u8> {
-        self.bytes.clone()
+        self.bytes.to_vec()
     }
 
     /// The serialized dictionary, borrowed.
@@ -2758,7 +3222,7 @@ impl SharedPwDict {
 
     /// Approximate heap footprint (serialized bytes plus both lookup tables).
     pub fn heap_bytes(&self) -> usize {
-        self.bytes.len() + self.enc.heap_bytes() + self.words.len() * std::mem::size_of::<DecWord>()
+        self.bytes.len() + self.enc.heap + self.words.len() * std::mem::size_of::<DecWord>()
     }
 }
 
@@ -2770,8 +3234,8 @@ pub fn encode_with_shared_dict(p: &[u8], out: &mut Vec<u8>, dict: &SharedPwDict)
 }
 
 /// [`encode_with_shared_dict`] replaying `tape`, the word tape [`encode_keeping_tape`] kept
-/// for the same `p` (a tape of another input gives a wrong stream, which the caller's
-/// self-check rejects). Same bytes as without the tape.
+/// for the same `p`. Same bytes as without the tape. A tape of another input panics when its
+/// word count differs, else gives a wrong stream, which the caller's self-check rejects.
 pub(crate) fn encode_with_shared_dict_tape(
     p: &[u8],
     out: &mut Vec<u8>,
@@ -2804,9 +3268,47 @@ fn parse_shared_header(src: &[u8]) -> Option<u64> {
 
 /// Decodes a stream made by [`encode_with_shared_dict`] with the same dictionary.
 pub fn decode_with_shared_dict(src: &[u8], out: &mut Vec<u8>, dict: &SharedPwDict) -> bool {
-    let Some(orig_size) = parse_shared_header(src) else {
+    decode_with_shared_dict_bounded(src, out, dict, usize::MAX)
+}
+
+/// [`decode_with_shared_dict`] for at most `max_out` bytes: a stream that announces more is
+/// refused.
+pub fn decode_with_shared_dict_bounded(
+    src: &[u8],
+    out: &mut Vec<u8>,
+    dict: &SharedPwDict,
+    max_out: usize,
+) -> bool {
+    let Some(orig_size) = parse_shared_header(src).filter(|&size| size <= max_out as u64) else {
         return false;
     };
+    #[cfg(target_arch = "x86_64")]
+    if orig_size >= fast::KERNEL_ROOM as u64 && src.len() >= SHARED_STREAM_HEADER_LEN + fast::WINDOW {
+        let body_len = src.len() - SHARED_STREAM_HEADER_LEN;
+        let max_possible = (body_len as u64).saturating_mul((dict.max_wl as u64) + 1);
+        if orig_size > max_possible {
+            return false;
+        }
+        let Ok(orig_usize) = usize::try_from(orig_size) else {
+            return false;
+        };
+        if let Some(t) = dict
+            .fast_tab
+            .get_or_init(|| fast::DictTab::new(&dict.body, &dict.words, &dict.bytes))
+            .as_ref()
+        {
+            return fast::decode_body_with_tab(
+                src,
+                SHARED_STREAM_HEADER_LEN,
+                &dict.body,
+                t,
+                &dict.words,
+                &dict.bytes,
+                orig_usize,
+                out,
+            );
+        }
+    }
     decode_body(
         src,
         SHARED_STREAM_HEADER_LEN,
@@ -2819,13 +3321,33 @@ pub fn decode_with_shared_dict(src: &[u8], out: &mut Vec<u8>, dict: &SharedPwDic
     )
 }
 
-/// Zero-allocation check that `decode_with_shared_dict(src, dict)` equals `want`.
+/// Check that `decode_with_shared_dict(src, dict)` equals `want`, without allocating the output.
 pub fn decodes_to_with_shared_dict(src: &[u8], dict: &SharedPwDict, want: &[u8]) -> bool {
     let Some(orig_size) = parse_shared_header(src) else {
         return false;
     };
-    orig_size == want.len() as u64
-        && decodes_to_body(src, SHARED_STREAM_HEADER_LEN, &dict.body, &dict.words, &dict.bytes, want)
+    if orig_size != want.len() as u64 {
+        return false;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if want.len() >= fast::KERNEL_ROOM
+        && src.len() >= SHARED_STREAM_HEADER_LEN + fast::WINDOW
+        && let Some(t) = dict
+            .fast_tab
+            .get_or_init(|| fast::DictTab::new(&dict.body, &dict.words, &dict.bytes))
+            .as_ref()
+    {
+        return fast::decodes_to_body_with_tab(
+            src,
+            SHARED_STREAM_HEADER_LEN,
+            &dict.body,
+            t,
+            &dict.words,
+            &dict.bytes,
+            want,
+        );
+    }
+    decodes_to_body(src, SHARED_STREAM_HEADER_LEN, &dict.body, &dict.words, &dict.bytes, want)
 }
 
 #[cfg(all(test, feature = "encode"))]
@@ -3380,8 +3902,7 @@ mod tests {
             let (b1, b2) = (n1 as usize, n2 as usize);
             let nw = (b1 + 128 * (128 - b1).min(b2)).min(5000);
             let words = alpha_words(nw);
-            // A pool of members from both bands, each used many times (the kernel only emits
-            // a member after its first use built its entry).
+            // A pool of members from both bands, each used many times.
             let pool: Vec<usize> = (0..40).map(|i| i % b1.max(1)).chain((0..40).map(|i| b1 + (i * 97) % (nw - b1))).collect();
             let mut codes = Vec::new();
             for k in 0..3000usize {
@@ -3398,8 +3919,7 @@ mod tests {
         // parse_header accepts any control byte; analyze only picks bytes < 32 other than
         // \t, \n and \r. A control byte that is also a sentence byte must not be read as
         // output text: here fl_nosp = '[' is consumed after a member, so the following literal
-        // '[' is a single bracket and the next member is not at a sentence start. (The first
-        // "Hello x" warms the member up: its first use always takes the slow path.)
+        // '[' is a single bracket and the next member is not at a sentence start.
         let words = vec![b"hello".to_vec()];
         let mut body = vec![0x80, b'x', 0x80, b'[', b'[', 0x80, b'['];
         body.extend_from_slice(&[b'x'; 100]);
@@ -3586,8 +4106,365 @@ mod tests {
         }
     }
 
+    #[test]
+    fn fast_decode_three_byte_window_edges() {
+        let words = vec![b"Abc!".to_vec(), b"xYz".to_vec()];
+        for offset in 0..64 {
+            // With both earlier bands empty, every code needs two high-bit tails.
+            let mut body = vec![b'x'; offset];
+            body.extend_from_slice(&[128, 128, 128, 5, 128, 128, 129, 4]);
+            body.extend_from_slice(&[b'x'; 80]);
+            let size = (offset + 88) as u64;
+            let make = |b: &[u8]| pw_stream(7, 0, 0, [1, 2, 3, 4, 5], &words, b, size);
+            assert!(assert_same_decode(&make(&body), "three-byte code"));
+            for i in [1, 2, 5, 6] {
+                assert!(!assert_same_decode(&make(&body[..offset + i]), "truncated code"));
+                let mut bad = body.clone();
+                bad[offset + i] = 0x7f;
+                assert!(!assert_same_decode(&make(&bad), "low continuation"));
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn fast_body_differential() {
+        const RUNS: &[&[u8]] = &[b"", b" ", b"[", b"=", b"\r\n", b".   ", b"==", b"[[", b"!? "];
+        let mut rng = Rng(0xa186_f041_3a5e_89d7);
+        let mut dict = vec![b"word".to_vec(), b"mIxEd".to_vec(), b"7z-8".to_vec(), b"\xe9A".to_vec()];
+        for &c in b".!?>[=\n\r" {
+            dict.push(vec![b'A', b'b', c]);
+        }
+        for len in 1..=32 {
+            dict.push(vec![b'X'; len]);
+        }
+        let ctl = [1, 2, 3, 4, 5];
+        for flags in 0..16 {
+            let stream = pw_stream(flags, 64, 56, ctl, &dict, &[], 0);
+            let mut pos = 22;
+            let (words, max_wl) = parse_words(&stream, &mut pos, dict.len(), flags & 1 != 0).unwrap();
+            let bc = BodyCfg::of(&parse_header(&stream).unwrap());
+            if !fast::usable(&bc) {
+                return;
+            }
+            // Separate word source, as for a shared dictionary. Include short sizes that
+            // public decode() normally routes directly to the scalar implementation.
+            let check = |body: &[u8], size: u64| {
+                let (mut a, mut b) = (Vec::new(), Vec::new());
+                let scalar = decode_body_scalar(body, 0, &bc, &words, max_wl, &stream, size, &mut a);
+                let simd = fast::decode_body(body, 0, &bc, &words, max_wl, &stream, size, &mut b);
+                assert_eq!(scalar, simd, "flags={flags} size={size} body={body:?}");
+                assert!(!scalar || a == b, "flags={flags} size={size} body={body:?}");
+                scalar
+            };
+            for n in fast::KERNEL_ROOM - 2..=fast::KERNEL_ROOM + 18 {
+                let mut body = vec![2; 65];
+                body.extend(std::iter::repeat_n(b'x', n - 4));
+                body.push(128);
+                assert!(check(&body, n as u64));
+            }
+            for round in 0..64 {
+                let mut body = vec![b' '; round];
+                let mut size = round;
+                // Vary the window offset, literal run, case, and the state carried from
+                // the previous word, including a literal matching a final '[' or '='.
+                for i in 0..dict.len() * 2 {
+                    let id = (i + round) % dict.len();
+                    let run = RUNS[rng.below(RUNS.len())];
+                    body.extend_from_slice(run);
+                    size += run.len();
+                    if rng.below(2) == 1 {
+                        body.push(2 + rng.below(2) as u8);
+                    }
+                    body.push(128 + id as u8);
+                    size += dict[id].len();
+                    if flags & 4 != 0 {
+                        let space = rng.below(2);
+                        body.push(4 + space as u8);
+                        size += space;
+                    }
+                }
+                assert!(check(&body, size as u64));
+                assert!(!check(&body, size as u64 - 1));
+                assert!(!check(&body, size as u64 + 1));
+                assert!(!check(&body, u64::MAX));
+                let cut = rng.below(body.len());
+                check(&body[..cut], size as u64);
+                for _ in 0..4 {
+                    let mut bad = body.clone();
+                    let j = rng.below(bad.len());
+                    bad[j] = rng.next() as u8;
+                    check(&bad, size as u64);
+                }
+                body.extend_from_slice(&[0xff, 0x80]);
+                assert!(!check(&body, size as u64));
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ fast self-check
+
+    /// `fast::CHECK_CHUNK`, known on every target.
+    const CHECK_CHUNK: usize = 8 << 10;
+    #[cfg(target_arch = "x86_64")]
+    const _: () = assert!(CHECK_CHUNK == fast::CHECK_CHUNK);
+
+    /// `decodes_to` through the scalar body check, the reference of the fast path.
+    fn decodes_to_scalar(p: &[u8], want: &[u8]) -> bool {
+        let Some(h) = parse_header(p) else {
+            return false;
+        };
+        if h.orig_size != want.len() as u64 || h.num_words > (p.len() - 22) / 2 {
+            return false;
+        }
+        let mut pos = 22usize;
+        let Some((words, _)) = parse_words(p, &mut pos, h.num_words, (h.flags & 1) != 0) else {
+            return false;
+        };
+        decodes_to_body_scalar(p, pos, &BodyCfg::of(&h), &words, p, want)
+    }
+
+    /// `decodes_to_with_shared_dict` through the scalar body check.
+    fn decodes_to_shared_scalar(src: &[u8], dict: &SharedPwDict, want: &[u8]) -> bool {
+        parse_shared_header(src) == Some(want.len() as u64)
+            && decodes_to_body_scalar(src, SHARED_STREAM_HEADER_LEN, &dict.body, &dict.words, &dict.bytes, want)
+    }
+
+    /// `decodes_to` and the scalar check agree on `p` and `want`. Returns the verdict.
+    fn assert_same_check(p: &[u8], want: &[u8], what: &str) -> bool {
+        let verdict = decodes_to(p, want);
+        assert_eq!(verdict, decodes_to_scalar(p, want), "{what}");
+        verdict
+    }
+
+    /// The same for a shared-dictionary stream.
+    fn assert_same_shared_check(src: &[u8], dict: &SharedPwDict, want: &[u8], what: &str) -> bool {
+        let verdict = decodes_to_with_shared_dict(src, dict, want);
+        assert_eq!(verdict, decodes_to_shared_scalar(src, dict, want), "{what}");
+        verdict
+    }
+
+    /// Offsets of a `len`-byte text where a wrong byte is most likely missed: both ends, the
+    /// middle, and all around the first two chunk boundaries and the last one.
+    fn critical_offsets(len: usize) -> Vec<usize> {
+        let mut v = vec![0, 1, len / 2, len - 2, len - 1];
+        for k in [1, 2, len / CHECK_CHUNK] {
+            v.extend((k * CHECK_CHUNK).saturating_sub(4)..k * CHECK_CHUNK + 52);
+        }
+        v.retain(|&i| i < len);
+        v
+    }
+
+    /// `prefix` literals, then `count` codes of the only member `word` with implicit spaces
+    /// between them (flag 4), and the text they decode to.
+    fn spaced_member_stream(prefix: usize, word: &[u8], count: usize) -> (Vec<u8>, Vec<u8>) {
+        let mut body = vec![b'x'; prefix];
+        body.resize(prefix + count, 0x80);
+        let mut want = vec![b'x'; prefix];
+        for k in 0..count {
+            want.extend_from_slice(word);
+            if k + 1 < count {
+                want.push(b' ');
+            }
+        }
+        let s = pw_stream(4, 64, 56, [1, 2, 3, 4, 5], &[word.to_vec()], &body, want.len() as u64);
+        (s, want)
+    }
+
+    #[test]
+    fn fast_check_matches_scalar_around_room_and_chunk_sizes() {
+        // Every output length around the scalar cut-off and around one and two chunks, as
+        // literals only and as members with literals.
+        let words = alpha_words(40);
+        let sizes = (0..=2 * 64 + 8)
+            .chain(CHECK_CHUNK - 72..=CHECK_CHUNK + 72)
+            .chain(2 * CHECK_CHUNK - 72..=2 * CHECK_CHUNK + 72);
+        for size in sizes {
+            for members in [false, true] {
+                let (mut body, mut want) = (Vec::new(), Vec::new());
+                let mut k = 0usize;
+                while want.len() < size {
+                    let w = &words[(k * 7) % words.len()];
+                    if members && k % 3 != 2 && want.len() + w.len() <= size {
+                        body.push(0x80 + ((k * 7) % words.len()) as u8);
+                        want.extend_from_slice(w);
+                    } else {
+                        let lit = [b' ', b'q', b'\n', b'.', b'['][k % 5];
+                        body.push(lit);
+                        want.push(lit);
+                    }
+                    k += 1;
+                }
+                let s = pw_stream(0, 64, 56, [1, 2, 3, 4, 5], &words, &body, size as u64);
+                assert!(assert_same_check(&s, &want, "exact"), "size {size} members {members}");
+                for at in [0, size / 2, size.wrapping_sub(1)] {
+                    if at < size {
+                        let mut bad = want.clone();
+                        bad[at] ^= 1;
+                        assert!(!assert_same_check(&s, &bad, "wrong byte"), "size {size} at {at}");
+                    }
+                }
+                // A body one token longer or shorter than the size the header gives.
+                let mut long = s.clone();
+                long.push(b'x');
+                assert!(!assert_same_check(&long, &want, "one byte too many"), "size {size}");
+                if size > 0 {
+                    assert!(!assert_same_check(&s[..s.len() - 1], &want, "last token cut"), "size {size}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fast_check_matches_scalar_when_long_members_cross_chunks() {
+        // 28 bytes is the longest member the kernel emits, 29 to 32 always take the slow
+        // path. The literal prefix slides every member over the chunk boundaries.
+        for wl in [1usize, 15, 16, 17, 27, 28, 29, 31, 32] {
+            let word: Vec<u8> = (0..wl).map(|i| b'a' + (i % 26) as u8).collect();
+            let count = 3 * CHECK_CHUNK / (wl + 1) + 3;
+            for prefix in 0..=wl + 17 {
+                let (s, want) = spaced_member_stream(prefix, &word, count);
+                assert!(assert_same_check(&s, &want, "exact"), "wl {wl} prefix {prefix}");
+                if prefix % 8 == 0 {
+                    for at in critical_offsets(want.len()) {
+                        let mut bad = want.clone();
+                        bad[at] ^= 0x20;
+                        assert!(!assert_same_check(&s, &bad, "wrong byte"), "wl {wl} prefix {prefix} at {at}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fast_check_matches_scalar_on_cut_and_extended_streams() {
+        let mut rng = Rng(0xc0de_2026);
+        let text = rich_text(&mut rng, 150_000);
+        for cfg in [turbo(), fast_bwt()] {
+            let mut enc = Vec::new();
+            assert!(encode(&text, &mut enc, &cfg));
+            assert!(takes_fast_path(&enc) || !cfg!(target_arch = "x86_64"));
+            assert!(assert_same_check(&enc, &text, "valid"));
+            let body = 22 + word_list_len(&enc);
+            let cuts = (0..64).chain(body - 8..body + 72).chain(enc.len() - 200..enc.len());
+            for len in cuts {
+                // The last byte may be a flag that writes nothing.
+                let same = assert_same_check(&enc[..len], &text, "cut");
+                assert!(!same || len + 1 == enc.len(), "cut to {len}");
+            }
+            // Trailing tokens: literals, codes, an escape with and without its byte, and the
+            // two case flags, which write nothing.
+            let ctl: [u8; 5] = enc[5..10].try_into().unwrap();
+            let tails: [&[u8]; 9] = [
+                b"x", b" ", &[0x80], &[0xff, 0xff, 0xff], &[ctl[0]], &[ctl[0], b'x'], &[ctl[1]], &[ctl[2]], &[b'z'; 100],
+            ];
+            for tail in tails {
+                let mut long = enc.clone();
+                long.extend_from_slice(tail);
+                assert_same_check(&long, &text, "tail");
+            }
+            // The header size and the text length disagree.
+            assert!(!assert_same_check(&enc, &text[..text.len() - 1], "short text"));
+        }
+    }
+
+    #[test]
+    fn fast_check_matches_scalar_on_random_and_mutated_streams() {
+        let mut rng = Rng(0x361_361);
+        let (mut coded, mut accepted) = (0, 0);
+        for round in 0..6 {
+            let text = rich_text(&mut rng, 100_000 + round * 9_001);
+            for cfg in rich_configs() {
+                let mut enc = Vec::new();
+                if !encode(&text, &mut enc, &cfg) {
+                    continue;
+                }
+                coded += 1;
+                assert!(assert_same_check(&enc, &text, "valid"), "round {round} {cfg:?}");
+                for at in critical_offsets(text.len()) {
+                    let mut bad = text.clone();
+                    bad[at] ^= 1 << rng.below(8);
+                    assert!(!assert_same_check(&enc, &bad, "wrong byte"), "round {round} at {at}");
+                }
+                let mut out = Vec::new();
+                for _ in 0..60 {
+                    let m = mutate(&mut rng, &enc);
+                    assert_same_check(&m, &text, "mutant");
+                    // Against what the mutant really decodes to, so that accepting verdicts
+                    // are covered as well.
+                    if decode_scalar(&m, &mut out) {
+                        assert!(assert_same_check(&m, &out, "decoded mutant"));
+                        accepted += 1;
+                    }
+                }
+            }
+        }
+        assert!(coded > 60 && accepted > 60, "{coded} {accepted}");
+    }
+
+    #[test]
+    fn fast_check_matches_scalar_with_shared_dict() {
+        let mut rng = Rng(4242);
+        for (text, cfg) in [
+            (english(300_000), turbo()),
+            (multilingual(200_000), fast_bwt()),
+            (rich_text(&mut rng, 150_000), turbo()),
+        ] {
+            let dict = SharedPwDict::build(&text, &cfg).expect("dict");
+            // The same members with two of them swapped: every code is valid, some words differ.
+            let mut swapped = dict.clone();
+            swapped.words.swap(0, 1);
+            for part in [&text[..], &text[1000..61_000], &text[7..7 + CHECK_CHUNK + 1]] {
+                let mut enc = Vec::new();
+                assert!(encode_with_shared_dict(part, &mut enc, &dict));
+                assert!(assert_same_shared_check(&enc, &dict, part, "valid"));
+                assert!(!assert_same_shared_check(&enc, &swapped, part, "wrong dictionary"));
+                assert_same_shared_check(&enc[..enc.len() - 1], &dict, part, "last byte cut");
+                assert!(!assert_same_shared_check(&enc[..enc.len() / 2], &dict, part, "half"));
+                let mut long = enc.clone();
+                long.push(b'x');
+                assert!(!assert_same_shared_check(&long, &dict, part, "tail"));
+                for at in critical_offsets(part.len()) {
+                    let mut bad = part.to_vec();
+                    bad[at] ^= 1 << rng.below(8);
+                    assert!(!assert_same_shared_check(&enc, &dict, &bad, "wrong byte"), "at {at}");
+                }
+                for _ in 0..200 {
+                    let mut m = enc.clone();
+                    let i = SHARED_STREAM_HEADER_LEN + rng.below(m.len() - SHARED_STREAM_HEADER_LEN);
+                    m[i] ^= 1 << rng.below(8);
+                    assert_same_shared_check(&m, &dict, part, "mutant");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn check_falls_back_to_scalar_on_unusual_control_bytes() {
+        // Control bytes the kernel does not take. Flags 0 and a member-free tail keep the
+        // expected text known without a decoder.
+        let words = alpha_words(8);
+        for c in [b'\n', b'\r', b'[', b' ', 200] {
+            for slot in 0..5 {
+                let mut ctl = [1, 2, 3, 4, 5];
+                ctl[slot] = c;
+                let (mut body, mut want) = (Vec::new(), Vec::new());
+                for k in 0..4000usize {
+                    body.extend_from_slice(&[0x80 + (k % 8) as u8, b'y']);
+                    want.extend_from_slice(&words[k % 8]);
+                    want.push(b'y');
+                }
+                let s = pw_stream(0, 64, 56, ctl, &words, &body, want.len() as u64);
+                assert!(!takes_fast_path(&s));
+                assert!(assert_same_check(&s, &want, "unusual control byte"));
+                *want.last_mut().unwrap() ^= 1;
+                assert!(!assert_same_check(&s, &want, "unusual control byte, wrong end"));
+            }
+        }
+    }
+
     /// Corpus files are opt-in, as in `repr::tests`: set `UZ_CORPUS_DIR`.
-    fn corpus_file(name: &str, max: usize) -> Option<Vec<u8>> {
+    pub(super) fn corpus_file(name: &str, max: usize) -> Option<Vec<u8>> {
         let dir = std::env::var_os("UZ_CORPUS_DIR")?;
         let mut data = std::fs::read(std::path::Path::new(&dir).join(name)).ok()?;
         data.truncate(max);
@@ -3621,6 +4498,7 @@ mod tests {
                 let mut out = Vec::new();
                 assert!(decode(&enc, &mut out) && out == data, "{name} {cfg:?}");
                 assert!(assert_same_decode(&enc, name));
+                assert!(assert_same_check(&enc, &data, name), "{name} {cfg:?}");
             }
             assert!(coded > 0, "{name}: no config coded it");
             // Mutants of a smaller stream.

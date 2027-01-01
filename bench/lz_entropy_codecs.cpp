@@ -1047,17 +1047,38 @@ int64_t lzbench_tornado_decompress(char *inbuf, size_t insize, char *outbuf, siz
 
 
 #ifndef BENCH_REMOVE_ULTRAZIP
-#include "lz+entropy/ultrazip/crates/ultrazip-ffi/include/ultrazip.h"
+#include "lz+entropy/ultrazip/integrations/uz-lzbench/include/uz_lzbench.h"
 
-int64_t lzbench_uz_turbo_compress(char *inbuf, size_t insize, char *outbuf, size_t outsize, codec_options_t *codec_options)
+// The context keeps the segment buffers, and the match tables of Turbo, between calls.
+// The last argument of uz_context_new() is the memory limit in MiB.
+char* lzbench_uz_turbo_init(size_t insize, size_t level, size_t seg_mb)
 {
-    size_t seg_mb = codec_options->additional_param > 0 ? (size_t)codec_options->additional_param : 64;
-    return uz_turbo_compress((const uint8_t *)inbuf, insize, (uint8_t *)outbuf, outsize, codec_options->level, seg_mb);
+    return (char*)uz_context_new('t', (int32_t)level, seg_mb, 2048);
 }
 
-int64_t lzbench_uz_turbo_decompress(char *inbuf, size_t insize, char *outbuf, size_t outsize, codec_options_t *codec_options)
+char* lzbench_uz_balanced_init(size_t insize, size_t level, size_t seg_mb)
 {
-    return uz_turbo_decompress((const uint8_t *)inbuf, insize, (uint8_t *)outbuf, outsize, codec_options->level, 0);
+    return (char*)uz_context_new('b', (int32_t)level, seg_mb, 5000);
+}
+
+char* lzbench_uz_high_init(size_t insize, size_t level, size_t seg_mb)
+{
+    return (char*)uz_context_new('h', (int32_t)level, seg_mb, 5000);
+}
+
+void lzbench_uz_deinit(char* workmem)
+{
+    uz_context_free((UzContext*)workmem);
+}
+
+int64_t lzbench_uz_compress(char *inbuf, size_t insize, char *outbuf, size_t outsize, codec_options_t *codec_options)
+{
+    return uz_compress((UzContext*)codec_options->work_mem, (const uint8_t*)inbuf, insize, (uint8_t*)outbuf, outsize);
+}
+
+int64_t lzbench_uz_decompress(char *inbuf, size_t insize, char *outbuf, size_t outsize, codec_options_t *codec_options)
+{
+    return uz_decompress((UzContext*)codec_options->work_mem, (const uint8_t*)inbuf, insize, (uint8_t*)outbuf, outsize);
 }
 
 #endif // BENCH_REMOVE_ULTRAZIP

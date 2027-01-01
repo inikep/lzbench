@@ -31,7 +31,16 @@ zeroable_primitives!(
 // SAFETY: Each element of an all-zero array is valid by the element's contract.
 unsafe impl<T: Zeroable, const N: usize> Zeroable for [T; N] {}
 
-/// Heap or page-backed buffer aligned to at least 64 bytes.
+/// Zeroed buffer, aligned to 64 bytes or, when it holds 2 MiB or more, to 2 MiB.
+///
+/// From that size on, the memory comes straight from the system, already zero:
+///
+/// - Windows: large pages from 16 MiB on, if the account may lock memory. Otherwise ordinary pages,
+///   and only those of the payload are committed.
+/// - Linux on 64-bit x86 and ARM: ordinary pages, with a hint that asks for huge ones.
+///
+/// Smaller buffers, and all of them on other systems, come from the heap. An empty buffer allocates
+/// nothing.
 pub struct AlignedBuf<T> {
     ptr: NonNull<T>,
     len: usize,
@@ -86,7 +95,7 @@ impl<T: Zeroable> AlignedBuf<T> {
         let layout = Layout::from_size_align(bytes, alignment).map_err(|_| invalid_layout())?;
         if bytes == 0 {
             return Ok(Self {
-                ptr: NonNull::without_provenance(NonZeroUsize::new(alignment).unwrap()),
+                ptr: NonNull::without_provenance(NonZeroUsize::new(alignment).ok_or_else(invalid_layout)?),
                 len,
                 allocation: None,
             });
@@ -126,32 +135,39 @@ fn out_of_memory() -> Error {
 }
 
 impl<T> AlignedBuf<T> {
+    /// Number of elements.
     #[inline]
     pub fn len(&self) -> usize {
         self.len
     }
 
+    /// True when the buffer holds no element.
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
 
+    /// Pointer to the first of [`Self::len`] elements. An empty buffer gives an aligned pointer to
+    /// nothing.
     #[inline]
     pub fn as_ptr(&self) -> *const T {
         self.ptr.as_ptr()
     }
 
+    /// Same as [`Self::as_ptr`], to write.
     #[inline]
     pub fn as_mut_ptr(&mut self) -> *mut T {
         self.ptr.as_ptr()
     }
 
+    /// All the elements.
     #[inline]
     pub fn as_slice(&self) -> &[T] {
         // SAFETY: The aligned pointer covers len initialized elements, or an empty slice.
         unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
     }
 
+    /// All the elements, to write.
     #[inline]
     pub fn as_mut_slice(&mut self) -> &mut [T] {
         // SAFETY: The aligned pointer covers len initialized elements owned by self.
@@ -191,6 +207,11 @@ impl<T> Drop for AlignedBuf<T> {
 mod pages {
     use super::*;
     use std::ffi::c_void;
+    #[cfg(windows)]
+    use std::{
+        os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        sync::{Mutex, MutexGuard, PoisonError},
+    };
 
     pub(super) struct Allocation {
         base: NonNull<u8>,
@@ -206,7 +227,6 @@ mod pages {
         fn VirtualFree(address: *mut c_void, size: usize, flags: u32) -> i32;
         fn GetLargePageMinimum() -> usize;
         fn GetCurrentProcess() -> *mut c_void;
-        fn CloseHandle(handle: *mut c_void) -> i32;
         fn GetLastError() -> u32;
     }
 
@@ -284,7 +304,7 @@ mod pages {
     const ERROR_NOT_ALL_ASSIGNED: u32 = 1300;
 
     #[cfg(windows)]
-    pub(super) const fn ascii_utf16_nul<const N: usize>(s: &str) -> [u16; N] {
+    const fn ascii_utf16_nul<const N: usize>(s: &str) -> [u16; N] {
         let bytes = s.as_bytes();
         assert!(bytes.len() + 1 == N);
         let mut out = [0u16; N];
@@ -300,89 +320,187 @@ mod pages {
     #[cfg(windows)]
     const SE_LOCK_MEMORY_NAME: [u16; 22] = ascii_utf16_nul("SeLockMemoryPrivilege");
 
+    /// Why a privilege could not be enabled.
     #[cfg(windows)]
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub(super) enum PrivilegeStatus {
-        Enabled,
+    enum PrivilegeError {
         NotAssigned,
-        Error(u32),
+        Os(u32),
     }
 
     #[cfg(windows)]
-    pub(super) fn enable_token_privilege(name_utf16_nul: &[u16]) -> PrivilegeStatus {
+    fn last_error() -> u32 {
+        // SAFETY: GetLastError only reads the last-error code of the calling thread.
+        unsafe { GetLastError() }
+    }
+
+    /// The number that stands for a privilege until Windows restarts.
+    #[cfg(windows)]
+    fn privilege_luid(name_utf16_nul: &[u16]) -> std::result::Result<Luid, PrivilegeError> {
         debug_assert_eq!(name_utf16_nul.last().copied(), Some(0));
         let mut luid = Luid {
             low_part: 0,
             high_part: 0,
         };
-        // SAFETY: `name_utf16_nul` is NUL-terminated UTF-16 and `luid` points to writable stack storage.
-        let ok = unsafe {
+        // SAFETY: `name_utf16_nul` is NUL-terminated UTF-16 and `luid` points to writable storage.
+        let found = unsafe {
             LookupPrivilegeValueW(std::ptr::null(), name_utf16_nul.as_ptr(), &raw mut luid)
         };
-        if ok == 0 {
-            // SAFETY: GetLastError reads the thread's last-error code after LookupPrivilegeValueW failed.
-            return PrivilegeStatus::Error(unsafe { GetLastError() });
-        }
-
-        let mut token: *mut c_void = std::ptr::null_mut();
-        // SAFETY: GetCurrentProcess returns a pseudo-handle; `token` is a valid out-pointer.
-        let opened = unsafe {
-            OpenProcessToken(
-                GetCurrentProcess(),
-                TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
-                &raw mut token,
-            )
-        };
-        if opened == 0 {
-            // SAFETY: GetLastError reads the thread's last-error code after OpenProcessToken failed.
-            return PrivilegeStatus::Error(unsafe { GetLastError() });
-        }
-
-        let tp = TokenPrivileges {
-            privilege_count: 1,
-            privileges: [LuidAndAttributes {
-                luid,
-                attributes: SE_PRIVILEGE_ENABLED,
-            }],
-        };
-        // SAFETY: `token` is an open process token handle and `tp` points to a 1-entry TOKEN_PRIVILEGES.
-        let adjusted = unsafe {
-            AdjustTokenPrivileges(
-                token,
-                0,
-                &raw const tp,
-                0,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-            )
-        };
-        // Read GetLastError before CloseHandle so closing the handle cannot alter LastError.
-        // SAFETY: GetLastError reads the thread's last-error code set by AdjustTokenPrivileges.
-        let err = unsafe { GetLastError() };
-        // SAFETY: `token` was opened by OpenProcessToken and is closed once here.
-        unsafe { CloseHandle(token) };
-
-        if adjusted == 0 {
-            PrivilegeStatus::Error(err)
-        } else if err == ERROR_NOT_ALL_ASSIGNED {
-            PrivilegeStatus::NotAssigned
-        } else if err == ERROR_SUCCESS {
-            PrivilegeStatus::Enabled
+        if found == 0 {
+            Err(PrivilegeError::Os(last_error()))
         } else {
-            PrivilegeStatus::Error(err)
+            Ok(luid)
+        }
+    }
+
+    /// A privilege enabled in the token of this process. Dropping it restores the state from before:
+    /// one that was enabled already stays enabled.
+    #[cfg(windows)]
+    struct EnabledPrivilege {
+        token: OwnedHandle,
+        /// What enabling changed: no entry when the privilege was enabled already.
+        previous: TokenPrivileges,
+    }
+
+    #[cfg(windows)]
+    impl EnabledPrivilege {
+        fn new(luid: Luid) -> std::result::Result<Self, PrivilegeError> {
+            let mut token: *mut c_void = std::ptr::null_mut();
+            let access = TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY;
+            // SAFETY: GetCurrentProcess returns a pseudo-handle; `token` is a valid out-pointer.
+            if unsafe { OpenProcessToken(GetCurrentProcess(), access, &raw mut token) } == 0 {
+                return Err(PrivilegeError::Os(last_error()));
+            }
+            // SAFETY: OpenProcessToken succeeded, so `token` is open and nothing else closes it.
+            let token = unsafe { OwnedHandle::from_raw_handle(token) };
+            let attributes = SE_PRIVILEGE_ENABLED;
+            let privileges = [LuidAndAttributes { luid, attributes }];
+            let list = |privilege_count| TokenPrivileges {
+                privilege_count,
+                privileges,
+            };
+            let mut enabled = Self {
+                token,
+                previous: list(0),
+            };
+            match enabled.adjust(&list(1)) {
+                ERROR_SUCCESS => Ok(enabled),
+                ERROR_NOT_ALL_ASSIGNED => Err(PrivilegeError::NotAssigned),
+                error => Err(PrivilegeError::Os(error)),
+            }
+        }
+
+        /// Applies `wanted` and keeps what that changed in `previous`. Returns the last-error code,
+        /// which this function of Windows sets on success too.
+        fn adjust(&mut self, wanted: &TokenPrivileges) -> u32 {
+            let mut length = 0u32;
+            // SAFETY: the token is open with both rights this needs. `wanted` and `previous` are
+            // distinct lists with room for one entry, and only the entry of `wanted` can change.
+            unsafe {
+                AdjustTokenPrivileges(
+                    self.token.as_raw_handle(),
+                    0,
+                    wanted,
+                    size_of::<TokenPrivileges>() as u32,
+                    &raw mut self.previous,
+                    &raw mut length,
+                );
+            }
+            last_error()
         }
     }
 
     #[cfg(windows)]
-    fn lock_memory_enabled() -> bool {
-        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ENABLED.get_or_init(|| {
-            matches!(
-                enable_token_privilege(&SE_LOCK_MEMORY_NAME),
-                PrivilegeStatus::Enabled
-            )
-        })
+    impl Drop for EnabledPrivilege {
+        fn drop(&mut self) {
+            let before = TokenPrivileges { ..self.previous };
+            self.adjust(&before);
+        }
     }
+
+    /// A privilege that is enabled only while somebody uses it. A process has one set of privileges,
+    /// so threads that need this one at the same time share it: the first enables it and the last
+    /// restores it. The lock is not held in between, so their allocations still run side by side.
+    #[cfg(windows)]
+    struct SharedPrivilege {
+        name_utf16_nul: &'static [u16],
+        state: Mutex<PrivilegeState>,
+    }
+
+    #[cfg(windows)]
+    struct PrivilegeState {
+        /// Kept from the first use: Windows asks another process for it, which takes 0.1 ms, and
+        /// the rest takes 4 us.
+        luid: Option<Luid>,
+        users: usize,
+        enabled: Option<EnabledPrivilege>,
+        /// Set by the first failure, so that unprivileged hosts skip doomed syscalls.
+        denied: bool,
+    }
+
+    #[cfg(windows)]
+    impl PrivilegeState {
+        fn enable(&mut self, name_utf16_nul: &[u16]) -> std::result::Result<(), PrivilegeError> {
+            let luid = match self.luid {
+                Some(luid) => luid,
+                None => *self.luid.insert(privilege_luid(name_utf16_nul)?),
+            };
+            self.enabled = Some(EnabledPrivilege::new(luid)?);
+            Ok(())
+        }
+    }
+
+    #[cfg(windows)]
+    impl SharedPrivilege {
+        const fn new(name_utf16_nul: &'static [u16]) -> Self {
+            let state = PrivilegeState {
+                luid: None,
+                users: 0,
+                enabled: None,
+                denied: false,
+            };
+            Self {
+                name_utf16_nul,
+                state: Mutex::new(state),
+            }
+        }
+
+        fn state(&self) -> MutexGuard<'_, PrivilegeState> {
+            self.state.lock().unwrap_or_else(PoisonError::into_inner)
+        }
+
+        /// Enables the privilege until the result is dropped, or returns `None` if it cannot be.
+        fn acquire(&self) -> Option<PrivilegeUse<'_>> {
+            let mut state = self.state();
+            if state.users == 0 && !state.denied {
+                state.denied = state.enable(self.name_utf16_nul).is_err();
+            }
+            if state.denied {
+                return None;
+            }
+            state.users += 1;
+            Some(PrivilegeUse(self))
+        }
+    }
+
+    /// One use of a [`SharedPrivilege`].
+    #[cfg(windows)]
+    struct PrivilegeUse<'a>(&'a SharedPrivilege);
+
+    #[cfg(windows)]
+    impl Drop for PrivilegeUse<'_> {
+        fn drop(&mut self) {
+            let mut state = self.0.state();
+            state.users -= 1;
+            if state.users == 0 {
+                // Restored under the lock: a thread that starts now waits, then enables it again.
+                state.enabled = None;
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    static LOCK_MEMORY: SharedPrivilege = SharedPrivilege::new(&SE_LOCK_MEMORY_NAME);
 
     #[cfg(target_os = "linux")]
     unsafe extern "C" {
@@ -401,11 +519,26 @@ mod pages {
     #[cfg(target_os = "linux")]
     const MADV_HUGEPAGE: i32 = 14;
 
-    /// Tries to back `layout` with Windows large pages. Enables `SeLockMemoryPrivilege` once per
-    /// process when assigned, and caches the result so unprivileged hosts skip doomed syscalls.
+    /// Allocates `bytes` of large pages, or returns the Windows error code.
+    #[cfg(windows)]
+    fn alloc_large(bytes: usize) -> std::result::Result<NonNull<u8>, u32> {
+        // SAFETY: A null address requests a new OS-chosen region; nothing else is touched.
+        let base = unsafe {
+            VirtualAlloc(
+                std::ptr::null_mut(),
+                bytes,
+                MEM_RESERVE | MEM_COMMIT | MEM_LARGE_PAGES,
+                PAGE_READWRITE,
+            )
+        };
+        NonNull::new(base.cast::<u8>()).ok_or_else(last_error)
+    }
+
+    /// Tries to back `layout` with Windows large pages. `SeLockMemoryPrivilege` is enabled for the
+    /// attempt only: left on, any other code of the host process could lock memory with it.
     #[cfg(windows)]
     fn large_pages(layout: Layout) -> Option<(NonNull<u8>, Allocation)> {
-        if layout.size() < LARGE_PAGE_THRESHOLD || !lock_memory_enabled() {
+        if layout.size() < LARGE_PAGE_THRESHOLD {
             return None;
         }
         // SAFETY: GetLargePageMinimum has no preconditions.
@@ -417,16 +550,10 @@ mod pages {
             .size()
             .checked_next_multiple_of(page)
             .filter(|&bytes| bytes <= isize::MAX as usize)?;
-        // SAFETY: A null address requests a new OS-chosen region; nothing else is touched.
-        let base = unsafe {
-            VirtualAlloc(
-                std::ptr::null_mut(),
-                rounded,
-                MEM_RESERVE | MEM_COMMIT | MEM_LARGE_PAGES,
-                PAGE_READWRITE,
-            )
-        };
-        let base = NonNull::new(base.cast::<u8>())?;
+        let privilege = LOCK_MEMORY.acquire()?;
+        let attempt = alloc_large(rounded);
+        drop(privilege);
+        let base = attempt.ok()?;
         let allocation = Allocation { base };
         // Large pages are aligned to their own size, which normally covers the layout.
         // Dropping `allocation` releases the region if it does not.
@@ -511,15 +638,208 @@ mod pages {
             }
         }
     }
+
+    #[cfg(all(test, windows))]
+    mod tests {
+        use super::*;
+        use std::time::{Duration, Instant};
+
+        const ERROR_NO_SUCH_PRIVILEGE: u32 = 1313;
+        const ERROR_PRIVILEGE_NOT_HELD: u32 = 1314;
+        /// Every account has it, and a process starts with it on.
+        const CHANGE_NOTIFY: [u16; 24] = ascii_utf16_nul("SeChangeNotifyPrivilege");
+        /// Every account has it. Most processes start with it off, those of the system with it on.
+        const WORKING_SET: [u16; 30] = ascii_utf16_nul("SeIncreaseWorkingSetPrivilege");
+        /// For the tests that switch `WORKING_SET`, which run in one process.
+        static WORKING_SET_TESTS: Mutex<()> = Mutex::new(());
+
+        #[link(name = "advapi32")]
+        unsafe extern "system" {
+            fn GetTokenInformation(
+                token: *mut c_void,
+                class: i32,
+                info: *mut c_void,
+                info_length: u32,
+                return_length: *mut u32,
+            ) -> i32;
+        }
+
+        /// Whether the token of this process has the privilege on, or `None` if it does not hold it.
+        /// Only reads the token, so it does not depend on the code under test.
+        fn token_state(name_utf16_nul: &[u16]) -> Option<bool> {
+            const TOKEN_PRIVILEGES_CLASS: i32 = 3;
+            let mut luid = Luid {
+                low_part: 0,
+                high_part: 0,
+            };
+            let mut token = std::ptr::null_mut();
+            // A count, then three words for each privilege: the LUID and its attributes.
+            let mut info = [0u32; 256];
+            let mut length = 0;
+            // SAFETY: the name ends with NUL, and every pointer is to a local of the size given.
+            unsafe {
+                assert_ne!(
+                    LookupPrivilegeValueW(std::ptr::null(), name_utf16_nul.as_ptr(), &raw mut luid),
+                    0
+                );
+                assert_ne!(
+                    OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut token),
+                    0
+                );
+                let token = OwnedHandle::from_raw_handle(token);
+                let (list, size) = (info.as_mut_ptr().cast(), size_of_val(&info) as u32);
+                assert_ne!(
+                    GetTokenInformation(
+                        token.as_raw_handle(),
+                        TOKEN_PRIVILEGES_CLASS,
+                        list,
+                        size,
+                        &raw mut length
+                    ),
+                    0
+                );
+            }
+            let (entries, _) = info[1..].as_chunks::<3>();
+            entries[..info[0] as usize]
+                .iter()
+                .find(|entry| (entry[0], entry[1] as i32) == (luid.low_part, luid.high_part))
+                .map(|entry| entry[2] & SE_PRIVILEGE_ENABLED != 0)
+        }
+
+        fn enable(name_utf16_nul: &[u16]) -> std::result::Result<EnabledPrivilege, PrivilegeError> {
+            EnabledPrivilege::new(privilege_luid(name_utf16_nul)?)
+        }
+
+        fn serial() -> MutexGuard<'static, ()> {
+            WORKING_SET_TESTS
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+        }
+
+        #[test]
+        fn dropping_a_privilege_restores_the_state_from_before() {
+            let _serial = serial();
+            let before = token_state(&WORKING_SET);
+            let enabled = enable(&WORKING_SET).unwrap();
+            assert_eq!(token_state(&WORKING_SET), Some(true));
+            drop(enabled);
+            assert_eq!(token_state(&WORKING_SET), before);
+
+            // The host process had this one on, so it keeps it.
+            assert_eq!(token_state(&CHANGE_NOTIFY), Some(true));
+            drop(enable(&CHANGE_NOTIFY).unwrap());
+            assert_eq!(token_state(&CHANGE_NOTIFY), Some(true));
+        }
+
+        #[test]
+        fn a_missing_privilege_is_refused_and_not_asked_for_again() {
+            const SYNC_AGENT: [u16; 21] = ascii_utf16_nul("SeSyncAgentPrivilege");
+            const UNKNOWN: [u16; 18] = ascii_utf16_nul("SeNoSuchPrivilege");
+            assert_eq!(
+                token_state(&SYNC_AGENT),
+                None,
+                "Windows gives it to no account"
+            );
+            assert_eq!(enable(&SYNC_AGENT).err(), Some(PrivilegeError::NotAssigned));
+            assert_eq!(
+                enable(&UNKNOWN).err(),
+                Some(PrivilegeError::Os(ERROR_NO_SUCH_PRIVILEGE))
+            );
+            let shared = SharedPrivilege::new(&SYNC_AGENT);
+            for _ in 0..2 {
+                assert!(shared.acquire().is_none());
+                let state = shared.state();
+                assert!(state.denied && state.enabled.is_none() && state.users == 0);
+            }
+        }
+
+        #[test]
+        fn the_last_of_several_uses_restores_the_privilege() {
+            let _serial = serial();
+            let before = token_state(&WORKING_SET);
+            let shared = SharedPrivilege::new(&WORKING_SET);
+            for _ in 0..2 {
+                let (first, second) = (shared.acquire().unwrap(), shared.acquire().unwrap());
+                drop(first);
+                assert_eq!(token_state(&WORKING_SET), Some(true), "one use is left");
+                drop(second);
+                assert_eq!(token_state(&WORKING_SET), before);
+            }
+        }
+
+        /// A thread that ends its use must not switch the privilege off under another one.
+        #[test]
+        fn threads_that_overlap_never_lose_the_privilege() {
+            let _serial = serial();
+            let before = token_state(&WORKING_SET);
+            let shared = SharedPrivilege::new(&WORKING_SET);
+            std::thread::scope(|scope| {
+                for _ in 0..4 {
+                    scope.spawn(|| {
+                        for _ in 0..250 {
+                            let _use = shared.acquire().unwrap();
+                            assert_eq!(token_state(&WORKING_SET), Some(true));
+                        }
+                    });
+                }
+            });
+            assert_eq!(token_state(&WORKING_SET), before);
+        }
+
+        /// The state of `SeLockMemoryPrivilege` while nothing uses it. Other tests allocate large
+        /// buffers at the same time, so this waits for a moment without any.
+        fn lock_memory_at_rest() -> Option<bool> {
+            let start = Instant::now();
+            loop {
+                let state = LOCK_MEMORY.state();
+                if state.users == 0 {
+                    return token_state(&SE_LOCK_MEMORY_NAME);
+                }
+                drop(state);
+                assert!(
+                    start.elapsed() < Duration::from_secs(30),
+                    "a use of the privilege never ends"
+                );
+                std::thread::yield_now();
+            }
+        }
+
+        /// Where the account may lock memory, no attempt lacks the privilege, and none leaves it on.
+        #[test]
+        fn large_page_attempts_hold_the_privilege_only_while_they_run() {
+            let before = lock_memory_at_rest();
+            std::thread::scope(|scope| {
+                for _ in 0..4 {
+                    scope.spawn(|| {
+                        for _ in 0..8 {
+                            let privilege = LOCK_MEMORY.acquire();
+                            assert_eq!(privilege.is_some(), before.is_some());
+                            if privilege.is_some() {
+                                let attempt =
+                                    alloc_large(LARGE_ALIGNMENT).map(|base| Allocation { base });
+                                assert_ne!(attempt.err(), Some(ERROR_PRIVILEGE_NOT_HELD));
+                            }
+                        }
+                    });
+                }
+            });
+            assert_eq!(lock_memory_at_rest(), before);
+        }
+    }
 }
 
 /// A logical value that can be stored as a zero-initializable delta from a bias.
 /// Encoding a value equal to its bias must produce an all-zero delta.
 pub trait DeltaValue: Copy {
+    /// What a table stores: the difference between a value and the bias.
     type Delta: Zeroable + PartialEq;
 
+    /// What to store for this value.
     fn encode_delta(self, bias: Self) -> Self::Delta;
+    /// The value that a stored difference stands for.
     fn decode_delta(bias: Self, delta: Self::Delta) -> Self;
+    /// This value plus `delta`, within the limits of the type.
+    #[cfg(test)]
     fn saturating_add_delta(self, delta: i32) -> Self;
 }
 
@@ -536,6 +856,7 @@ impl DeltaValue for u16 {
         bias.wrapping_add_signed(delta)
     }
 
+    #[cfg(test)]
     #[inline]
     fn saturating_add_delta(self, delta: i32) -> Self {
         i32::from(self)
@@ -544,6 +865,7 @@ impl DeltaValue for u16 {
     }
 }
 
+#[cfg(test)]
 impl DeltaValue for i32 {
     type Delta = i32;
 
@@ -572,6 +894,10 @@ pub struct ZeroDeltaTable<T: DeltaValue = u16> {
 
 impl ZeroDeltaTable<u16> {
     /// Allocates a table of 16-bit unsigned values.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the table cannot be allocated, see [`AlignedBuf::zeroed`].
     pub fn new(len: usize, bias: u16) -> Self {
         Self {
             deltas: AlignedBuf::zeroed(len),
@@ -580,6 +906,7 @@ impl ZeroDeltaTable<u16> {
     }
 }
 
+#[cfg(test)]
 impl ZeroDeltaTable<i32> {
     /// Allocates a table of 32-bit signed values.
     pub fn new_i32(len: usize, bias: i32) -> Self {
@@ -591,37 +918,32 @@ impl ZeroDeltaTable<i32> {
 }
 
 impl<T: DeltaValue> ZeroDeltaTable<T> {
-    /// # Errors
-    ///
-    /// Returns an error if the backing allocation is too large or cannot be allocated.
-    pub fn try_new(len: usize, bias: T) -> Result<Self> {
-        Ok(Self {
-            deltas: AlignedBuf::try_zeroed(len)?,
-            bias,
-        })
-    }
-
+    /// Number of values.
     #[inline]
     pub fn len(&self) -> usize {
         self.deltas.len()
     }
 
+    /// True when the table holds no value.
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.deltas.is_empty()
     }
 
+    /// The value at `idx`, which must be below [`Self::len`].
     #[inline]
     pub fn get(&self, idx: usize) -> T {
         T::decode_delta(self.bias, self.deltas.as_slice()[idx])
     }
 
+    /// Stores `value` at `idx`, which must be below [`Self::len`].
     #[inline]
     pub fn set(&mut self, idx: usize, value: T) {
         self.deltas.as_mut_slice()[idx] = value.encode_delta(self.bias);
     }
 
     /// Adds a signed adjustment in the logical domain, saturating at its limits.
+    #[cfg(test)]
     #[inline]
     pub fn add_delta(&mut self, idx: usize, delta: i32) {
         let value = self.get(idx).saturating_add_delta(delta);
@@ -629,6 +951,7 @@ impl<T: DeltaValue> ZeroDeltaTable<T> {
     }
 
     /// Restores the bias at every index, writing only to entries that have changed.
+    #[cfg(test)]
     pub fn clear_to_bias(&mut self) {
         let zero = self.bias.encode_delta(self.bias);
         for delta in self.deltas.as_mut_slice() {
@@ -638,6 +961,7 @@ impl<T: DeltaValue> ZeroDeltaTable<T> {
         }
     }
 
+    /// The value every entry starts with.
     #[inline]
     pub fn bias(&self) -> T {
         self.bias
@@ -727,48 +1051,5 @@ mod tests {
         table.clear_to_bias();
         assert_eq!(table.deltas.as_slice(), &[0; 3]);
         assert_eq!(table.get(0), i32::MIN);
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn windows_large_pages_do_not_fail_with_privilege_not_held() {
-        #[link(name = "kernel32")]
-        unsafe extern "system" {
-            fn GetLastError() -> u32;
-            fn SetLastError(err: u32);
-        }
-
-        const ERROR_PRIVILEGE_NOT_HELD: u32 = 1314;
-        const SE_CHANGE_NOTIFY_NAME: [u16; 24] =
-            super::pages::ascii_utf16_nul("SeChangeNotifyPrivilege");
-        const SE_LOCK_MEMORY_NAME: [u16; 22] =
-            super::pages::ascii_utf16_nul("SeLockMemoryPrivilege");
-
-        assert_eq!(
-            super::pages::enable_token_privilege(&SE_CHANGE_NOTIFY_NAME),
-            super::pages::PrivilegeStatus::Enabled
-        );
-        let lock_status = super::pages::enable_token_privilege(&SE_LOCK_MEMORY_NAME);
-        assert!(
-            matches!(
-                lock_status,
-                super::pages::PrivilegeStatus::Enabled
-                    | super::pages::PrivilegeStatus::NotAssigned
-            ),
-            "unexpected SeLockMemoryPrivilege status: {lock_status:?}"
-        );
-
-        // Warm up any process-wide initialization before measuring LastError.
-        let _warmup = AlignedBuf::<u32>::try_zeroed(4 << 20).unwrap();
-        // SAFETY: SetLastError sets the calling thread's error slot.
-        unsafe { SetLastError(0) };
-        let buf = AlignedBuf::<u32>::try_zeroed(4 << 20).unwrap();
-        // SAFETY: GetLastError reads the calling thread's last-error code.
-        let last_err = unsafe { GetLastError() };
-        assert_eq!(buf.len(), 4 << 20);
-        assert_ne!(
-            last_err, ERROR_PRIVILEGE_NOT_HELD,
-            "large-page VirtualAlloc failed with ERROR_PRIVILEGE_NOT_HELD (1314)"
-        );
     }
 }

@@ -1,4 +1,5 @@
 //! Lossless prediction of derived numbers in Rambot (US Census) MediaWiki articles (`rambot`).
+//! Inspired by Hutter Prize `enwik9` Rambot preprocessors (`paq8hp`, `phda9`, `StarLIT`, `cmix`, `fx2`).
 //!
 //! About 36 000 enwik9 articles were generated from census tables, and several printed numbers
 //! follow from numbers printed earlier in the same sentence:
@@ -432,7 +433,12 @@ fn dms_hit(src: &[u8], e: usize) -> Option<(u8, usize)> {
 
 /// Restores Rambot numbers. Returns `None` on malformed input.
 pub fn decode(src: &[u8]) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(src.len() + src.len() / 16);
+    decode_bounded(src, usize::MAX)
+}
+
+/// [`decode`] for at most `max_out` bytes: input that gives more counts as malformed.
+pub fn decode_bounded(src: &[u8], max_out: usize) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity((src.len() + src.len() / 16).min(max_out));
     let mut sc = Scanner::new(src);
     let mut cur = 0usize;
     while let Some((kind, m, e)) = sc.next_anchor(src, cur) {
@@ -441,6 +447,10 @@ pub fn decode(src: &[u8]) -> Option<Vec<u8>> {
         }
         // Needle start in output coordinates (the bytes from `cur` to `e` are copied as is).
         let out_m = out.len() + (m - cur);
+        // The number added below is short, and the next copy is checked again.
+        if out.len() + (e - cur) > max_out {
+            return None;
+        }
         out.extend_from_slice(&src[cur..e]);
         cur = e;
         if src.get(e) != Some(&MARK) {
@@ -471,6 +481,9 @@ pub fn decode(src: &[u8]) -> Option<Vec<u8>> {
             _ => return None,
         };
         fmt_num(&mut out, pred.mant + delta, pred.dec);
+    }
+    if out.len() + (src.len() - cur) > max_out {
+        return None;
     }
     out.extend_from_slice(&src[cur..]);
     Some(out)

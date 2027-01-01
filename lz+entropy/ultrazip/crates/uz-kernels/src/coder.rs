@@ -1,20 +1,35 @@
-//! Exact port of `src/coder.h`: carry-less 32-bit binary arithmetic coder.
+//! Carry-less 32-bit binary arithmetic coder.
+//! Algorithm based on Matt Mahoney's carry-less 32-bit binary arithmetic coder (ZPAQ / `libzpaq`,
+//! Public Domain).
 //! Optimized with a local stack output buffer in `Encoder` (eliminating per-byte `Vec::push`
 //! length/capacity reloads) and a raw-pointer fast path in `Decoder`.
+//!
+//! # The end of a stream
+//!
+//! The encoder writes one byte each time the top bytes of its range agree, and a last one in
+//! [`Encoder::flush`]. The decoder starts with four bytes and takes one more at each of the same
+//! moments, so it asks for exactly three bytes past the end of a complete stream, and reads them as
+//! zeros. [`Decoder::eof_reads`] counts these reads: a higher count means that bytes are missing or
+//! that more symbols were decoded than coded.
 
 use std::marker::PhantomData;
 
 const ENC_BUF_CAP: usize = 256;
 
+/// Codes binary symbols into a byte stream, which only [`Encoder::flush`] completes.
 pub struct Encoder<'a> {
+    /// Lowest value of the current range.
     pub x1: u32,
+    /// Highest value of the current range.
     pub x2: u32,
+    /// Receives the stream, some 256 bytes at a time.
     pub out: &'a mut Vec<u8>,
     buf: [u8; ENC_BUF_CAP],
     buf_len: usize,
 }
 
 impl<'a> Encoder<'a> {
+    /// Starts a stream at the end of `out`.
     #[inline(always)]
     pub fn new(out: &'a mut Vec<u8>) -> Self {
         Self {
@@ -33,6 +48,8 @@ impl<'a> Encoder<'a> {
         self.buf_len = 0;
     }
 
+    /// Codes one symbol: 0, or 1 for any other `bit`. `p1` is the probability of a 1 out of 65536,
+    /// in `1..=65535`.
     #[inline(always)]
     pub fn encode(&mut self, bit: i32, p1: u32) {
         let mut x1 = self.x1;
@@ -67,6 +84,7 @@ impl<'a> Encoder<'a> {
         self.x2 = x2;
     }
 
+    /// Completes the stream. Call it once, after the last symbol.
     #[inline(always)]
     pub fn flush(&mut self) {
         if self.buf_len != 0 {
@@ -85,16 +103,22 @@ impl Drop for Encoder<'_> {
     }
 }
 
+/// Decodes the symbols of an [`Encoder`], given the same probabilities.
 pub struct Decoder<'a> {
+    /// Lowest value of the current range.
     pub x1: u32,
+    /// Highest value of the current range.
     pub x2: u32,
+    /// The four bytes of the stream that stand against the range.
     pub x: u32,
+    eof_reads: u32,
     ptr: *const u8,
     end: *const u8,
     _marker: PhantomData<&'a [u8]>,
 }
 
 impl<'a> Decoder<'a> {
+    /// Starts at the first byte of `data`.
     #[inline(always)]
     pub fn new(data: &'a [u8]) -> Self {
         let ptr = data.as_ptr();
@@ -104,6 +128,7 @@ impl<'a> Decoder<'a> {
             x1: 0,
             x2: 0xFFFF_FFFF,
             x: 0,
+            eof_reads: 0,
             ptr,
             end,
             _marker: PhantomData,
@@ -131,10 +156,28 @@ impl<'a> Decoder<'a> {
             self.ptr = unsafe { self.ptr.add(1) };
             b as u32
         } else {
+            self.eof_reads = self.eof_reads.saturating_add(1);
             0
         }
     }
 
+    /// Bytes asked for past the end of the data so far. Three once every symbol of a complete stream
+    /// is decoded.
+    #[inline]
+    pub const fn eof_reads(&self) -> u32 {
+        self.eof_reads
+    }
+
+    /// True once the decoder went well past the end of any complete stream: this one is cut or
+    /// forged, and what is decoded from now on is made up. A stream that only lacks a few bytes is
+    /// not reported, so this limits the work spent on it and does not replace a checksum.
+    #[inline]
+    pub const fn eof_overrun(&self) -> bool {
+        self.eof_reads > 16
+    }
+
+    /// Decodes one symbol, 0 or 1. `p1` must be what [`Encoder::encode`] had for it. Never fails:
+    /// past the end of the data it reads zeros, see [`Self::eof_overrun`].
     #[inline(always)]
     pub fn decode(&mut self, p1: u32) -> i32 {
         let mut x1 = self.x1;
@@ -251,6 +294,7 @@ mod tests {
         for (idx, &(want_bit, p1)) in bits.iter().enumerate() {
             assert_eq!(dec.decode(p1), want_bit, "mismatch at bit {idx}");
         }
+        assert_eq!(dec.eof_reads(), 3);
 
         // Edge case: tiny streams (< 4 bytes)
         for n in [0usize, 1, 2, 7, 15] {
@@ -268,6 +312,67 @@ mod tests {
             for &(b, p) in sub {
                 assert_eq!(dec.decode(p), b);
             }
+            assert_eq!(dec.eof_reads(), 3);
         }
+    }
+
+    fn encode_all(bits: &[(i32, u32)]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut enc = Encoder::new(&mut out);
+        for &(bit, p1) in bits {
+            enc.encode(bit, p1);
+        }
+        enc.flush();
+        drop(enc);
+        out
+    }
+
+    #[test]
+    fn a_complete_stream_reads_three_bytes_past_its_end() {
+        let mut streams = vec![Vec::new()];
+        for p1 in [1, 32768, 65535] {
+            for bit in [0, 1] {
+                for len in [1, 8, 1000] {
+                    streams.push(vec![(bit, p1); len]);
+                }
+            }
+        }
+        for bits in streams {
+            let encoded = encode_all(&bits);
+            let mut dec = Decoder::new(&encoded);
+            for &(bit, p1) in &bits {
+                assert_eq!(dec.decode(p1), bit);
+            }
+            assert_eq!(dec.eof_reads(), 3, "{} symbols like {:?}", bits.len(), bits.first());
+            assert!(!dec.eof_overrun());
+        }
+    }
+
+    #[test]
+    fn missing_bytes_are_counted_and_soon_an_overrun() {
+        // At even odds a symbol costs one bit: the decoder asks for a byte every eight symbols.
+        let bits = [(1, 32768); 4000];
+        let encoded = encode_all(&bits);
+        assert_eq!(encoded.len(), 501);
+        for kept in [0, 1, 2, 3, 4, 100, 487, 488, 501] {
+            let mut dec = Decoder::new(&encoded[..kept]);
+            for decoded in 0..=bits.len() {
+                let missing = (4 + decoded / 8).saturating_sub(kept);
+                assert_eq!(dec.eof_reads() as usize, missing, "{kept} bytes, {decoded} symbols");
+                assert_eq!(dec.eof_overrun(), missing > 16, "{kept} bytes, {decoded} symbols");
+                dec.decode(32768);
+            }
+        }
+    }
+
+    #[test]
+    fn the_count_of_missing_bytes_saturates() {
+        let mut dec = Decoder::new(&[]);
+        dec.eof_reads = u32::MAX - 1;
+        for _ in 0..32 {
+            dec.decode(32768);
+        }
+        assert_eq!(dec.eof_reads(), u32::MAX);
+        assert!(dec.eof_overrun());
     }
 }

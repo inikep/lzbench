@@ -29,7 +29,11 @@ pub use dag::{
     Prepared, PwPending, Staged, apply_owned, apply_owned_cm_with_meta, apply_owned_staged,
     scan_and_prepare,
 };
-pub use dag::{REPR_REORDER_WRT_CM, REPR_WIKI_META_WRT_CM, is_pw_repr, undo_owned, undo_owned_shared};
+pub use dag::{
+    REPR_REORDER_WRT_CM, REPR_WIKI_META_WRT_CM, is_pw_repr, undo_owned, undo_owned_bounded,
+    undo_owned_shared, undo_owned_shared_bounded, undo_owned_shared_into,
+    undo_owned_shared_into_bounded,
+};
 pub use repr::pred_wrt::SharedPwDict;
 #[cfg(feature = "encode")]
 pub use scanner::{ScanResult, scan_segment};

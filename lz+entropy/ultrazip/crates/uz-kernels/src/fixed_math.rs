@@ -1,6 +1,6 @@
-//! Deterministic pure-integer Q16 fixed-point math and carry-free SWAR helpers.
+//! Deterministic Q16 fixed-point math, and `exp`, `ln` and `log2` on `f32` without `libm`.
 //!
-//! All arithmetic uses integer operations only (`i32`/`i64`/`u32`/`u64`/`u128`), guaranteeing
+//! The Q16 functions use integer operations only (`i32`/`i64`/`u32`/`u64`/`u128`), guaranteeing
 //! bit-exact results across platforms, compilers, and CPU ISAs without `libm` or FMA drift.
 
 /// Fractional bit shift for Q16 fixed-point values (`1.0 == 1 << 16`).
@@ -25,6 +25,7 @@ const LOG2_COEFFS_Q24: [i64; 5] = [24_188_388, -11_874_413, 6_917_988, -3_193_02
 const SIN_Q1_COEFFS_Q24: [i64; 3] = [26_345_880, -10_772_769, 1_204_105];
 
 // Carry-free multiplier packing byte-equality bits {0, 8, 16, 24, 32, 40} into bits 40..45.
+#[cfg(test)]
 const SWAR_PACK_MULT: u64 = 0x0000_0102_0408_1020;
 
 /// Exact integer square root `floor(sqrt(n))` via deterministic Newton iteration.
@@ -68,6 +69,7 @@ pub fn exp2_neg_q16_to_q30(x_q16: i32) -> u32 {
 }
 
 /// Computes `round(2^(x_q16 / 65536) * 65536)` for `x_q16 >= 0`, saturating to `u64::MAX`.
+#[cfg(test)]
 #[inline]
 pub fn exp2_pos_q16_to_q16(x_q16: u32) -> u64 {
     let k = x_q16 >> 16;
@@ -108,6 +110,7 @@ pub fn log2_u128_q16(v: u128) -> i32 {
 }
 
 /// Computes `log2(v)` in Q16 fixed-point for 64-bit integers (`i32::MIN` when `v == 0`).
+#[cfg(test)]
 #[inline(always)]
 pub fn log2_u64_q16(v: u64) -> i32 {
     log2_u128_q16(u128::from(v))
@@ -136,13 +139,9 @@ pub fn sin_cos_quadrant_q16(phase_q16: u32) -> (i32, i32) {
     }
 }
 
-/// Multiplies two Q16 signed integers with arithmetic shift back to Q16.
-#[inline(always)]
-pub fn mul_q16_i32(a: i32, b: i32) -> i32 {
-    ((i64::from(a) * i64::from(b)) >> FP_SHIFT) as i32
-}
-
 /// Deterministic pure-Rust `exp(x)` for `f32` without `libm` (`expf`, `rintf`, or `fmaf`).
+/// Uses minimax Cody-Waite/polynomial constants from Stephen L. Moshier's Cephes `expf` via
+/// Julien Pommier's `sse_mathfun.h` (Zlib License).
 #[inline(always)]
 pub fn exp_f32_det(x: f32) -> f32 {
     if !x.is_finite() {
@@ -230,6 +229,7 @@ pub fn log2_f32_det(x: f32) -> f32 {
 ///
 /// Bit `d` (`0 <= d < 6`) is set iff byte `d` of `a_le` equals byte `d` of `b_le` and bit `d`
 /// is enabled in `valid_mask`.
+#[cfg(test)]
 #[inline(always)]
 pub fn swar_eq6_mask(a_le: u64, b_le: u64, valid_mask: u32) -> usize {
     let diff = a_le ^ b_le;
@@ -388,8 +388,22 @@ mod tests {
         assert_eq!(ln_f32_det(1.0), 0.0);
         assert_eq!(log2_f32_det(1.0), 0.0);
 
+        // Construct exact IEEE-754 2^p directly: libgcc __powisf2(2.0f, p) computes 1.0 / 2^|p|
+        // and underflows to 0.0 for subnormal exponents p <= -128 on Linux.
+        let pow2_f32 = |p: i32| -> f32 {
+            debug_assert!((-149..=127).contains(&p));
+            if p >= -126 {
+                f32::from_bits(((p + 127) as u32) << 23)
+            } else {
+                f32::from_bits(1u32 << (p + 149))
+            }
+        };
+        assert_eq!(pow2_f32(-149).to_bits(), 1);
+        assert_eq!(pow2_f32(-126), f32::MIN_POSITIVE);
+        assert_eq!(pow2_f32(0), 1.0);
+
         for p in -149..=127 {
-            let v = 2.0_f32.powi(p);
+            let v = pow2_f32(p);
             assert_eq!(log2_f32_det(v), p as f32, "exact power of two p={p}");
         }
 
@@ -397,7 +411,7 @@ mod tests {
         let mut max_log2_err = 0.0_f64;
         for exp in [-140i32, -80, -24, -10, -1, 0, 1, 10, 40, 100] {
             for k in 0..64 {
-                let x = 2.0_f32.powi(exp) * (1.0 + (k as f32) / 64.0);
+                let x = pow2_f32(exp) * (1.0 + (k as f32) / 64.0);
                 let ln_got = f64::from(ln_f32_det(x));
                 let ln_exp = f64::from(x).ln();
                 max_ln_err = max_ln_err.max((ln_got - ln_exp).abs() / ln_exp.abs().max(1.0));

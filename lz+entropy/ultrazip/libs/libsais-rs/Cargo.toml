@@ -1,0 +1,22 @@
+[package]
+name = "libsais-rs"
+version = "0.3.0"
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0 WITH LLVM-exception"
+description = "Pure-Rust, zero-dependency, SIMD-accelerated linear-time Suffix Array, BWT, inverse BWT, and LCP library (port of Ilya Grebnov's libsais)"
+repository = "https://gitlab.com/mistayan/libsais-rs"
+keywords = ["suffix-array", "bwt", "sais", "compression", "lcp"]
+categories = ["algorithms", "compression", "no-std"]
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+
+[features]
+# Opt-in phase timing for sysmon traces (src/sysmon.rs): prints only when UZ_SYSMON is set.
+sysmon = []

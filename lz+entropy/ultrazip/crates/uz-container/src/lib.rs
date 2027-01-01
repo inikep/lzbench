@@ -1,20 +1,29 @@
 //! Streaming segmented `UZv2` container format, zero-spin K-segment scheduler, and v1
 //! compatibility helpers.
 
+#![forbid(unsafe_code)]
+
 pub mod catalog;
 pub mod compat;
 pub mod format;
+mod pipeline;
+#[cfg(test)]
+mod pipeline_tests;
 pub mod reader;
 pub mod scheduler;
 
 pub use catalog::{
-    CATALOG_EOF_LEN, CATALOG_EOF_MAGIC, CATALOG_MAGIC, CATALOG_VERSION, CatalogEntry,
+    CATALOG_EOF_LEN, CATALOG_EOF_MAGIC, CATALOG_MAGIC, CATALOG_VERSION, CatalogEntries,
+    CatalogEntry, CatalogEntryIter, CatalogEntryRef, DEFAULT_CATALOG_DECODE_BYTES,
     DEFAULT_LARGE_SPAN_BYTES, DEFAULT_MICRO_SOLID_BYTES, DirCatalog, DirPackOptions, DirPackReport,
-    EntrySpan, MAX_CATALOG_BYTES, PackInput, PackSource, Sha256, collect_directory,
-    encode_catalog_eof, is_windows_safe_entry_path, normalize_lookup_path, pack_directory,
-    pack_inputs, sha256, sha256_hex, validate_entry_path,
+    EntrySpan, FileIdentity, MAX_CATALOG_BYTES, PackInput, PackSource, Sha256,
+    catalog_decode_budget, collect_directory, encode_catalog_eof, is_valid_relative_path,
+    is_windows_safe_entry_path, normalize_lookup_path, pack_directory, pack_inputs,
+    sanitize_display_path, sha256, sha256_hex, validate_entry_path, validate_relative_path,
 };
-pub use compat::{ArchiveFormat, decompress_bytes, decompress_file, detect_format, is_legacy_magic};
+pub use compat::{
+    ArchiveFormat, OutputFile, decompress_bytes, decompress_file, detect_format, is_legacy_magic,
+};
 pub use format::{
     ARCHIVE_FLAG_HAS_INDEX, ARCHIVE_FLAG_KNOWN_ORIG_LEN, ARCHIVE_FLAG_SHARED_DICT, ARCHIVE_HEADER_LEN,
     ArchiveHeader, DICT_KIND_PRED_WRT, MAX_SHARED_DICT_BYTES, SEG_FLAG_SHARED_WRT_DICT,
@@ -24,7 +33,8 @@ pub use format::{
     INDEX_EOF_LEN, INDEX_HEADER_LEN, INDEX_MAGIC, INDEX_VERSION, MAX_SEGMENT_BYTES,
     MIN_MAX_MEM_BYTES, SEG_FLAG_BYPASS_STORE, SEGMENT_HEADER_LEN, SegmentHeader, SegmentSummary,
     decode_footer_index, decode_footer_index_body, decode_stream_descriptor, encode_footer_index,
-    encode_stream_descriptor, footer_index_encoded_len, inspect_archive, read_archive_header,
+    encode_stream_descriptor, footer_index_encoded_len, inspect_archive,
+    inspect_archive_with_catalog_budget, read_archive_header,
     stream_kind_from_u8, tier_from_u8, write_archive_header,
 };
 pub use reader::{
@@ -32,14 +42,16 @@ pub use reader::{
     SeekReadAdapter, SegmentSpan, UnpackReport,
 };
 pub use scheduler::{
-    clamp_workers, compress_stream, decompress_stream, select_high_segment_bytes, verify_stream,
-    worker_budget_for_tier,
+    SegmentWindowPlan, StreamScratch, clamp_workers, compress_stream, compress_stream_reusing,
+    decompress_slice, decompress_stream, segment_window_plan, select_high_segment_bytes,
+    verify_stream, worker_budget_for_tier,
 };
 
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;
 
+    #[cfg(all(feature = "cl", feature = "cb", feature = "cc"))]
     use uz_kernels::crc32::crc32;
     use uz_kernels::{Error, PositionedEvent, StreamDescriptor, StreamEvent, StreamKind, Tier};
 
@@ -257,7 +269,7 @@ mod tests {
         let xml = sample_xml(40);
         let opts = ArchiveOptions {
             tier: Tier::Turbo,
-            level: 1,
+            level: 5,
             max_mem_bytes: 128 << 20,
             segment_bytes: 256 << 10,
             threads: 1,
@@ -276,9 +288,14 @@ mod tests {
         assert_eq!(tag[0], format::RECORD_SEGMENT);
         let (seg_hdr, _) = format::read_segment_header(&mut cur, 1 << 20).unwrap();
         assert_eq!(seg_hdr.desc.kind, StreamKind::Markup);
-        // Verify the exact descriptor emitted by `apply_owned_mt` matches the archived descriptor.
-        let (_transformed, expected_desc) =
-            uz_transforms::dag::apply_owned_mt(xml.clone(), Tier::Turbo, StreamKind::Markup, 1);
+        // Verify the exact descriptor emitted by `apply_owned_mt_level` matches the archived descriptor.
+        let (_transformed, expected_desc) = uz_transforms::dag::apply_owned_mt_level(
+            xml.clone(),
+            Tier::Turbo,
+            StreamKind::Markup,
+            1,
+            opts.level,
+        );
         assert_eq!(seg_hdr.desc, expected_desc);
 
         // Confirm full decode restores the original bytes.
@@ -394,6 +411,70 @@ mod tests {
         // A ceiling below the need of a level is the budget: the codec then picks a lower
         // level or stores, as before.
         assert_eq!(worker_budget_for_tier(Tier::Turbo, 9, 32 << 20, seg), 32 << 20);
+    }
+
+    /// The archive of `data` at a High level, decoded again on one thread and on four.
+    #[cfg(feature = "cc")]
+    fn high_archive(data: &[u8], level: i32, max_mem_bytes: usize, threads: usize) -> (Vec<u8>, ArchiveInfo) {
+        let opts = ArchiveOptions {
+            tier: Tier::High,
+            level,
+            max_mem_bytes,
+            segment_bytes: 64 << 10,
+            threads,
+            write_index: true,
+            bypass_high_entropy: true,
+        };
+        let mut archive = Vec::new();
+        let info = compress_stream(&mut Cursor::new(data), &mut archive, &opts).unwrap();
+        for threads in [1, 4] {
+            let mut back = Vec::new();
+            decompress_stream(&mut Cursor::new(&archive), &mut back, max_mem_bytes, threads).unwrap();
+            assert!(back == data, "High L{level} at {max_mem_bytes} bytes, {threads} threads");
+        }
+        (archive, info)
+    }
+
+    /// High levels 1 and 2 are level 3, whatever the threads.
+    #[cfg(feature = "cc")]
+    #[test]
+    fn high_starts_at_level_3() {
+        let mut data = sample_xml(900);
+        data.extend_from_slice(&pseudo_random(20_000, 77));
+        let (third, info) = high_archive(&data, 3, 512 << 20, 1);
+        assert!(info.segments.len() >= 2);
+        for (level, threads) in [(1, 1), (1, 4), (2, 1), (3, 4)] {
+            let (archive, same) = high_archive(&data, level, 512 << 20, threads);
+            assert!(archive == third, "High L{level}, {threads} threads");
+            assert_eq!(same, info);
+        }
+        let (fourth, _) = high_archive(&data, 4, 512 << 20, 1);
+        assert!(fourth != third, "level 4 keeps its own model");
+
+        let empty = high_archive(&[], 1, 512 << 20, 1).0;
+        assert!(empty == high_archive(&[], 3, 512 << 20, 1).0);
+    }
+
+    /// Without the memory of level 3, they still code with what fits.
+    #[cfg(feature = "cc")]
+    #[test]
+    fn high_level_1_steps_down_with_its_memory() {
+        let data = sample_xml(900);
+        let roomy = high_archive(&data, 1, 512 << 20, 1).0;
+        for mem in [32 << 20, 24 << 20, 20 << 20] {
+            let (archive, info) = high_archive(&data, 1, mem, 1);
+            assert!(archive.len() < data.len(), "{mem} bytes: {}", archive.len());
+            assert!(archive.len() >= roomy.len() && info.segments.len() >= 2);
+        }
+    }
+
+    #[test]
+    fn levels_out_of_range_are_refused_as_asked() {
+        for (tier, level) in [(Tier::High, 0), (Tier::High, 10), (Tier::High, -1), (Tier::Turbo, 0)] {
+            let opts = ArchiveOptions { tier, level, ..ArchiveOptions::default() };
+            let err = compress_stream(&mut Cursor::new(b"abc"), &mut Vec::new(), &opts).unwrap_err();
+            assert!(err.to_string().contains(&format!("(got {level})")), "{err}");
+        }
     }
 
     #[cfg(all(feature = "cl", feature = "cb", feature = "cc"))]

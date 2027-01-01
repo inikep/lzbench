@@ -1,0 +1,16 @@
+libsais-rs
+Pure-Rust port of libsais, a library for linear time suffix array, longest common prefix array and
+Burrows-Wheeler transform construction.
+
+This product is a derivative work of libsais 2.12.3:
+  Copyright (c) 2021-2026 Ilya Grebnov
+  https://github.com/IlyaGrebnov/libsais
+  Licensed under the Apache License, Version 2.0 with LLVM Exceptions (see LICENSE, which is the
+  upstream file, unchanged).
+  SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
+Changes: the C source was translated to Rust and extended (multi-threaded inverse BWT, huge-page
+advice, AVX2 suffix classification). The module documentation in `src/` says which upstream code each
+file ports.
+
+Rust port: Copyright (c) 2026 the uz-v2 authors, distributed under the same license.

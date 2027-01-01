@@ -1,5 +1,5 @@
-# ultrazip (Turbo / cl): a Rust crate, built into the Rust codecs' library
-# (see "Rust codecs" in the Makefile) and called through its C ABI (ultrazip-ffi).
+# ultrazip (Turbo, Balanced, High): a Rust crate, built into the Rust codecs' library
+# (see "Rust codecs" in the Makefile) and called through its C ABI (uz-lzbench).
 CODECS += ULTRAZIP
 ULTRAZIP_UPSTREAM := git-tags https://gitlab.com/ultrazip/ultrazip desc=uz_turbo
 
@@ -11,6 +11,6 @@ ifneq ($(DONT_BUILD_ULTRAZIP),1)
         DONT_BUILD_ULTRAZIP := 1
     else
         RUST_FEATURES += ultrazip
-        RUST_DEPS += $(shell find $(addprefix $(SRC)lz+entropy/ultrazip/,Cargo.toml crates) -type f)
+        RUST_DEPS += $(shell find $(addprefix $(SRC)lz+entropy/ultrazip/,Cargo.toml crates integrations libs) -type f)
     endif
 endif

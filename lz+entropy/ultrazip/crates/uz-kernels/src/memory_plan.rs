@@ -1,12 +1,28 @@
-//! Strict memory budget planner governing 100% of allocations across Tiers 1..6.
+//! Splits a hard memory ceiling into the shares of one segment's model.
+//!
+//! The context-mixing tiers (4 to 6) size every table from [`MemoryPlan`]. Turbo, Balanced and High
+//! only read `max_bytes`, `block_or_seg_bytes`, `context_table_bytes` and `io_scratch_bytes`: what
+//! one of their workers reserves comes from `cl::turbo_worker_budget`, `cb::encode_reservation` and
+//! `cc::encode_reservation`.
+//!
+//! # Invariants
+//!
+//! - The plan depends on its four inputs and on nothing else: not on the machine, not on threads.
+//! - The segment and all shares together never exceed `max_bytes`.
+//! - The encoder picks its model from the plan, so changing a share changes the archives written.
+//!   The context-mixing tiers record that model, and a reader refuses one that does not fit its own
+//!   plan: lowering a share would refuse older archives. The test module `plan_table` pins every
+//!   value.
 
-use crate::{Error, Result, StreamKind};
+use crate::StreamKind;
+#[cfg(test)]
+use crate::{Error, Result};
 
-/// Compression speed/ratio tier in UZv2.
+/// Compression speed/ratio tier in UZv2. The number is the one written in archives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum Tier {
-    /// Tier 1: Fast LZ-rANS (`cl`).
+    /// Tier 1: Fast LZ + Huffman/FSE & rANS (`cl`).
     Turbo = 1,
     /// Tier 2: Block-sorting BWT-QLFC / BWT-CM (`cb`).
     Balanced = 2,
@@ -20,26 +36,55 @@ pub enum Tier {
     Hutter1T = 6,
 }
 
+impl Tier {
+    /// The tier a byte of an archive stands for, `None` when it stands for none.
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        Some(match v {
+            1 => Self::Turbo,
+            2 => Self::Balanced,
+            3 => Self::High,
+            4 => Self::UltraCm,
+            5 => Self::Extreme,
+            6 => Self::Hutter1T,
+            _ => return None,
+        })
+    }
+}
+
 /// Breakdown of all major memory allocations bounded under `max_bytes`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MemoryBudget {
+    /// The ceiling the plan was made for.
     pub max_bytes: usize,
+    /// The longest segment accepted: the length asked for, within 256 MiB (2 GiB for Hutter1T) and
+    /// within half of what `io_scratch_bytes` leaves.
     pub block_or_seg_bytes: usize,
+    /// Hashed context buckets, those of the current document, and the direct order-2 tables.
     pub context_table_bytes: usize,
+    /// Table of runs, in lines of 64 bytes.
     pub run_table_bytes: usize,
+    /// Hash lines of the byte PPM.
     pub ppm_bytes: usize,
+    /// The three match hash tables, see [`MemoryPlan::cm_match_table_bytes`].
     pub match_table_bytes: usize,
+    /// Weights of the mixers.
     pub mixer_bytes: usize,
+    /// Tables of all the APM stages.
     pub apm_bytes: usize,
+    /// The byte LSTM without its hashed feature tables.
     pub nn_dense_bytes: usize,
+    /// Hashed feature tables of the byte LSTM: values and second moments.
     pub nn_sparse_bytes: usize,
+    /// All of TokenNet, whatever the WRT dictionary.
     pub token_net_bytes: usize,
+    /// Kept out of the model, for what a worker holds beside its codec.
     pub io_scratch_bytes: usize,
 }
 
 impl MemoryBudget {
     /// Total planned payload bytes, including the segment buffer.
     /// Saturates for manually constructed budgets whose total exceeds `usize::MAX`.
+    #[cfg(test)]
     pub const fn total_planned_bytes(&self) -> usize {
         self.block_or_seg_bytes
             .saturating_add(self.context_table_bytes)
@@ -62,6 +107,7 @@ impl MemoryBudget {
     /// # Errors
     ///
     /// Returns an error when the live total plus the requested bytes exceeds the ceiling.
+    #[cfg(test)]
     pub fn validate_allocation(
         &self,
         allocated_bytes: usize,
@@ -81,8 +127,11 @@ impl MemoryBudget {
 /// Complete allocation and hyperparameter plan derived from a hard memory ceiling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MemoryPlan {
+    /// The tier the plan was made for.
     pub tier: Tier,
+    /// Passed on to the codec: no size depends on it.
     pub stream_kind: StreamKind,
+    /// How the ceiling is shared.
     pub budget: MemoryBudget,
     /// Row-wise Adam second moments (`vf` per row) enabled to save 50% sparse NN RAM.
     pub compact_nn_moments: bool,
@@ -111,90 +160,20 @@ impl MemoryPlan {
         };
         let seg_bytes = seg_len.min(seg_cap).min(after_io / 2);
         let model_cap = after_io - seg_bytes;
-        let large_model = model_cap as u64 >= (4u64 << 30);
 
         let compact_nn_moments = model_cap < (1536 << 20);
-        let (byte_grave_cap, token_grave_cap, wng_bits) = match tier {
-            Tier::Turbo | Tier::Balanced | Tier::High => (0, 0, 14),
-            Tier::UltraCm => (0, if model_cap >= (1 << 30) { 4096 } else { 2048 }, 18),
-            Tier::Extreme | Tier::Hutter1T => {
-                let bg = if large_model {
-                    2048
-                } else if model_cap >= (1 << 30) {
-                    512
-                } else {
-                    256
-                };
-                let tg = if large_model { 8192 } else { 2048 };
-                let wb = if large_model { 20 } else { 18 };
-                (bg, tg, wb)
-            }
-        };
-
+        let (byte_grave_cap, token_grave_cap, wng_bits) = grave_caps(tier, model_cap);
         let match_cap = model_cap / 5;
         let (match_hash_bits, match_table_bytes) = match tier {
             Tier::Turbo | Tier::Balanced | Tier::High => (18, 0),
             _ => Self::scale_cm_match_bits(seg_bytes, match_cap).unwrap_or((0, 0)),
         };
-        let nn_sparse_bytes = match tier {
-            Tier::Extreme | Tier::Hutter1T => {
-                let target = if compact_nn_moments {
-                    240 << 20
-                } else {
-                    432 << 20
-                };
-                target.min(model_cap / 3)
-            }
-            _ => 0,
-        };
-        let nn_dense_bytes = match tier {
-            Tier::Extreme | Tier::Hutter1T => (12 << 20).min(model_cap / 20),
-            _ => 0,
-        };
-        let token_net_bytes = match tier {
-            Tier::UltraCm | Tier::Extreme | Tier::Hutter1T => {
-                let target = if tier == Tier::Hutter1T && large_model {
-                    256 << 20
-                } else if model_cap >= (2usize << 30) {
-                    160 << 20
-                } else {
-                    64 << 20
-                };
-                target.min(model_cap / 6)
-            }
-            _ => 0,
-        };
-
+        let nn_sparse_bytes = sparse_nn_bytes(tier, model_cap, compact_nn_moments);
+        let nn_dense_bytes = dense_nn_bytes(tier, model_cap);
+        let token_net_bytes = token_net_bytes(tier, model_cap);
+        // The context models share what the tables above leave.
         let fixed_sub = match_table_bytes + nn_sparse_bytes + nn_dense_bytes + token_net_bytes;
-        let cm_pool = model_cap - fixed_sub;
-
-        // Divide before multiplying so every share is exact even at `usize::MAX`.
-        let share_of = |pool: usize, share: usize| (pool / 100) * share + (pool % 100) * share / 100;
-        let (context_table_bytes, run_table_bytes, ppm_bytes, mixer_bytes, apm_bytes) = match tier {
-            Tier::Turbo => (cm_pool / 2, 0, 0, 0, 0),
-            Tier::Balanced => (share_of(cm_pool, 75), 0, 0, 0, 0),
-            Tier::High => (
-                share_of(cm_pool, 48),
-                share_of(cm_pool, 16),
-                share_of(cm_pool, 6),
-                share_of(cm_pool, 14),
-                share_of(cm_pool, 16),
-            ),
-            Tier::UltraCm | Tier::Extreme | Tier::Hutter1T => {
-                let raw_mix = share_of(cm_pool, 14);
-                let raw_apm = share_of(cm_pool, 16);
-                let mix = raw_mix.min(144 << 20);
-                let apm = raw_apm.min(208 << 20);
-                let extra = (raw_mix - mix) + (raw_apm - apm);
-                (
-                    share_of(cm_pool, 48) + share_of(extra, 70),
-                    share_of(cm_pool, 16) + share_of(extra, 20),
-                    share_of(cm_pool, 6) + share_of(extra, 10),
-                    mix,
-                    apm,
-                )
-            }
-        };
+        let cm = cm_shares(tier, model_cap - fixed_sub);
 
         Self {
             tier,
@@ -202,12 +181,12 @@ impl MemoryPlan {
             budget: MemoryBudget {
                 max_bytes,
                 block_or_seg_bytes: seg_bytes,
-                context_table_bytes,
-                run_table_bytes,
-                ppm_bytes,
+                context_table_bytes: cm.context,
+                run_table_bytes: cm.run,
+                ppm_bytes: cm.ppm,
                 match_table_bytes,
-                mixer_bytes,
-                apm_bytes,
+                mixer_bytes: cm.mixer,
+                apm_bytes: cm.apm,
                 nn_dense_bytes,
                 nn_sparse_bytes,
                 token_net_bytes,
@@ -245,11 +224,104 @@ impl MemoryPlan {
     }
 }
 
+/// True for a model of 4 GiB or more, which gets the largest neural caches.
+const fn is_large(model_cap: usize) -> bool {
+    model_cap as u64 >= 4 << 30
+}
+
+/// Grave cache capacity of the byte LSTM and of TokenNet, and bits of the word n-gram table.
+fn grave_caps(tier: Tier, model_cap: usize) -> (usize, usize, u8) {
+    let from_1_gib = model_cap >= 1 << 30;
+    match tier {
+        Tier::Turbo | Tier::Balanced | Tier::High => (0, 0, 14),
+        Tier::UltraCm => (0, if from_1_gib { 4096 } else { 2048 }, 18),
+        Tier::Extreme | Tier::Hutter1T if is_large(model_cap) => (2048, 8192, 20),
+        Tier::Extreme | Tier::Hutter1T => (if from_1_gib { 512 } else { 256 }, 2048, 18),
+    }
+}
+
+/// Hashed feature tables of the byte LSTM, smaller with `compact` second moments.
+fn sparse_nn_bytes(tier: Tier, model_cap: usize, compact: bool) -> usize {
+    match tier {
+        Tier::Extreme | Tier::Hutter1T => {
+            let target = if compact { 240 << 20 } else { 432 << 20 };
+            target.min(model_cap / 3)
+        }
+        _ => 0,
+    }
+}
+
+/// The rest of the byte LSTM.
+fn dense_nn_bytes(tier: Tier, model_cap: usize) -> usize {
+    match tier {
+        Tier::Extreme | Tier::Hutter1T => (12 << 20).min(model_cap / 20),
+        _ => 0,
+    }
+}
+
+/// TokenNet, which only the context-mixing tiers have.
+fn token_net_bytes(tier: Tier, model_cap: usize) -> usize {
+    let target = match tier {
+        Tier::Turbo | Tier::Balanced | Tier::High => return 0,
+        Tier::Hutter1T if is_large(model_cap) => 256 << 20,
+        _ if model_cap >= 2 << 30 => 160 << 20,
+        _ => 64 << 20,
+    };
+    target.min(model_cap / 6)
+}
+
+/// Shares of the memory left for the context models, in bytes.
+#[derive(Default)]
+struct CmShares {
+    context: usize,
+    run: usize,
+    ppm: usize,
+    mixer: usize,
+    apm: usize,
+}
+
+/// Divides `pool` between the context models of `tier`.
+fn cm_shares(tier: Tier, pool: usize) -> CmShares {
+    let split = CmShares {
+        context: percent(pool, 48),
+        run: percent(pool, 16),
+        ppm: percent(pool, 6),
+        mixer: percent(pool, 14),
+        apm: percent(pool, 16),
+    };
+    match tier {
+        Tier::Turbo => CmShares { context: pool / 2, ..CmShares::default() },
+        Tier::Balanced => CmShares { context: percent(pool, 75), ..CmShares::default() },
+        Tier::High => split,
+        Tier::UltraCm | Tier::Extreme | Tier::Hutter1T => {
+            // What the caps of the mixers and of the APM stages free goes to the hash tables.
+            let mixer = split.mixer.min(144 << 20);
+            let apm = split.apm.min(208 << 20);
+            let extra = (split.mixer - mixer) + (split.apm - apm);
+            CmShares {
+                context: split.context + percent(extra, 70),
+                run: split.run + percent(extra, 20),
+                ppm: split.ppm + percent(extra, 10),
+                mixer,
+                apm,
+            }
+        }
+    }
+}
+
+/// `share` percent of `pool`. Divides before multiplying, so it is exact even at `usize::MAX`.
+const fn percent(pool: usize, share: usize) -> usize {
+    (pool / 100) * share + (pool % 100) * share / 100
+}
+
+#[cfg(all(test, target_pointer_width = "64"))]
+mod plan_table;
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const TIERS: [Tier; 6] = [
+    pub(super) const TIERS: [Tier; 6] = [
         Tier::Turbo,
         Tier::Balanced,
         Tier::High,
@@ -257,6 +329,15 @@ mod tests {
         Tier::Extreme,
         Tier::Hutter1T,
     ];
+
+    #[test]
+    fn every_byte_is_a_tier_or_refused() {
+        assert_eq!(TIERS.map(|tier| tier as u8), [1, 2, 3, 4, 5, 6]);
+        for v in 0..=u8::MAX {
+            let tier = usize::from(v).checked_sub(1).and_then(|i| TIERS.get(i));
+            assert_eq!(Tier::from_u8(v), tier.copied(), "{v}");
+        }
+    }
 
     #[test]
     fn allocation_validation_accounts_for_live_bytes_without_overflow() {

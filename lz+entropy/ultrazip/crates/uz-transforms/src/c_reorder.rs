@@ -516,6 +516,7 @@ fn put_decimal(o: &mut Vec<u8>, v: i64) {
 }
 
 #[inline(always)]
+/// Ported to Rust from Howard Hinnant's civil calendar algorithm (2013, Public Domain).
 fn days_from_civil(mut y: i64, m: u32, d: u32) -> i64 {
     if m <= 2 {
         y -= 1;

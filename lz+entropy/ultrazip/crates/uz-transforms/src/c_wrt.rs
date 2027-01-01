@@ -463,6 +463,7 @@ fn coded_word(inp: &[u8], i: usize, j: usize, w: &Words) -> (u32, i32) {
 /// `_mm256_add_epi32`), so zero-extending to `i64` reproduces the exact 64-bit sum.
 const MAX_C32: u32 = 2047;
 
+/// Costs of one word in every flat group.
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
 #[inline]
 #[allow(clippy::too_many_arguments)]
@@ -476,9 +477,7 @@ fn eval_flat_avx2(
     costs: &mut [i64],
     k_flat: usize,
     k_shift: u32,
-    cur: usize,
-    cost_cur: i64,
-) -> usize {
+) {
     let cp0 = cp[0];
     let cp1 = cp[1];
     let cp2 = cp[2];
@@ -487,7 +486,7 @@ fn eval_flat_avx2(
     let lnp = ln_cnt.as_ptr();
 
     // SAFETY: Caller guarantees `k_flat` is a power of 2 (`1 << k_shift`), `lt_cnt.len() == 3 * k_flat`,
-    // `costs.len() == k_flat`, `cur < k_flat`, `c1_len <= sm_len <= word_obs.len()`, and every
+    // `costs.len() == k_flat`, `c1_len <= sm_len <= word_obs.len()`, and every
     // `o.ft as usize` satisfies `((o.ft as usize) << k_shift) + k_flat <= ln_cnt.len()`.
     // All AVX2 loads/stores are unaligned and stay within `0..k_flat`, and AVX2 is enabled by cfg.
     unsafe {
@@ -682,54 +681,599 @@ fn eval_flat_avx2(
                 }
             }
         }
+    }
+}
 
-        *dst.add(cur) = cost_cur;
-        let min_val = if k_flat >= 16 {
-            let mut m0 = _mm256_loadu_si256(dst as *const __m256i);
-            let mut m1 = _mm256_loadu_si256(dst.add(4) as *const __m256i);
-            let mut m2 = _mm256_loadu_si256(dst.add(8) as *const __m256i);
-            let mut m3 = _mm256_loadu_si256(dst.add(12) as *const __m256i);
-            let mut g = 16usize;
-            while g < k_flat {
-                let v0 = _mm256_loadu_si256(dst.add(g) as *const __m256i);
-                let v1 = _mm256_loadu_si256(dst.add(g + 4) as *const __m256i);
-                let v2 = _mm256_loadu_si256(dst.add(g + 8) as *const __m256i);
-                let v3 = _mm256_loadu_si256(dst.add(g + 12) as *const __m256i);
-                m0 = _mm256_blendv_epi8(m0, v0, _mm256_cmpgt_epi64(m0, v0));
-                m1 = _mm256_blendv_epi8(m1, v1, _mm256_cmpgt_epi64(m1, v1));
-                m2 = _mm256_blendv_epi8(m2, v2, _mm256_cmpgt_epi64(m2, v2));
-                m3 = _mm256_blendv_epi8(m3, v3, _mm256_cmpgt_epi64(m3, v3));
-                g += 16;
+/// Cost of a group that is not a candidate.
+const NO_COST: i64 = i64::MAX;
+
+const NPARTS: usize = 3;
+
+/// Most passes over the words in one settling step.
+const ROUNDS: usize = 24;
+
+/// Read-only observations of the words being grouped, indexed by word rank.
+struct WordObs<'a> {
+    obs: &'a [Obs],
+    /// `obs[first[r]..first[r + 1]]` belongs to rank `r`; every feature appears once.
+    first: &'a [u32],
+    /// Sum of the counts of a word in each feature part.
+    c_part: &'a [[i64; NPARTS]],
+    /// `(c1_len, sm_len)`: counts of 1 come first, then those up to `MAX_C32`, then the rest.
+    splits: &'a [(u32, u32)],
+    /// Number of features; every `ft < nf`.
+    nf: usize,
+    /// Number of features of each part (the additive smoothing of the totals).
+    fsize: [u64; NPARTS],
+}
+
+impl WordObs<'_> {
+    #[inline(always)]
+    fn of(&self, r: usize) -> &[Obs] {
+        &self.obs[self.first[r] as usize..self.first[r + 1] as usize]
+    }
+}
+
+#[inline(always)]
+fn min_cost(costs: &[i64]) -> i64 {
+    costs.iter().fold(NO_COST, |m, &c| m.min(c))
+}
+
+/// Splits every range `(lo, hi, level)` of `byg` (ranks, ascending inside a range) in two,
+/// `depth - level` times over, and returns the path bits of each rank.
+///
+/// One split starts from alternating sides, then moves a word to the other side when that is
+/// strictly cheaper, in rank order, for at most `ROUNDS` passes. The two halves never interact
+/// again, so each range settles alone on tables of two columns that stay in the L1/L2 cache.
+fn split_ranges(
+    s: &WordObs,
+    byg: &mut [u32],
+    mut todo: Vec<(usize, usize, u32)>,
+    depth: u32,
+) -> Vec<u16> {
+    let mut path = vec![0u16; byg.len()];
+    let mut side = vec![0u8; byg.len()];
+    let mut cnt = vec![[0u32; 2]; s.nf];
+    // `[lg(n0 + 1), lg(n1 + 1), lg(n0), lg(n1)]`: the last two are the logs a word with count 1
+    // needs for its own side once it is taken out. They are only read when `n >= 1`.
+    let mut logs = vec![[0u32; 4]; s.nf];
+    let mut touched: Vec<u16> = Vec::with_capacity(s.nf);
+    let mut right: Vec<u32> = Vec::new();
+    let lg_or_0 = |n: u32| if n == 0 { 0 } else { lg(n as u64) as u32 };
+
+    while let Some((lo, hi, level)) = todo.pop() {
+        if level == depth {
+            continue;
+        }
+        let len = hi - lo;
+        if len < 2 {
+            for &r in &byg[lo..hi] {
+                path[r as usize] <<= depth - level;
             }
-            m0 = _mm256_blendv_epi8(m0, m1, _mm256_cmpgt_epi64(m0, m1));
-            m2 = _mm256_blendv_epi8(m2, m3, _mm256_cmpgt_epi64(m2, m3));
-            m0 = _mm256_blendv_epi8(m0, m2, _mm256_cmpgt_epi64(m0, m2));
-            let mut tmp = [0i64; 4];
-            _mm256_storeu_si256(tmp.as_mut_ptr() as *mut __m256i, m0);
-            tmp[0].min(tmp[1]).min(tmp[2]).min(tmp[3])
-        } else {
-            let mut mv = *dst;
-            for g in 1..k_flat {
-                mv = mv.min(*dst.add(g));
+            continue;
+        }
+        let mut tot = [[0u64; 2]; NPARTS];
+        for (i, &r) in byg[lo..hi].iter().enumerate() {
+            let r = r as usize;
+            let sd = i & 1;
+            side[r] = sd as u8;
+            for o in s.of(r) {
+                let n = &mut cnt[o.ft as usize];
+                if n[0] | n[1] == 0 {
+                    touched.push(o.ft);
+                }
+                n[sd] += o.c;
             }
-            mv
-        };
-        if min_val < cost_cur {
-            for g in 0..k_flat {
-                if *dst.add(g) == min_val {
-                    return g;
+            for (t, &c) in tot.iter_mut().zip(&s.c_part[r]) {
+                t[sd] += c as u64;
+            }
+        }
+        for &ft in &touched {
+            let [a, b] = cnt[ft as usize];
+            logs[ft as usize] = [lg_plus1(a), lg_plus1(b), lg_or_0(a), lg_or_0(b)];
+        }
+        let mut lt = [[0i64; 2]; NPARTS];
+        for p in 0..NPARTS {
+            lt[p] = [lg(tot[p][0] + s.fsize[p]), lg(tot[p][1] + s.fsize[p])];
+        }
+
+        // Visits since the last move, that move included. After `len` of them every word has
+        // been compared on the current tables, so no later visit can move anything.
+        let mut still = 0usize;
+        'settle: for _round in 0..ROUNDS {
+            for &r in &byg[lo..hi] {
+                if still == len {
+                    break 'settle;
+                }
+                let r = r as usize;
+                let cur = side[r] as usize & 1;
+                let other = cur ^ 1;
+                let cp = s.c_part[r];
+                let (ones, more) = s.of(r).split_at(s.splits[r].0 as usize);
+                let mut got_cur = 0i64;
+                let mut got_other = 0i64;
+                // At most `MAX_C32` logs of at most 2^21 fit in 32 bits (see `MAX_C32`).
+                for blk in ones.chunks(MAX_C32 as usize) {
+                    let mut acc = [0u32; 4];
+                    for o in blk {
+                        // SAFETY: `o.ft < nf == logs.len()`.
+                        let v = unsafe { logs.get_unchecked(o.ft as usize) };
+                        for (a, &l) in acc.iter_mut().zip(v) {
+                            *a = a.wrapping_add(l);
+                        }
+                    }
+                    got_cur += acc[2 + cur] as i64;
+                    got_other += acc[other] as i64;
+                }
+                for o in more {
+                    let ft = o.ft as usize;
+                    // SAFETY: `o.ft < nf == cnt.len() == logs.len()`.
+                    let (n, v) = unsafe { (cnt.get_unchecked(ft), logs.get_unchecked(ft)) };
+                    got_cur += o.c as i64 * lg_plus1(n[cur] - o.c) as i64;
+                    got_other += o.c as i64 * v[other] as i64;
+                }
+                let mut cost_cur = -got_cur;
+                let mut cost_other = -got_other;
+                for p in 0..NPARTS {
+                    cost_cur += cp[p] * lg(tot[p][cur] - cp[p] as u64 + s.fsize[p]);
+                    cost_other += cp[p] * lt[p][other];
+                }
+                if cost_other >= cost_cur {
+                    still += 1;
+                    continue;
+                }
+                still = 1;
+                side[r] = other as u8;
+                for o in ones {
+                    let n = &mut cnt[o.ft as usize];
+                    let v = &mut logs[o.ft as usize];
+                    n[cur] -= 1;
+                    n[other] += 1;
+                    v[cur] = v[2 + cur];
+                    v[2 + cur] = lg_or_0(n[cur]);
+                    v[2 + other] = v[other];
+                    v[other] = lg_plus1(n[other]);
+                }
+                for o in more {
+                    let n = &mut cnt[o.ft as usize];
+                    n[cur] -= o.c;
+                    n[other] += o.c;
+                    let [a, b] = *n;
+                    logs[o.ft as usize] = [lg_plus1(a), lg_plus1(b), lg_or_0(a), lg_or_0(b)];
+                }
+                for p in 0..NPARTS {
+                    tot[p][cur] -= cp[p] as u64;
+                    tot[p][other] += cp[p] as u64;
+                    lt[p] = [lg(tot[p][0] + s.fsize[p]), lg(tot[p][1] + s.fsize[p])];
                 }
             }
         }
-        cur
+
+        for ft in touched.drain(..) {
+            cnt[ft as usize] = [0; 2];
+        }
+        // Stable partition of the range by side.
+        right.clear();
+        let mut mid = lo;
+        for i in lo..hi {
+            let r = byg[i];
+            let sd = side[r as usize];
+            path[r as usize] = 2 * path[r as usize] + sd as u16;
+            if sd == 0 {
+                byg[mid] = r;
+                mid += 1;
+            } else {
+                right.push(r);
+            }
+        }
+        byg[mid..hi].copy_from_slice(&right);
+        todo.push((mid, hi, level + 1));
+        todo.push((lo, mid, level + 1));
+    }
+    path
+}
+
+/// Most groups `FlatTables` keeps in its compact copy.
+const HOT: usize = 64;
+const NO_SLOT: u8 = u8::MAX;
+
+/// Counts and logs of the flat groups, with a compact copy of the groups that changed lately.
+struct FlatTables {
+    k_flat: usize,
+    k_shift: u32,
+    nf: usize,
+    /// `n_cnt[g * nf + ft]`: all features of one group are contiguous.
+    n_cnt: Vec<u32>,
+    /// `ln_cnt[(ft << k_shift) + g] = lg(n_cnt + 1)`: all groups of one feature are contiguous.
+    ln_cnt: Vec<u32>,
+    /// `t_cnt[(p << k_shift) + g]`: total count of a part in a group.
+    t_cnt: Vec<u64>,
+    /// `lt_cnt[(p << k_shift) + g] = lg(t_cnt + fsize[p])`.
+    lt_cnt: Vec<i64>,
+    /// `hot_ln[ft * HOT + slot]`: column `hot_id[slot]` of `ln_cnt`.
+    hot_ln: Vec<u32>,
+    /// `hot_lt[p][slot]`: column `hot_id[slot]` of `lt_cnt`.
+    hot_lt: [[i64; HOT]; NPARTS],
+    hot_id: [u16; HOT],
+    hot_len: usize,
+    /// Slot of each group, or `NO_SLOT`.
+    slot: Vec<u8>,
+}
+
+impl FlatTables {
+    fn new(nf: usize, k_flat: usize) -> Self {
+        Self {
+            k_flat,
+            k_shift: k_flat.trailing_zeros(),
+            nf,
+            n_cnt: vec![0; nf * k_flat],
+            ln_cnt: vec![0; nf * k_flat],
+            t_cnt: vec![0; NPARTS * k_flat],
+            lt_cnt: vec![0; NPARTS * k_flat],
+            hot_ln: vec![0; nf * HOT],
+            hot_lt: [[0; HOT]; NPARTS],
+            hot_id: [0; HOT],
+            hot_len: 0,
+            slot: vec![NO_SLOT; k_flat],
+        }
+    }
+
+    /// Rebuilds the tables for the assignment `grp`.
+    fn load(&mut self, s: &WordObs, grp: &[u16]) {
+        self.n_cnt.fill(0);
+        self.ln_cnt.fill(0);
+        self.t_cnt.fill(0);
+        self.hot_len = 0;
+        self.slot.fill(NO_SLOT);
+        for (r, &g) in grp.iter().enumerate() {
+            let col = &mut self.n_cnt[g as usize * self.nf..][..self.nf];
+            for o in s.of(r) {
+                col[o.ft as usize] += o.c;
+            }
+            for (p, &c) in s.c_part[r].iter().enumerate() {
+                self.t_cnt[(p << self.k_shift) + g as usize] += c as u64;
+            }
+        }
+        for (g, col) in self.n_cnt.chunks_exact(self.nf).enumerate() {
+            for (ft, &n) in col.iter().enumerate() {
+                if n != 0 {
+                    self.ln_cnt[(ft << self.k_shift) + g] = lg_plus1(n);
+                }
+            }
+        }
+        for (i, (lt, &t)) in self.lt_cnt.iter_mut().zip(&self.t_cnt).enumerate() {
+            *lt = lg(t + s.fsize[i >> self.k_shift]);
+        }
+    }
+
+    /// Gives group `g` a slot; false when all are taken.
+    fn add_hot(&mut self, g: usize) -> bool {
+        let sl = self.hot_len;
+        if sl == HOT {
+            return false;
+        }
+        for (hot, all) in self
+            .hot_ln
+            .chunks_exact_mut(HOT)
+            .zip(self.ln_cnt.chunks_exact(self.k_flat))
+        {
+            hot[sl] = all[g];
+        }
+        for (p, hot) in self.hot_lt.iter_mut().enumerate() {
+            hot[sl] = self.lt_cnt[(p << self.k_shift) + g];
+        }
+        self.hot_id[sl] = g as u16;
+        self.slot[g] = sl as u8;
+        self.hot_len += 1;
+        true
+    }
+
+    /// Frees slot `sl`; the last slot takes its place.
+    fn drop_hot(&mut self, sl: usize) {
+        self.slot[self.hot_id[sl] as usize] = NO_SLOT;
+        self.hot_len -= 1;
+        let last = self.hot_len;
+        if sl != last {
+            for hot in self.hot_ln.chunks_exact_mut(HOT) {
+                hot[sl] = hot[last];
+            }
+            for hot in &mut self.hot_lt {
+                hot[sl] = hot[last];
+            }
+            self.hot_id[sl] = self.hot_id[last];
+            self.slot[self.hot_id[sl] as usize] = sl as u8;
+        }
+    }
+
+    /// Cost of word `r` in its group `cur`, the word itself taken out.
+    #[inline(always)]
+    fn cost_out(&self, s: &WordObs, r: usize, cur: usize) -> i64 {
+        let cp = s.c_part[r];
+        let mut cost = 0i64;
+        for p in 0..NPARTS {
+            cost += cp[p] * lg(self.t_cnt[(p << self.k_shift) + cur] - cp[p] as u64 + s.fsize[p]);
+        }
+        let col = &self.n_cnt[cur * self.nf..][..self.nf];
+        for o in s.of(r) {
+            // SAFETY: `o.ft < nf == col.len()`.
+            let n = unsafe { *col.get_unchecked(o.ft as usize) } - o.c;
+            cost -= o.c as i64 * lg_plus1(n) as i64;
+        }
+        cost
+    }
+
+    /// Moves word `r` from group `a` to group `b`, in the compact copy too.
+    fn move_word(&mut self, s: &WordObs, r: usize, a: usize, b: usize) {
+        let (sa, sb) = (self.slot[a], self.slot[b]);
+        for o in s.of(r) {
+            let ft = o.ft as usize;
+            let na = &mut self.n_cnt[a * self.nf + ft];
+            *na -= o.c;
+            let la = lg_plus1(*na);
+            let nb = &mut self.n_cnt[b * self.nf + ft];
+            *nb += o.c;
+            let lb = lg_plus1(*nb);
+            self.ln_cnt[(ft << self.k_shift) + a] = la;
+            self.ln_cnt[(ft << self.k_shift) + b] = lb;
+            if sa != NO_SLOT {
+                self.hot_ln[ft * HOT + sa as usize] = la;
+            }
+            if sb != NO_SLOT {
+                self.hot_ln[ft * HOT + sb as usize] = lb;
+            }
+        }
+        for (p, &c) in s.c_part[r].iter().enumerate() {
+            let base = p << self.k_shift;
+            self.t_cnt[base + a] -= c as u64;
+            self.t_cnt[base + b] += c as u64;
+            for (g, sl) in [(a, sa), (b, sb)] {
+                let v = lg(self.t_cnt[base + g] + s.fsize[p]);
+                self.lt_cnt[base + g] = v;
+                if sl != NO_SLOT {
+                    self.hot_lt[p][sl as usize] = v;
+                }
+            }
+        }
+    }
+
+    /// Costs of word `r` in every group; the entry of its own group is meaningless.
+    fn costs_all(&self, s: &WordObs, r: usize, costs: &mut [i64]) {
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        {
+            let (c1_len, sm_len) = s.splits[r];
+            eval_flat_avx2(
+                s.of(r),
+                c1_len as usize,
+                sm_len as usize,
+                s.c_part[r],
+                &self.lt_cnt,
+                &self.ln_cnt,
+                costs,
+                self.k_flat,
+                self.k_shift,
+            );
+        }
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+        {
+            let [cp0, cp1, cp2] = s.c_part[r];
+            let (lt0, rest) = self.lt_cnt.split_at(self.k_flat);
+            let (lt1, lt2) = rest.split_at(self.k_flat);
+            for (g, cost) in costs.iter_mut().enumerate() {
+                *cost = cp0 * lt0[g] + cp1 * lt1[g] + cp2 * lt2[g];
+            }
+            for o in s.of(r) {
+                let row = &self.ln_cnt[(o.ft as usize) << self.k_shift..][..self.k_flat];
+                for (cost, &l) in costs.iter_mut().zip(row) {
+                    *cost -= o.c as i64 * l as i64;
+                }
+            }
+        }
+    }
+
+    /// Costs of word `r` in the groups of the compact copy, by slot. Unused slots get `NO_COST`.
+    #[inline(always)]
+    fn costs_hot(&self, s: &WordObs, r: usize, costs: &mut [i64; HOT]) {
+        let cp = s.c_part[r];
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        if cp[0] + cp[1] + cp[2] <= MAX_C32 as i64 {
+            let wobs = s.of(r);
+            let c1 = s.splits[r].0 as usize;
+            match self.hot_len.div_ceil(8) {
+                0 => {}
+                1 => self.costs_hot_avx2::<1>(wobs, c1, cp, costs),
+                2 => self.costs_hot_avx2::<2>(wobs, c1, cp, costs),
+                3 => self.costs_hot_avx2::<3>(wobs, c1, cp, costs),
+                4 => self.costs_hot_avx2::<4>(wobs, c1, cp, costs),
+                5 => self.costs_hot_avx2::<5>(wobs, c1, cp, costs),
+                6 => self.costs_hot_avx2::<6>(wobs, c1, cp, costs),
+                7 => self.costs_hot_avx2::<7>(wobs, c1, cp, costs),
+                _ => self.costs_hot_avx2::<8>(wobs, c1, cp, costs),
+            }
+            costs[self.hot_len..].fill(NO_COST);
+            return;
+        }
+        let used = self.hot_len.next_multiple_of(8);
+        let mut got = [0u64; HOT];
+        for o in s.of(r) {
+            let row = &self.hot_ln[o.ft as usize * HOT..][..used];
+            for (g, &l) in got[..used].iter_mut().zip(row) {
+                *g += o.c as u64 * l as u64;
+            }
+        }
+        for (j, cost) in costs[..self.hot_len].iter_mut().enumerate() {
+            let [lt0, lt1, lt2] = [self.hot_lt[0][j], self.hot_lt[1][j], self.hot_lt[2][j]];
+            *cost = cp[0] * lt0 + cp[1] * lt1 + cp[2] * lt2 - got[j] as i64;
+        }
+        costs[self.hot_len..].fill(NO_COST);
+    }
+
+    /// `costs_hot` for the first `8 * B` slots of a word with at most `MAX_C32` counts.
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    #[inline(always)]
+    fn costs_hot_avx2<const B: usize>(
+        &self,
+        wobs: &[Obs],
+        c1_len: usize,
+        cp: [i64; NPARTS],
+        costs: &mut [i64; HOT],
+    ) {
+        const { assert!(B * 8 <= HOT) };
+        let (ones, more) = wobs.split_at(c1_len);
+        let hot = self.hot_ln.as_ptr();
+        // SAFETY: AVX2 is enabled by cfg. `o.ft < nf` and `8 * B <= HOT`, so every load of a row
+        // stays inside `hot_ln` (`nf * HOT` entries); the loads of `hot_lt[p]` and the stores to
+        // `costs` stay inside `HOT` entries. The 32-bit sums are exact because the counts of the
+        // word add up to at most `MAX_C32`, and `_mm256_mul_epu32` is exact because both factors
+        // (`cp <= MAX_C32`, logs of at most 2^22) fit in 32 bits.
+        unsafe {
+            let mut acc = [_mm256_setzero_si256(); B];
+            for o in ones {
+                let row = hot.add(o.ft as usize * HOT);
+                for (b, a) in acc.iter_mut().enumerate() {
+                    *a = _mm256_add_epi32(*a, _mm256_loadu_si256(row.add(8 * b).cast()));
+                }
+            }
+            for o in more {
+                let row = hot.add(o.ft as usize * HOT);
+                let c = _mm256_set1_epi32(o.c as i32);
+                for (b, a) in acc.iter_mut().enumerate() {
+                    let l = _mm256_loadu_si256(row.add(8 * b).cast());
+                    *a = _mm256_add_epi32(*a, _mm256_mullo_epi32(c, l));
+                }
+            }
+            let c = cp.map(|c| _mm256_set1_epi64x(c));
+            let lt = |p: usize, j: usize| _mm256_loadu_si256(self.hot_lt[p].as_ptr().add(j).cast());
+            for (b, &a) in acc.iter().enumerate() {
+                let halves = [_mm256_castsi256_si128(a), _mm256_extracti128_si256::<1>(a)];
+                for (h, &half) in halves.iter().enumerate() {
+                    let j = 8 * b + 4 * h;
+                    let base = _mm256_add_epi64(
+                        _mm256_add_epi64(_mm256_mul_epu32(c[0], lt(0, j)), _mm256_mul_epu32(c[1], lt(1, j))),
+                        _mm256_mul_epu32(c[2], lt(2, j)),
+                    );
+                    let cost = _mm256_sub_epi64(base, _mm256_cvtepu32_epi64(half));
+                    _mm256_storeu_si256(costs.as_mut_ptr().add(j).cast(), cost);
+                }
+            }
+        }
+    }
+}
+
+/// Moves each word, in rank order, to the group where it is strictly cheapest (the lowest group
+/// on a tie), for at most `ROUNDS` passes.
+///
+/// A visit only compares the groups that changed since the previous visit of the same word. The
+/// others cost what they did then, that is at least `bound[r]`, so they cannot win while the
+/// word's own group costs no more than that.
+fn settle_flat(s: &WordObs, tb: &mut FlatTables, grp: &mut [u16]) {
+    let nsel = grp.len();
+    tb.load(s, grp);
+    let mut costs = vec![0i64; tb.k_flat];
+    let mut hot_costs = [NO_COST; HOT];
+    // Cost of each word in its group, the word taken out, at its last visit.
+    let mut own = vec![0i64; nsel];
+    // No other group cost less than this at the last visit.
+    let mut bound = vec![NO_COST; nsel];
+    // Number of the visit that last changed each group. Visits count from `nsel`, so that a
+    // group which never changed is older than any visit.
+    let mut stamp = vec![0usize; tb.k_flat];
+    let mut now = nsel;
+    // Whether every group that changed since the previous visit of the current word has a slot.
+    let mut hot = false;
+    // How often the slots are matched to the groups that changed during the last `nsel` visits.
+    let refresh = nsel.div_ceil(8);
+    // Visits since the last move, that move included: see `split_ranges`.
+    let mut still = 0usize;
+
+    for round in 0..ROUNDS {
+        for r in 0..nsel {
+            if still == nsel {
+                return;
+            }
+            let last = now - nsel;
+            if round > 0 && r % refresh == 0 {
+                let mut sl = 0;
+                while sl < tb.hot_len {
+                    if stamp[tb.hot_id[sl] as usize] <= last {
+                        tb.drop_hot(sl);
+                    } else {
+                        sl += 1;
+                    }
+                }
+                if !hot && stamp.iter().filter(|&&st| st > last).count() <= HOT {
+                    hot = true;
+                    for g in 0..tb.k_flat {
+                        if stamp[g] > last && tb.slot[g] == NO_SLOT {
+                            hot &= tb.add_hot(g);
+                        }
+                    }
+                }
+            }
+
+            let cur = grp[r] as usize;
+            let cost_cur = if round > 0 && stamp[cur] <= last {
+                own[r]
+            } else {
+                tb.cost_out(s, r, cur)
+            };
+            let mut best = cur;
+            let mut best_cost = cost_cur;
+            let mut low;
+            if hot && cost_cur <= bound[r] {
+                tb.costs_hot(s, r, &mut hot_costs);
+                let used = &mut hot_costs[..tb.hot_len.next_multiple_of(8)];
+                if tb.slot[cur] != NO_SLOT {
+                    used[tb.slot[cur] as usize] = NO_COST;
+                }
+                low = min_cost(used);
+                if low < cost_cur {
+                    let mut at = 0;
+                    best = usize::MAX;
+                    for (sl, &c) in used.iter().enumerate() {
+                        if c == low && (tb.hot_id[sl] as usize) < best {
+                            best = tb.hot_id[sl] as usize;
+                            at = sl;
+                        }
+                    }
+                    best_cost = low;
+                    used[at] = NO_COST;
+                    low = min_cost(used).min(cost_cur);
+                }
+                low = low.min(bound[r]);
+            } else {
+                tb.costs_all(s, r, &mut costs);
+                costs[cur] = NO_COST;
+                low = min_cost(&costs);
+                if low < cost_cur {
+                    best = costs.iter().position(|&c| c == low).unwrap_or(cur);
+                    best_cost = low;
+                    costs[best] = NO_COST;
+                    low = min_cost(&costs).min(cost_cur);
+                }
+            }
+            own[r] = best_cost;
+            bound[r] = low;
+            if best == cur {
+                still += 1;
+            } else {
+                still = 1;
+                tb.move_word(s, r, cur, best);
+                grp[r] = best as u16;
+                for g in [cur, best] {
+                    stamp[g] = now;
+                    if hot && tb.slot[g] == NO_SLOT {
+                        hot = tb.add_hot(g);
+                    }
+                }
+            }
+            now += 1;
+        }
     }
 }
 
 fn group_words(inp: &[u8], w: &mut Words, sel: &[u32], groups: usize, flat: usize) {
-    const ROUNDS: usize = 24;
     const R: usize = 256;
     const FB: usize = 3;
-    const NPARTS: usize = 3;
 
     let n = inp.len();
     let mut kall = groups.clamp(2, 16384);
@@ -878,108 +1422,6 @@ fn group_words(inp: &[u8], w: &mut Words, sel: &[u32], groups: usize, flat: usiz
         }
     }
 
-    // Column-major `n_cnt[g * nf + ft]` keeps all features of one group in a ~6 KB slice;
-    // row-major `ln_cnt[ft * stride + g]` keeps all groups of one feature contiguous for AVX2;
-    // `t_cnt`/`lt_cnt` indexed by `[s * stride + g]`.
-    let k_shift = k_flat.trailing_zeros();
-    let mut n_cnt = vec![0u32; nf * k_flat];
-    let mut ln_cnt = vec![0u32; nf * k_flat];
-    let mut t_cnt = vec![0u64; NPARTS * k_flat];
-    let mut lt_cnt = vec![0i64; NPARTS * k_flat];
-
-    let move_word = |word_obs: &[Obs],
-                     g: usize,
-                     in_: bool,
-                     shift: u32,
-                     n_cnt: &mut [u32],
-                     ln_cnt: &mut [u32],
-                     t_cnt: &mut [u64],
-                     lt_cnt: &mut [i64]| {
-        // Shared invariants for the unchecked accesses in this function and in `settle`:
-        // `stride = 1 << shift <= k_flat`, `first[r] <= first[r + 1] <= obs.len()`, every
-        // observed feature `o.ft < nf` and every group `g < stride`, so `g * nf + o.ft <
-        // stride * nf <= n_cnt.len()`, `(o.ft << shift) + g < nf * stride <= ln_cnt.len()`,
-        // and `o.p < NPARTS` gives `(o.p << shift) + g < NPARTS * stride <= t_cnt.len() == lt_cnt.len()`.
-        let n_col = g * nf;
-        for o in word_obs {
-            let ft = o.ft as usize;
-            let n_idx = n_col + ft;
-            let ln_idx = (ft << shift) + g;
-            let tidx = ((o.p as usize) << shift) + g;
-            // SAFETY: `n_idx < n_cnt.len()`, `ln_idx < ln_cnt.len()`, `tidx < t_cnt.len()`
-            // (invariants above); the three slices are distinct `&mut` borrows.
-            unsafe {
-                let x = n_cnt.get_unchecked_mut(n_idx);
-                let t = t_cnt.get_unchecked_mut(tidx);
-                if in_ {
-                    *x += o.c;
-                    *t += o.c as u64;
-                } else {
-                    *x -= o.c;
-                    *t -= o.c as u64;
-                }
-                *ln_cnt.get_unchecked_mut(ln_idx) = lg_plus1(*x);
-            }
-        }
-        for (s, &fs) in fsize.iter().enumerate() {
-            let tidx = (s << shift) + g;
-            // SAFETY: `s < NPARTS` and `g < stride <= k_flat`, so `tidx < t_cnt.len() == lt_cnt.len()`.
-            unsafe {
-                *lt_cnt.get_unchecked_mut(tidx) = lg(*t_cnt.get_unchecked(tidx) + fs);
-            }
-        }
-    };
-
-    let move_word_swap = |word_obs: &[Obs],
-                          old_g: usize,
-                          new_g: usize,
-                          cp: &[i64; NPARTS],
-                          shift: u32,
-                          n_cnt: &mut [u32],
-                          ln_cnt: &mut [u32],
-                          t_cnt: &mut [u64],
-                          lt_cnt: &mut [i64]| {
-        let old_col = old_g * nf;
-        let new_col = new_g * nf;
-        for o in word_obs {
-            let ft = o.ft as usize;
-            let n_oi = old_col + ft;
-            let n_ni = new_col + ft;
-            let ln_base = ft << shift;
-            let ln_oi = ln_base + old_g;
-            let ln_ni = ln_base + new_g;
-            // SAFETY: `ft < nf` and `old_g, new_g < stride <= k_flat`, so `n_oi, n_ni < n_cnt.len()`
-            // and `ln_oi, ln_ni < ln_cnt.len()`.
-            unsafe {
-                let ox = n_cnt.get_unchecked_mut(n_oi);
-                *ox -= o.c;
-                let ov = *ox;
-                *ln_cnt.get_unchecked_mut(ln_oi) = lg_plus1(ov);
-                let nx = n_cnt.get_unchecked_mut(n_ni);
-                *nx += o.c;
-                let nv = *nx;
-                *ln_cnt.get_unchecked_mut(ln_ni) = lg_plus1(nv);
-            }
-        }
-        for (s, &fs) in fsize.iter().enumerate() {
-            let c = cp[s] as u64;
-            if c != 0 {
-                let base = s << shift;
-                // SAFETY: `s < NPARTS` and `old_g, new_g < stride <= k_flat`, so both indices are
-                // `< t_cnt.len() == lt_cnt.len()`.
-                unsafe {
-                    let ot = t_cnt.get_unchecked_mut(base + old_g);
-                    *ot -= c;
-                    *lt_cnt.get_unchecked_mut(base + old_g) = lg(*ot + fs);
-                    let nt = t_cnt.get_unchecked_mut(base + new_g);
-                    *nt += c;
-                    *lt_cnt.get_unchecked_mut(base + new_g) = lg(*nt + fs);
-                }
-            }
-        }
-    };
-
-    let mut costs = vec![0i64; k_flat];
     let mut word_c_part = vec![[0i64; NPARTS]; nsel];
     let mut word_splits = vec![(0u32, 0u32); nsel];
 
@@ -1019,221 +1461,25 @@ fn group_words(inp: &[u8], w: &mut Words, sel: &[u32], groups: usize, flat: usiz
         }
     };
 
-    let settle = |w: &mut Words,
-                  obs: &[Obs],
-                  first: &[u32],
-                  word_c_part: &[[i64; NPARTS]],
-                  word_splits: &[(u32, u32)],
-                  n_cnt: &mut [u32],
-                  ln_cnt: &mut [u32],
-                  t_cnt: &mut [u64],
-                  lt_cnt: &mut [i64],
-                  costs: &mut [i64],
-                  stride: usize,
-                  pairs: bool| {
-        let shift = stride.trailing_zeros();
-        n_cnt[..nf * stride].fill(0);
-        ln_cnt[..nf * stride].fill(0);
-        t_cnt[..NPARTS * stride].fill(0);
-        for (s, &fs) in fsize.iter().enumerate() {
-            let v = lg(fs);
-            let base = s * stride;
-            lt_cnt[base..base + stride].fill(v);
-        }
-        for (r, &k) in sel.iter().enumerate() {
-            let grp = w.e[k as usize].grp as usize;
-            let wobs = &obs[first[r] as usize..first[r + 1] as usize];
-            move_word(wobs, grp, true, shift, n_cnt, ln_cnt, t_cnt, lt_cnt);
-        }
-        if pairs {
-            // Each word can only move between `cur` and `cur ^ 1`, so pairs `(2p, 2p + 1)` are
-            // completely decoupled. If no word in pair `p` moved during a round, pair `p`'s
-            // columns and assignments are unchanged and it can be skipped in all later rounds.
-            // `k_flat` is clamped to `<= 1024`, so `n_pairs = stride / 2 <= 512` (at most 8 u64
-            // words; `GFLAT = 256` touches only `[u64; 2]`).
-            const MAX_PAIR_WORDS: usize = 8;
-            let n_pairs = stride >> 1;
-            assert!(n_pairs <= MAX_PAIR_WORDS * 64);
-            let active_words = n_pairs.div_ceil(64);
-            let mut active = [u64::MAX; MAX_PAIR_WORDS];
-            for _round in 0..ROUNDS {
-                let mut next_active = [0u64; MAX_PAIR_WORDS];
-                let mut any_moved = false;
-                for (r, &k) in sel.iter().enumerate() {
-                    let ku = k as usize;
-                    let cur = w.e[ku].grp as usize;
-                    let pair = cur >> 1;
-                    // SAFETY: `cur < stride`, so `pair < n_pairs <= MAX_PAIR_WORDS * 64`.
-                    if (unsafe { *active.get_unchecked(pair >> 6) } & (1u64 << (pair & 63))) == 0 {
-                        continue;
-                    }
-                    let c_part = word_c_part[r];
-                    let cp0 = c_part[0];
-                    let cp1 = c_part[1];
-                    let cp2 = c_part[2];
-                    let o0 = first[r] as usize;
-                    let o1 = first[r + 1] as usize;
-                    let wobs = &obs[o0..o1];
-                    // `other = cur ^ 1` is the partner in `(cur & !1, (cur & !1) + 1)`; tie keeps `cur`.
-                    let other = cur ^ 1;
-                    // SAFETY: `cur, other < stride <= k_flat`, so `s * stride + {cur, other} < t_cnt.len()`.
-                    let lt_cur0 = unsafe { lg(*t_cnt.get_unchecked(cur) - cp0 as u64 + fsize[0]) };
-                    let lt_cur1 = unsafe { lg(*t_cnt.get_unchecked(stride + cur) - cp1 as u64 + fsize[1]) };
-                    let lt_cur2 = unsafe { lg(*t_cnt.get_unchecked(2 * stride + cur) - cp2 as u64 + fsize[2]) };
-                    let mut cost_cur = cp0 * lt_cur0 + cp1 * lt_cur1 + cp2 * lt_cur2;
-                    let mut cost_other = unsafe {
-                        cp0 * *lt_cnt.get_unchecked(other)
-                            + cp1 * *lt_cnt.get_unchecked(stride + other)
-                            + cp2 * *lt_cnt.get_unchecked(2 * stride + other)
-                    };
-                    // SAFETY: `cur < stride <= k_flat`, so `n_col[0..nf]` is inside `n_cnt`.
-                    let n_col = unsafe { n_cnt.as_ptr().add(cur * nf) };
-                    for o in wobs {
-                        // SAFETY: `o.ft < nf`, `other < stride <= k_flat`.
-                        unsafe {
-                            let ft = o.ft as usize;
-                            let ci = o.c as i64;
-                            let n_rem = *n_col.add(ft) - o.c;
-                            cost_cur -= ci * (lg_plus1(n_rem) as i64);
-                            cost_other -= ci * (*ln_cnt.get_unchecked((ft << shift) + other) as i64);
-                        }
-                    }
-                    if cost_other < cost_cur {
-                        move_word_swap(wobs, cur, other, &c_part, shift, n_cnt, ln_cnt, t_cnt, lt_cnt);
-                        w.e[ku].grp = other as u16;
-                        // SAFETY: `pair >> 6 < MAX_PAIR_WORDS`.
-                        unsafe {
-                            *next_active.get_unchecked_mut(pair >> 6) |= 1u64 << (pair & 63);
-                        }
-                        any_moved = true;
-                    }
-                }
-                if !any_moved {
-                    break;
-                }
-                active[..active_words].copy_from_slice(&next_active[..active_words]);
-            }
-        } else {
-            for _round in 0..ROUNDS {
-                let mut moved = 0usize;
-                for (r, &k) in sel.iter().enumerate() {
-                    let ku = k as usize;
-                    let cur = w.e[ku].grp as usize;
-                    let c_part = word_c_part[r];
-                    let cp0 = c_part[0];
-                    let cp1 = c_part[1];
-                    let cp2 = c_part[2];
-                    let o0 = first[r] as usize;
-                    let o1 = first[r + 1] as usize;
-                    let wobs = &obs[o0..o1];
-                    // Evaluate column `cur` in its removed state on the fly (every feature `o.ft` in
-                    // `wobs` is unique), and leave other columns untouched. Only mutate the tables
-                    // when `best != cur`.
-                    // SAFETY: `cur < stride <= k_flat`, so `s * stride + cur < t_cnt.len()` for `s in 0..3`.
-                    let lt_cur0 = unsafe { lg(*t_cnt.get_unchecked(cur) - cp0 as u64 + fsize[0]) };
-                    let lt_cur1 = unsafe { lg(*t_cnt.get_unchecked(stride + cur) - cp1 as u64 + fsize[1]) };
-                    let lt_cur2 = unsafe { lg(*t_cnt.get_unchecked(2 * stride + cur) - cp2 as u64 + fsize[2]) };
-                    let mut cost_cur = cp0 * lt_cur0 + cp1 * lt_cur1 + cp2 * lt_cur2;
-
-                    // SAFETY: `cur < k_flat`, so `n_col[0..nf]` is inside `n_cnt`.
-                    let n_col = unsafe { n_cnt.as_ptr().add(cur * nf) };
-                    for o in wobs {
-                        // SAFETY: `o.ft < nf`, so `n_col.add(o.ft)` is inside `n_cnt`.
-                        unsafe {
-                            let n_rem = *n_col.add(o.ft as usize) - o.c;
-                            cost_cur -= (o.c as i64) * (lg_plus1(n_rem) as i64);
-                        }
-                    }
-                    let best = {
-                        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-                        {
-                            let (c1_len, sm_len) = word_splits[r];
-                            eval_flat_avx2(
-                                wobs,
-                                c1_len as usize,
-                                sm_len as usize,
-                                c_part,
-                                lt_cnt,
-                                ln_cnt,
-                                costs,
-                                k_flat,
-                                k_shift,
-                                cur,
-                                cost_cur,
-                            )
-                        }
-                        #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
-                        {
-                            let _ = word_splits;
-                            // SAFETY: `lt_cnt.len() == 3 * k_flat`, `costs.len() == k_flat`, `o.ft < nf`.
-                            unsafe {
-                                let lt0 = lt_cnt.as_ptr();
-                                let lt1 = lt0.add(k_flat);
-                                let lt2 = lt1.add(k_flat);
-                                let dst = costs.as_mut_ptr();
-                                for g in 0..k_flat {
-                                    *dst.add(g) = cp0 * *lt0.add(g) + cp1 * *lt1.add(g) + cp2 * *lt2.add(g);
-                                }
-                                let lnp = ln_cnt.as_ptr();
-                                for o in wobs {
-                                    let row = lnp.add((o.ft as usize) << k_shift);
-                                    let ci = o.c as i64;
-                                    for g in 0..k_flat {
-                                        *dst.add(g) -= ci * (*row.add(g) as i64);
-                                    }
-                                }
-                            }
-                            costs[cur] = cost_cur;
-                            let mut best = cur;
-                            let mut bestcost = cost_cur;
-                            for (g, &cost) in costs.iter().enumerate() {
-                                if cost < bestcost {
-                                    best = g;
-                                    bestcost = cost;
-                                }
-                            }
-                            best
-                        }
-                    };
-                    if best != cur {
-                        move_word_swap(wobs, cur, best, &c_part, shift, n_cnt, ln_cnt, t_cnt, lt_cnt);
-                        w.e[ku].grp = best as u16;
-                        moved += 1;
-                    }
-                }
-                if moved == 0 {
-                    break;
-                }
-            }
-        }
-    };
-
     build_c_part(&mut obs, &first, &mut word_c_part, &mut word_splits);
-    let mut half = vec![0u32; k_flat];
-    for &k in sel {
-        w.e[k as usize].grp = 0;
-    }
-    let mut g = 1usize;
-    while g < k_flat {
-        for &k in sel {
-            let x = &mut w.e[k as usize].grp;
-            let hv = half[*x as usize];
-            half[*x as usize] = hv + 1;
-            *x = (2 * (*x as u32) + (hv & 1)) as u16;
-        }
-        half.fill(0);
-        settle(w, &obs, &first, &word_c_part, &word_splits, &mut n_cnt, &mut ln_cnt, &mut t_cnt, &mut lt_cnt, &mut costs, g * 2, true);
-        g *= 2;
-    }
-    settle(w, &obs, &first, &word_c_part, &word_splits, &mut n_cnt, &mut ln_cnt, &mut t_cnt, &mut lt_cnt, &mut costs, k_flat, false);
+
+    // Halves the words into `k_flat` groups, then lets every word pick any group.
+    let words = WordObs {
+        obs: &obs,
+        first: &first,
+        c_part: &word_c_part,
+        splits: &word_splits,
+        nf,
+        fsize,
+    };
+    let mut byg: Vec<u32> = (0..nsel as u32).collect();
+    let mut grp = split_ranges(&words, &mut byg, vec![(0, nsel, 0)], k_flat.trailing_zeros());
+    let mut tables = FlatTables::new(nf, k_flat);
+    settle_flat(&words, &mut tables, &mut grp);
 
     // Phase 2 collect: reuse static observations from Phase 1 (dropping only `256 + R` and
     // `fa + FB + 256 + R`) and expand recorded `adj` edges into per-group counts per word.
     {
-        let mut grp_by_rank = vec![0u16; nsel];
-        for (r, &k) in sel.iter().enumerate() {
-            grp_by_rank[r] = w.e[k as usize].grp;
-        }
         let mut dl_off = vec![0u32; nsel + 1];
         let mut dr_off = vec![0u32; nsel + 1];
         for &(pr, kr) in &adj {
@@ -1258,12 +1504,12 @@ fn group_words(inp: &[u8], w: &mut Words, sel: &[u32], groups: usize, flat: usiz
             if pru >= R {
                 let pos = dl_cur[kru] as usize;
                 dl_cur[kru] = (pos + 1) as u32;
-                dl_grp[pos] = grp_by_rank[pru];
+                dl_grp[pos] = grp[pru];
             }
             if kru >= R {
                 let pos = dr_cur[pru] as usize;
                 dr_cur[pru] = (pos + 1) as u32;
-                dr_grp[pos] = grp_by_rank[kru];
+                dr_grp[pos] = grp[kru];
             }
         }
         drop(adj);
@@ -1314,136 +1560,29 @@ fn group_words(inp: &[u8], w: &mut Words, sel: &[u32], groups: usize, flat: usiz
         first = first2;
     }
     build_c_part(&mut obs, &first, &mut word_c_part, &mut word_splits);
-    settle(w, &obs, &first, &word_c_part, &word_splits, &mut n_cnt, &mut ln_cnt, &mut t_cnt, &mut lt_cnt, &mut costs, k_flat, false);
+    let words = WordObs {
+        obs: &obs,
+        first: &first,
+        c_part: &word_c_part,
+        splits: &word_splits,
+        nf,
+        fsize,
+    };
+    settle_flat(&words, &mut tables, &mut grp);
+    drop(tables);
 
-    let mut depth = 0u32;
-    while (k_flat << depth) < kall {
-        depth += 1;
-    }
-    if depth == 0 {
-        return;
-    }
-    let mut byg: Vec<u32> = (0..nsel as u32).collect();
-    byg.sort_by_key(|&r| w.e[sel[r as usize] as usize].grp);
+    // Halves each group again until there are `kall` of them.
+    let depth = (kall / k_flat).trailing_zeros();
+    byg.sort_unstable_by_key(|&r| (grp[r as usize], r));
     let mut todo: Vec<(usize, usize, u32)> = Vec::new();
     let mut lo = 0usize;
-    while lo < byg.len() {
-        let mut hi = lo + 1;
-        let g0 = w.e[sel[byg[lo] as usize] as usize].grp;
-        while hi < byg.len() && w.e[sel[byg[hi] as usize] as usize].grp == g0 {
-            hi += 1;
-        }
-        todo.push((lo, hi, 0));
-        lo = hi;
+    for same in byg.chunk_by(|&a, &b| grp[a as usize] == grp[b as usize]) {
+        todo.push((lo, lo + same.len(), 0));
+        lo += same.len();
     }
-    let mut path = vec![0u16; nsel];
-    let mut side = vec![0u8; nsel];
-    // Binary splits only ever use 2 columns (stride = 2, shift = 1), keeping `n_cnt`/`ln_cnt`
-    // working set in L1/L2 cache (~24 KB instead of `nf * k_flat * 4`).
-    n_cnt[..nf * 2].fill(0);
-    ln_cnt[..nf * 2].fill(0);
-    let mut left: Vec<u32> = Vec::new();
-    let mut right: Vec<u32> = Vec::new();
-    while let Some((rlo, rhi, rlevel)) = todo.pop() {
-        if rlevel == depth {
-            continue;
-        }
-        if rhi - rlo < 2 {
-            for &r in &byg[rlo..rhi] {
-                path[r as usize] <<= depth - rlevel;
-            }
-            continue;
-        }
-        for (s, &fs) in fsize.iter().enumerate() {
-            let base = s * 2;
-            let v = lg(fs);
-            t_cnt[base] = 0;
-            t_cnt[base + 1] = 0;
-            lt_cnt[base] = v;
-            lt_cnt[base + 1] = v;
-        }
-        for (i, &r) in byg[rlo..rhi].iter().enumerate() {
-            let r = r as usize;
-            let sd = (i & 1) as u8;
-            side[r] = sd;
-            let wobs = &obs[first[r] as usize..first[r + 1] as usize];
-            move_word(wobs, sd as usize, true, 1, &mut n_cnt, &mut ln_cnt, &mut t_cnt, &mut lt_cnt);
-        }
-        for _round in 0..ROUNDS {
-            let mut moved = 0usize;
-            for &r in &byg[rlo..rhi] {
-                let r = r as usize;
-                let cur = side[r] as usize;
-                let other = cur ^ 1;
-                let c_part = word_c_part[r];
-                let cp0 = c_part[0];
-                let cp1 = c_part[1];
-                let cp2 = c_part[2];
-                let wobs = &obs[first[r] as usize..first[r + 1] as usize];
-                // SAFETY: `cur, other in {0, 1}` and `2 <= k_flat`, so `s * 2 + {cur, other} < t_cnt.len() == lt_cnt.len()`.
-                let mut cost_cur = unsafe {
-                    cp0 * lg(*t_cnt.get_unchecked(cur) - cp0 as u64 + fsize[0])
-                        + cp1 * lg(*t_cnt.get_unchecked(2 + cur) - cp1 as u64 + fsize[1])
-                        + cp2 * lg(*t_cnt.get_unchecked(4 + cur) - cp2 as u64 + fsize[2])
-                };
-                let mut cost_other = unsafe {
-                    cp0 * *lt_cnt.get_unchecked(other)
-                        + cp1 * *lt_cnt.get_unchecked(2 + other)
-                        + cp2 * *lt_cnt.get_unchecked(4 + other)
-                };
-                // SAFETY: `cur in {0, 1}` and `2 <= k_flat`, so `n_col[0..nf]` is inside `n_cnt`.
-                let n_col = unsafe { n_cnt.as_ptr().add(cur * nf) };
-                for o in wobs {
-                    let ft = o.ft as usize;
-                    let ci = o.c as i64;
-                    // SAFETY: `ft < nf`, `other < 2 <= k_flat`, so `(ft << 1) + other < ln_cnt.len()`.
-                    unsafe {
-                        let n_rem = *n_col.add(ft) - o.c;
-                        cost_cur -= ci * (lg_plus1(n_rem) as i64);
-                        cost_other -= ci * (*ln_cnt.get_unchecked((ft << 1) + other) as i64);
-                    }
-                }
-                if cost_other < cost_cur {
-                    move_word_swap(wobs, cur, other, &c_part, 1, &mut n_cnt, &mut ln_cnt, &mut t_cnt, &mut lt_cnt);
-                    side[r] = other as u8;
-                    moved += 1;
-                }
-            }
-            if moved == 0 {
-                break;
-            }
-        }
-        for &r in &byg[rlo..rhi] {
-            let ru = r as usize;
-            for o in &obs[first[ru] as usize..first[ru + 1] as usize] {
-                let ft = o.ft as usize;
-                n_cnt[ft] = 0;
-                n_cnt[nf + ft] = 0;
-                let base = ft << 1;
-                ln_cnt[base] = 0;
-                ln_cnt[base + 1] = 0;
-            }
-            path[ru] = 2 * path[ru] + side[ru] as u16;
-        }
-        // stable partition byg[rlo..rhi] by side[r] == 0
-        left.clear();
-        right.clear();
-        for &r in &byg[rlo..rhi] {
-            if side[r as usize] == 0 {
-                left.push(r);
-            } else {
-                right.push(r);
-            }
-        }
-        let mid = rlo + left.len();
-        byg[rlo..mid].copy_from_slice(&left);
-        byg[mid..rhi].copy_from_slice(&right);
-        todo.push((mid, rhi, rlevel + 1));
-        todo.push((rlo, mid, rlevel + 1));
-    }
+    let path = split_ranges(&words, &mut byg, todo, depth);
     for (r, &k) in sel.iter().enumerate() {
-        let ku = k as usize;
-        w.e[ku].grp = (w.e[ku].grp << depth) | path[r];
+        w.e[k as usize].grp = (grp[r] << depth) | path[r];
     }
 }
 
@@ -1600,25 +1739,37 @@ fn encode_words(inp: &[u8], l: &Layout, out: &mut Vec<u8>) -> bool {
 }
 
 trait WrtSink {
+    /// Most bytes this sink takes in total.
+    fn limit(&self) -> usize;
     fn reserve_hint(&mut self, cap: usize);
     fn written(&self) -> u64;
     fn push(&mut self, b: u8) -> bool;
 }
 
-struct WrtVecSink<'a>(&'a mut Vec<u8>);
+struct WrtVecSink<'a> {
+    out: &'a mut Vec<u8>,
+    max: usize,
+}
 
 impl WrtSink for WrtVecSink<'_> {
     #[inline(always)]
+    fn limit(&self) -> usize {
+        self.max
+    }
+    #[inline(always)]
     fn reserve_hint(&mut self, cap: usize) {
-        self.0.reserve(cap);
+        self.out.reserve(cap);
     }
     #[inline(always)]
     fn written(&self) -> u64 {
-        self.0.len() as u64
+        self.out.len() as u64
     }
     #[inline(always)]
     fn push(&mut self, b: u8) -> bool {
-        self.0.push(b);
+        if self.out.len() >= self.max {
+            return false;
+        }
+        self.out.push(b);
         true
     }
 }
@@ -1629,6 +1780,10 @@ struct WrtVerifySink<'a> {
 }
 
 impl WrtSink for WrtVerifySink<'_> {
+    #[inline(always)]
+    fn limit(&self) -> usize {
+        self.expected.len()
+    }
     #[inline(always)]
     fn reserve_hint(&mut self, _cap: usize) {}
     #[inline(always)]
@@ -1775,6 +1930,9 @@ fn wrt_decode_sink<S: WrtSink>(inp: &[u8], out: &mut S) -> bool {
         return false;
     };
     let orig = u64::from_le_bytes(orig_bytes);
+    if orig > out.limit() as u64 {
+        return false;
+    }
 
     let mut dict: [Vec<(u32, u32)>; 3] = [Vec::new(), Vec::new(), Vec::new()];
     let mut dcase: [Vec<u8>; 3] = [Vec::new(), Vec::new(), Vec::new()];
@@ -1897,8 +2055,13 @@ fn wrt_decode_sink<S: WrtSink>(inp: &[u8], out: &mut S) -> bool {
 }
 
 pub fn wrt_decode(inp: &[u8], out: &mut Vec<u8>) -> bool {
+    wrt_decode_bounded(inp, out, usize::MAX)
+}
+
+/// [`wrt_decode`] for at most `max_out` bytes: a stream that announces more is refused.
+pub fn wrt_decode_bounded(inp: &[u8], out: &mut Vec<u8>, max_out: usize) -> bool {
     out.clear();
-    let mut sink = WrtVecSink(out);
+    let mut sink = WrtVecSink { out, max: max_out };
     wrt_decode_sink(inp, &mut sink)
 }
 
@@ -2461,51 +2624,271 @@ mod tests {
         assert_matches_oracle("mixed_case_non_ascii", &buf);
     }
 
+    /// The words of `inp` that occur at least `min_cnt` times, most frequent first, set up the way
+    /// `encode_words` hands them to `group_words`.
+    fn words_of(inp: &[u8], min_cnt: u32) -> (Words, Vec<u32>) {
+        let mut w = Words::new();
+        let mut i = 0usize;
+        while i < inp.len() {
+            if !is_letter(inp[i]) {
+                i += 1;
+                continue;
+            }
+            let mut j = i + 1;
+            while j < inp.len() && is_letter(inp[j]) {
+                j += 1;
+            }
+            if codable(inp, i, j) {
+                let p = &inp[i..j];
+                let (fm, h) = form_and_hash(p);
+                if fm >= 0 {
+                    let id = w.find_or_add(p, h) as usize;
+                    w.e[id].cnt += 1;
+                }
+            }
+            i = j;
+        }
+        let mut sel: Vec<u32> =
+            (0..w.e.len() as u32).filter(|&k| w.e[k as usize].cnt >= min_cnt).collect();
+        for &k in &sel {
+            w.e[k as usize].cls = 0;
+        }
+        sel.sort_unstable_by(|&a, &b| w.e[b as usize].cnt.cmp(&w.e[a as usize].cnt).then(a.cmp(&b)));
+        w.rebuild_for_selected(&sel);
+        (w, sel)
+    }
+
+    /// Checks `group_words` against the oracle and returns the number of words grouped.
+    fn assert_same_groups(label: &str, inp: &[u8], min_cnt: u32, groups: usize, flat: usize) -> usize {
+        let (mut w_opt, sel) = words_of(inp, min_cnt);
+        let (mut w_ref, sel_ref) = words_of(inp, min_cnt);
+        assert_eq!(sel, sel_ref);
+        group_words(inp, &mut w_opt, &sel, groups, flat);
+        group_words_oracle(inp, &mut w_ref, &sel, groups, flat);
+        let of = |w: &Words| -> Vec<u16> { sel.iter().map(|&k| w.e[k as usize].grp).collect() };
+        assert_eq!(of(&w_opt), of(&w_ref), "{label}: groups={groups} flat={flat} mismatch");
+        sel.len()
+    }
+
+    /// Letters-only name of word `i`.
+    fn name(i: usize) -> [u8; 4] {
+        [b'a' + (i / 676 % 26) as u8, b'a' + (i / 26 % 26) as u8, b'a' + (i % 26) as u8, b'x']
+    }
+
+    /// `n` words drawn by `pick` from a 64-bit LCG, with a few kinds of separators.
+    fn drawn_words(n: usize, seed: u64, pick: impl Fn(u64) -> usize) -> Vec<u8> {
+        let mut x = seed;
+        let mut buf = Vec::new();
+        for _ in 0..n {
+            x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            let r = x >> 33;
+            buf.extend_from_slice(&name(pick(r)));
+            buf.extend_from_slice(match (x >> 27) & 31 {
+                0 => b". ",
+                1 => b", ",
+                2 => b"\n",
+                3 => b" 7 ",
+                _ => b" ",
+            });
+        }
+        buf
+    }
+
+    /// `settle_flat` without any pruning: every visit compares every group.
+    fn settle_flat_plain(s: &WordObs, grp: &mut [u16], k_flat: usize) {
+        let mut n = vec![vec![0u32; s.nf]; k_flat];
+        let mut t = vec![[0u64; NPARTS]; k_flat];
+        for (r, &g) in grp.iter().enumerate() {
+            for o in s.of(r) {
+                n[g as usize][o.ft as usize] += o.c;
+                t[g as usize][o.p as usize] += o.c as u64;
+            }
+        }
+        for _ in 0..ROUNDS {
+            let mut moved = false;
+            for (r, own) in grp.iter_mut().enumerate() {
+                let cur = *own as usize;
+                for o in s.of(r) {
+                    n[cur][o.ft as usize] -= o.c;
+                    t[cur][o.p as usize] -= o.c as u64;
+                }
+                let cost = |g: usize| -> i64 {
+                    let part: i64 = (0..NPARTS).map(|p| s.c_part[r][p] * lg(t[g][p] + s.fsize[p])).sum();
+                    let feat: i64 =
+                        s.of(r).iter().map(|o| o.c as i64 * lg(n[g][o.ft as usize] as u64 + 1)).sum();
+                    part - feat
+                };
+                let (mut best, mut best_cost) = (cur, cost(cur));
+                for g in 0..k_flat {
+                    let c = cost(g);
+                    if c < best_cost {
+                        (best, best_cost) = (g, c);
+                    }
+                }
+                for o in s.of(r) {
+                    n[best][o.ft as usize] += o.c;
+                    t[best][o.p as usize] += o.c as u64;
+                }
+                moved |= best != cur;
+                *own = best as u16;
+            }
+            if !moved {
+                break;
+            }
+        }
+    }
+
     #[test]
-    fn differential_group_words_wide_flat_over_128_pairs() {
-        // Exercises `flat = 512` (256 pairs -> 4 u64 mask words, > `[u64; 2]`) and small `flat = 2`.
-        let text = crate::wrt::test_data::english(24_000);
-        for &(groups, flat) in &[(4, 2), (16, 4), (512, 512)] {
-            let build = |inp: &[u8]| -> (Words, Vec<u32>) {
-                let mut w = Words::new();
-                let mut i = 0usize;
-                while i < inp.len() {
-                    if !is_letter(inp[i]) {
-                        i += 1;
-                        continue;
-                    }
-                    let mut j = i + 1;
-                    while j < inp.len() && is_letter(inp[j]) {
-                        j += 1;
-                    }
-                    if codable(inp, i, j) {
-                        let p = &inp[i..j];
-                        let (fm, h) = form_and_hash(p);
-                        if fm >= 0 {
-                            let id = w.find_or_add(p, h) as usize;
-                            w.e[id].cnt += 1;
+    fn settle_flat_matches_plain_settling() {
+        // Words made of a few topics plus noise, from random groups. Some words are copies of the
+        // one before (ties), some have counts that need 64-bit sums. The many small cases put
+        // every word on a slot refresh and leave empty groups; the wide ones change more groups
+        // in a round than there are `HOT` slots.
+        const CASES: usize = 1600;
+        let mut x = 0x5EED_u64;
+        let mut rnd = move |n: usize| -> usize {
+            x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            ((x >> 33) % n as u64) as usize
+        };
+        for case in 0..CASES {
+            let small = case % 64 != 0;
+            let k_flat = if small { 2 << rnd(5) } else { 128 << rnd(2) };
+            let nsel = if small { 2 + rnd(40) } else { 800 + rnd(800) };
+            let max_len = 1 + rnd(14);
+            let fa = 10 + rnd(200);
+            let nf = 2 * fa + 3;
+            let topics = 2 + rnd(k_flat.min(40));
+            let mut obs: Vec<Obs> = Vec::new();
+            let mut first = vec![0u32];
+            let mut c_part: Vec<[i64; NPARTS]> = Vec::new();
+            let mut splits: Vec<(u32, u32)> = Vec::new();
+            for r in 0..nsel {
+                let mut own: Vec<Obs> = Vec::new();
+                if r > 0 && rnd(6) == 0 {
+                    own.extend_from_slice(&obs[first[r - 1] as usize..]);
+                } else {
+                    let topic = rnd(topics);
+                    for _ in 0..1 + rnd(max_len) {
+                        let ft = if rnd(4) == 0 { rnd(nf) } else { (topic * 17 + rnd(9)) % nf };
+                        let c = match rnd(60) {
+                            0 => 2100 + rnd(40_000),
+                            1..=15 => 2 + rnd(9),
+                            _ => 1,
+                        } as u32;
+                        let p = if ft < fa { 0 } else { 1 + u8::from(ft >= fa + 3) };
+                        if own.iter().all(|o| o.ft as usize != ft) {
+                            own.push(Obs { c, ft: ft as u16, p });
                         }
                     }
-                    i = j;
+                    // Counts of 1, then up to `MAX_C32`, then larger: the order of `build_c_part`.
+                    own.sort_by_key(|o| u8::from(o.c > 1) + u8::from(o.c > MAX_C32));
                 }
-                let mut sel: Vec<u32> = (0..w.e.len() as u32)
-                    .filter(|&k| w.e[k as usize].cnt >= 6)
-                    .collect();
-                for &k in &sel {
-                    w.e[k as usize].cls = 0;
+                let mut cp = [0i64; NPARTS];
+                for o in &own {
+                    cp[o.p as usize] += o.c as i64;
                 }
-                sel.sort_unstable_by(|&a, &b| w.e[b as usize].cnt.cmp(&w.e[a as usize].cnt).then(a.cmp(&b)));
-                w.rebuild_for_selected(&sel);
-                (w, sel)
+                c_part.push(cp);
+                splits.push((
+                    own.iter().filter(|o| o.c == 1).count() as u32,
+                    own.iter().filter(|o| o.c <= MAX_C32).count() as u32,
+                ));
+                obs.extend(own);
+                first.push(obs.len() as u32);
+            }
+            let s = WordObs {
+                obs: &obs,
+                first: &first,
+                c_part: &c_part,
+                splits: &splits,
+                nf,
+                fsize: [fa as u64, 3, fa as u64],
             };
-            let (mut w_opt, sel_opt) = build(&text);
-            let (mut w_ref, sel_ref) = build(&text);
-            assert_eq!(sel_opt, sel_ref);
-            group_words(&text, &mut w_opt, &sel_opt, groups, flat);
-            group_words_oracle(&text, &mut w_ref, &sel_ref, groups, flat);
-            let grps_opt: Vec<u16> = sel_opt.iter().map(|&k| w_opt.e[k as usize].grp).collect();
-            let grps_ref: Vec<u16> = sel_ref.iter().map(|&k| w_ref.e[k as usize].grp).collect();
-            assert_eq!(grps_opt, grps_ref, "groups={groups} flat={flat} mismatch");
+            let mut opt: Vec<u16> = (0..nsel).map(|_| rnd(k_flat) as u16).collect();
+            let mut plain = opt.clone();
+            settle_flat(&s, &mut FlatTables::new(nf, k_flat), &mut opt);
+            settle_flat_plain(&s, &mut plain, k_flat);
+            assert_eq!(opt, plain, "case {case}: k_flat={k_flat} nsel={nsel} nf={nf}");
+        }
+    }
+
+    #[test]
+    fn differential_group_words_few_words() {
+        for n in 1..=9usize {
+            let buf: Vec<u8> = (0..n * 12)
+                .flat_map(|i| [&name((i * 5 + i / n) % n)[..], b" "].concat())
+                .collect();
+            for (groups, flat) in [(2, 2), (8, 4), (4096, 256)] {
+                assert_eq!(assert_same_groups("few", &buf, 1, groups, flat), n);
+            }
+        }
+    }
+
+    #[test]
+    fn differential_group_words_wide_flat_over_128_pairs() {
+        // `flat` from 2 groups to 512, that is up to 256 pairs and more groups than `HOT` slots.
+        let text = crate::wrt::test_data::english(24_000);
+        for (groups, flat) in [(4, 2), (16, 4), (256, 256), (512, 512), (4096, 256)] {
+            assert!(assert_same_groups("wide", &text, 6, groups, flat) > 100);
+        }
+    }
+
+    #[test]
+    fn differential_group_words_more_moves_than_hot_slots() {
+        // Uniform draws leave no structure to settle on: hundreds of groups change in a round, so
+        // the compact copy overflows and comes back later.
+        let buf = drawn_words(14_000, 7, |r| r as usize % 1100);
+        assert!(assert_same_groups("uniform", &buf, 3, 4096, 256) > 1000);
+        assert!(assert_same_groups("uniform", &buf, 3, 1024, 1024) > 1000);
+    }
+
+    #[test]
+    fn differential_group_words_skewed_counts() {
+        // A few words take most of the text: their counts exceed `MAX_C32`, on single features too.
+        let buf = drawn_words(30_000, 99, |r| {
+            let u = (r % 4096) as usize;
+            if u < 2600 { u % 3 } else { 3 + u * u / 4096 % 400 }
+        });
+        let (w, sel) = words_of(&buf, 6);
+        assert!(w.e[sel[0] as usize].cnt > 2 * MAX_C32);
+        for (groups, flat) in [(4096, 256), (64, 16)] {
+            assert_same_groups("skewed", &buf, 6, groups, flat);
+        }
+    }
+
+    #[test]
+    fn differential_group_words_ties() {
+        // Every word has the same count and the same neighbours as many others, so most
+        // comparisons tie: the own group has to win, then the lowest group.
+        let mut buf = Vec::new();
+        for rep in 0..7usize {
+            for i in 0..600usize {
+                buf.extend_from_slice(&name(i));
+                buf.extend_from_slice(if (i + rep).is_multiple_of(2) { b" of " } else { b", " });
+            }
+            buf.push(b'\n');
+        }
+        for (groups, flat) in [(4096, 256), (512, 512), (32, 8)] {
+            assert!(assert_same_groups("ties", &buf, 6, groups, flat) >= 600);
+        }
+    }
+
+    #[test]
+    fn differential_enwik8_slices() {
+        // Opt-in, like the other corpus tests. The oracle is slow: short slices only.
+        let Some(dir) = std::env::var_os("UZ_CORPUS_DIR") else {
+            return;
+        };
+        let path = std::path::Path::new(&dir).join("enwik8-10M");
+        if !path.exists() {
+            return;
+        }
+        let data = std::fs::read(&path).expect("read enwik8-10M");
+        for at in [0usize, 4_000_000, 9_000_000] {
+            let Some(slice) = data.get(at..at + 400_000) else {
+                continue;
+            };
+            assert_matches_oracle("enwik8 slice", slice);
+            assert!(assert_same_groups("enwik8 slice", slice, 6, 4096, 256) > 500);
         }
     }
 }

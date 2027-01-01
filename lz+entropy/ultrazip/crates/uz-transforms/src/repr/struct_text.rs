@@ -1,5 +1,6 @@
 //! Generic 100% lossless Structural Text Shredder (CSV/TSV, JSONL, Structured Logs, KV) (`struct_text.h`).
 
+use super::bounded::decode_to;
 use super::reorder::{MatchSink, Sink};
 use super::{find_byte, FastBuildHasher, FastMap};
 
@@ -211,6 +212,7 @@ pub enum ColKind {
     IsoTimeDelta = 7,
 }
 
+/// Ported to Rust from Howard Hinnant's civil calendar algorithm (2013, Public Domain).
 fn iso_days_from_civil(mut y: i64, m: u32, d: u32) -> i64 {
     if m <= 2 {
         y -= 1;
@@ -873,13 +875,49 @@ pub struct DecodedCol {
     pub cells: Vec<Slice>,
 }
 
-pub fn decode_column(p: &[u8], pos: &mut usize, nrows: usize, prev_cols: &[DecodedCol]) -> Option<DecodedCol> {
+/// Decodes one column. `room` is what the columns read so far leave of the original size: a cell
+/// is part of the output, so the cells of all the columns together never take more.
+pub fn decode_column(
+    p: &[u8],
+    pos: &mut usize,
+    nrows: usize,
+    prev_cols: &[DecodedCol],
+    room: &mut usize,
+) -> Option<DecodedCol> {
+    // `Slice` holds 32-bit offsets.
+    let dc = decode_cells(p, pos, nrows, prev_cols, (*room).min(u32::MAX as usize))?;
+    *room = room.checked_sub(dc.arena.len())?;
+    Some(dc)
+}
+
+/// Makes room in `arena` for a cell of `len` bytes in each row that is no exception. `None` when
+/// the arena would pass `max` bytes.
+fn reserve_cells(arena: &mut Vec<u8>, is_exc: &[u8], len: usize, max: usize) -> Option<()> {
+    let rows = is_exc.iter().filter(|&&e| e == 0).count();
+    let need = rows.checked_mul(len)?;
+    if need > max.checked_sub(arena.len())? {
+        return None;
+    }
+    arena.try_reserve(need).ok()
+}
+
+fn decode_cells(
+    p: &[u8],
+    pos: &mut usize,
+    nrows: usize,
+    prev_cols: &[DecodedCol],
+    max_arena: usize,
+) -> Option<DecodedCol> {
     let n = p.len();
     if *pos >= n {
         return None;
     }
     let kind = p[*pos];
     *pos += 1;
+    // Every kind takes at least one byte per row, so the tables below follow the stream.
+    if nrows > n - *pos {
+        return None;
+    }
     let mut dc = DecodedCol {
         cells: vec![Slice::default(); nrows],
         ..Default::default()
@@ -897,7 +935,7 @@ pub fn decode_column(p: &[u8], pos: &mut usize, nrows: usize, prev_cols: &[Decod
             let dr = get_uvarint(p, pos)? as usize;
             let sl = get_uvarint(p, pos)? as usize;
             r = r.checked_add(dr)?;
-            if r >= nrows || *pos + sl > n {
+            if r >= nrows || sl > n - *pos {
                 return None;
             }
             is_exc[r] = 1;
@@ -928,7 +966,7 @@ pub fn decode_column(p: &[u8], pos: &mut usize, nrows: usize, prev_cols: &[Decod
             } else {
                 for r in 0..nrows {
                     let sl = get_uvarint(p, pos)? as usize;
-                    if *pos + sl > n {
+                    if sl > n - *pos {
                         return None;
                     }
                     let off = dc.arena.len() as u32;
@@ -949,7 +987,7 @@ pub fn decode_column(p: &[u8], pos: &mut usize, nrows: usize, prev_cols: &[Decod
             let mut dwords = Vec::with_capacity(dsz);
             for _ in 0..dsz {
                 let wl = get_uvarint(p, pos)? as usize;
-                if *pos + wl > n {
+                if wl > n - *pos {
                     return None;
                 }
                 let off = dc.arena.len() as u32;
@@ -979,6 +1017,10 @@ pub fn decode_column(p: &[u8], pos: &mut usize, nrows: usize, prev_cols: &[Decod
             }
             let frac = p[*pos] as usize;
             *pos += 1;
+            // An `i64` holds 18 digits. The buffer of `format_scaled_int` counts on it.
+            if frac > 18 {
+                return None;
+            }
             let mut ref_col = 0usize;
             let mut df = 0usize;
             if kind == 3 {
@@ -1006,7 +1048,7 @@ pub fn decode_column(p: &[u8], pos: &mut usize, nrows: usize, prev_cols: &[Decod
             dc.frac_digits = frac;
             dc.nums = vec![0i64; nrows];
             dc.num_ok = vec![0u8; nrows];
-            dc.arena.reserve(nrows * 8);
+            dc.arena.try_reserve((nrows * 8).min(max_arena)).ok()?;
 
             let mut prev = 0i64;
             let mut last_by_k = [0i64; 256];
@@ -1029,7 +1071,7 @@ pub fn decode_column(p: &[u8], pos: &mut usize, nrows: usize, prev_cols: &[Decod
                     last_by_k[k]
                 } else {
                     let base = if prev_cols[ref_col].num_ok[r] != 0 {
-                        prev_cols[ref_col].nums[r] * mul_ref
+                        prev_cols[ref_col].nums[r].wrapping_mul(mul_ref)
                     } else {
                         prev
                     };
@@ -1040,6 +1082,9 @@ pub fn decode_column(p: &[u8], pos: &mut usize, nrows: usize, prev_cols: &[Decod
                 dc.num_ok[r] = 1;
                 let off = dc.arena.len() as u32;
                 format_scaled_int(v, frac, &mut dc.arena);
+                if dc.arena.len() > max_arena {
+                    return None;
+                }
                 dc.cells[r] = Slice {
                     off,
                     len: dc.arena.len() as u32 - off,
@@ -1065,7 +1110,7 @@ pub fn decode_column(p: &[u8], pos: &mut usize, nrows: usize, prev_cols: &[Decod
             *pos += slen;
             let (is_exc, exc_sl) = read_exceptions(pos, &mut dc.arena)?;
             let mut prev = 0i64;
-            dc.arena.reserve(nrows * (plen + dlen + slen));
+            reserve_cells(&mut dc.arena, &is_exc, plen + dlen + slen, max_arena)?;
             let mut dbuf = [0u8; 20];
             for r in 0..nrows {
                 if is_exc[r] != 0 {
@@ -1106,13 +1151,13 @@ pub fn decode_column(p: &[u8], pos: &mut usize, nrows: usize, prev_cols: &[Decod
             *pos += slen;
             let (is_exc, exc_sl) = read_exceptions(pos, &mut dc.arena)?;
             let mut prev = 0i32;
-            dc.arena.reserve(nrows * (plen + 8 + slen));
+            reserve_cells(&mut dc.arena, &is_exc, plen + 8 + slen, max_arena)?;
             for r in 0..nrows {
                 if is_exc[r] != 0 {
                     dc.cells[r] = exc_sl[r];
                     continue;
                 }
-                let mut v = (prev as i64 + zigzag_dec(get_uvarint(p, pos)?)) as i32 % 86400;
+                let mut v = (prev as i64).wrapping_add(zigzag_dec(get_uvarint(p, pos)?)) as i32 % 86400;
                 if v < 0 {
                     v += 86400;
                 }
@@ -1165,7 +1210,7 @@ pub fn decode_column(p: &[u8], pos: &mut usize, nrows: usize, prev_cols: &[Decod
             }
             let blen = 19 + if flen > 0 { 1 + flen as usize } else { 0 };
             let mut prev = 0i64;
-            dc.arena.reserve(nrows * (plen + blen + slen));
+            reserve_cells(&mut dc.arena, &is_exc, plen + blen + slen, max_arena)?;
             let mut tbuf = [0u8; 28];
             for r in 0..nrows {
                 if is_exc[r] != 0 {
@@ -1227,6 +1272,47 @@ pub fn decode_column(p: &[u8], pos: &mut usize, nrows: usize, prev_cols: &[Decod
         }
         _ => None,
     }
+}
+
+/// Reads the lines stored whole and the bytes after the last line end. Returns, for each of the
+/// `nlines` lines, whether it is stored whole and where, then the tail.
+fn read_irregular<'a>(
+    p: &'a [u8],
+    pos: &mut usize,
+    nlines: usize,
+    nirreg: usize,
+) -> Option<(Vec<bool>, Vec<Slice>, &'a [u8])> {
+    let n = p.len();
+    // Every line takes at least one byte of the stream, so the tables follow it.
+    if nirreg > nlines || nlines > n {
+        return None;
+    }
+    let mut is_irreg = vec![false; nlines];
+    let mut irreg_sl = vec![Slice::default(); nlines];
+    let mut ir = 0usize;
+    for _ in 0..nirreg {
+        let dr = get_uvarint(p, pos)? as usize;
+        let sl = get_uvarint(p, pos)? as usize;
+        ir = ir.checked_add(dr)?;
+        // A line listed twice would leave more regular lines than the columns have rows.
+        if ir >= nlines || is_irreg[ir] || sl > n - *pos {
+            return None;
+        }
+        is_irreg[ir] = true;
+        irreg_sl[ir] = Slice { off: *pos as u32, len: sl as u32 };
+        *pos += sl;
+    }
+    if n - *pos < 4 {
+        return None;
+    }
+    let tail_len = get_u32(&p[*pos..*pos + 4]) as usize;
+    *pos += 4;
+    if tail_len > n - *pos {
+        return None;
+    }
+    let tail = &p[*pos..*pos + tail_len];
+    *pos += tail_len;
+    Some((is_irreg, irreg_sl, tail))
 }
 
 fn split_lines(p: &[u8]) -> (Vec<Slice>, Slice) {
@@ -1385,39 +1471,15 @@ fn decode_csv<O: Sink>(p: &[u8], mut pos: usize, orig_size: u64, out: &mut O) ->
     let nlines = get_u32(&p[pos..pos + 4]) as usize;
     let nirreg = get_u32(&p[pos + 4..pos + 8]) as usize;
     pos += 8;
-    if nirreg > nlines {
+    let Some((is_irreg, irreg_sl, tail_slice)) = read_irregular(p, &mut pos, nlines, nirreg) else {
         return false;
-    }
-
-    let mut is_irreg = vec![false; nlines];
-    let mut irreg_sl = vec![Slice::default(); nlines];
-    let mut ir = 0usize;
-    for _ in 0..nirreg {
-        let dr = match get_uvarint(p, &mut pos) { Some(v) => v as usize, None => return false };
-        let sl = match get_uvarint(p, &mut pos) { Some(v) => v as usize, None => return false };
-        ir = match ir.checked_add(dr) { Some(v) => v, None => return false };
-        if ir >= nlines || pos + sl > n {
-            return false;
-        }
-        is_irreg[ir] = true;
-        irreg_sl[ir] = Slice { off: pos as u32, len: sl as u32 };
-        pos += sl;
-    }
-    if pos + 4 > n {
-        return false;
-    }
-    let tail_len = get_u32(&p[pos..pos + 4]) as usize;
-    pos += 4;
-    if pos + tail_len > n {
-        return false;
-    }
-    let tail_slice = &p[pos..pos + tail_len];
-    pos += tail_len;
+    };
 
     let nrows = nlines - nirreg;
     let mut dcols = Vec::with_capacity(ncols);
+    let mut room = orig_size as usize;
     for _ in 0..ncols {
-        let dc = match decode_column(p, &mut pos, nrows, &dcols) {
+        let dc = match decode_column(p, &mut pos, nrows, &dcols, &mut room) {
             Some(v) => v,
             None => return false,
         };
@@ -1629,39 +1691,19 @@ fn decode_jsonl<O: Sink>(p: &[u8], mut pos: usize, orig_size: u64, out: &mut O) 
     let nlines = get_u32(&p[pos..pos + 4]) as usize;
     let nirreg = get_u32(&p[pos + 4..pos + 8]) as usize;
     pos += 8;
-    if nvals == 0 || nvals > 64 || nirreg > nlines {
+    if nvals == 0 || nvals > 64 {
         return false;
     }
 
-    let mut is_irreg = vec![false; nlines];
-    let mut irreg_sl = vec![Slice::default(); nlines];
-    let mut ir = 0usize;
-    for _ in 0..nirreg {
-        let dr = match get_uvarint(p, &mut pos) { Some(v) => v as usize, None => return false };
-        let sl = match get_uvarint(p, &mut pos) { Some(v) => v as usize, None => return false };
-        ir = match ir.checked_add(dr) { Some(v) => v, None => return false };
-        if ir >= nlines || pos + sl > n {
-            return false;
-        }
-        is_irreg[ir] = true;
-        irreg_sl[ir] = Slice { off: pos as u32, len: sl as u32 };
-        pos += sl;
-    }
-    if pos + 4 > n {
+    let Some((is_irreg, irreg_sl, tail_slice)) = read_irregular(p, &mut pos, nlines, nirreg) else {
         return false;
-    }
-    let tail_len = get_u32(&p[pos..pos + 4]) as usize;
-    pos += 4;
-    if pos + tail_len > n {
-        return false;
-    }
-    let tail_slice = &p[pos..pos + tail_len];
-    pos += tail_len;
+    };
 
     let nrows = nlines - nirreg;
     let mut dcols = Vec::with_capacity(nvals);
+    let mut room = orig_size as usize;
     for _ in 0..nvals {
-        let dc = match decode_column(p, &mut pos, nrows, &dcols) {
+        let dc = match decode_column(p, &mut pos, nrows, &dcols, &mut room) {
             Some(v) => v,
             None => return false,
         };
@@ -1868,39 +1910,15 @@ fn decode_logs<O: Sink>(p: &[u8], mut pos: usize, orig_size: u64, out: &mut O) -
     let nlines = get_u32(&p[pos..pos + 4]) as usize;
     let nirreg = get_u32(&p[pos + 4..pos + 8]) as usize;
     pos += 8;
-    if nirreg > nlines {
+    let Some((is_irreg, irreg_sl, tail_slice)) = read_irregular(p, &mut pos, nlines, nirreg) else {
         return false;
-    }
-
-    let mut is_irreg = vec![false; nlines];
-    let mut irreg_sl = vec![Slice::default(); nlines];
-    let mut ir = 0usize;
-    for _ in 0..nirreg {
-        let dr = match get_uvarint(p, &mut pos) { Some(v) => v as usize, None => return false };
-        let sl = match get_uvarint(p, &mut pos) { Some(v) => v as usize, None => return false };
-        ir = match ir.checked_add(dr) { Some(v) => v, None => return false };
-        if ir >= nlines || pos + sl > n {
-            return false;
-        }
-        is_irreg[ir] = true;
-        irreg_sl[ir] = Slice { off: pos as u32, len: sl as u32 };
-        pos += sl;
-    }
-    if pos + 4 > n {
-        return false;
-    }
-    let tail_len = get_u32(&p[pos..pos + 4]) as usize;
-    pos += 4;
-    if pos + tail_len > n {
-        return false;
-    }
-    let tail_slice = &p[pos..pos + tail_len];
-    pos += tail_len;
+    };
 
     let nrows = nlines - nirreg;
     let mut dcols = Vec::with_capacity(ncols);
+    let mut room = orig_size as usize;
     for _ in 0..ncols {
-        let dc = match decode_column(p, &mut pos, nrows, &dcols) {
+        let dc = match decode_column(p, &mut pos, nrows, &dcols, &mut room) {
             Some(v) => v,
             None => return false,
         };
@@ -2253,34 +2271,13 @@ fn decode_jsonl_kv<O: Sink>(p: &[u8], mut pos: usize, orig_size: u64, out: &mut 
     let nlines = get_u32(&p[pos..pos + 4]) as usize;
     let nirreg = get_u32(&p[pos + 4..pos + 8]) as usize;
     pos += 8;
-    if nkeys == 0 || nkeys > 250 || nirreg > nlines {
+    if nkeys == 0 || nkeys > 250 {
         return false;
     }
 
-    let mut is_irreg = vec![false; nlines];
-    let mut irreg_sl = vec![Slice::default(); nlines];
-    let mut ir = 0usize;
-    for _ in 0..nirreg {
-        let dr = match get_uvarint(p, &mut pos) { Some(v) => v as usize, None => return false };
-        let sl = match get_uvarint(p, &mut pos) { Some(v) => v as usize, None => return false };
-        ir = match ir.checked_add(dr) { Some(v) => v, None => return false };
-        if ir >= nlines || pos + sl > n {
-            return false;
-        }
-        is_irreg[ir] = true;
-        irreg_sl[ir] = Slice { off: pos as u32, len: sl as u32 };
-        pos += sl;
-    }
-    if pos + 4 > n {
+    let Some((is_irreg, irreg_sl, tail_slice)) = read_irregular(p, &mut pos, nlines, nirreg) else {
         return false;
-    }
-    let tail_len = get_u32(&p[pos..pos + 4]) as usize;
-    pos += 4;
-    if pos + tail_len > n {
-        return false;
-    }
-    let tail_slice = &p[pos..pos + tail_len];
-    pos += tail_len;
+    };
 
     let mut qmode = vec![0u8; nkeys];
     let mut keys: Vec<&[u8]> = vec![&[]; nkeys];
@@ -2293,7 +2290,7 @@ fn decode_jsonl_kv<O: Sink>(p: &[u8], mut pos: usize, orig_size: u64, out: &mut 
         qmode[k] = p[pos];
         pos += 1;
         let kl = match get_uvarint(p, &mut pos) { Some(v) => v as usize, None => return false };
-        if pos + kl + 4 > n {
+        if kl > n - pos || n - pos - kl < 4 {
             return false;
         }
         keys[k] = &p[pos..pos + kl];
@@ -2320,9 +2317,10 @@ fn decode_jsonl_kv<O: Sink>(p: &[u8], mut pos: usize, orig_size: u64, out: &mut 
     pos += ks_len;
 
     let mut dcols = Vec::with_capacity(nkeys);
+    let mut room = orig_size as usize;
     for &cnt in counts.iter().take(nkeys) {
         if cnt > 0 {
-            let dc = match decode_column(p, &mut pos, cnt, &[]) {
+            let dc = match decode_column(p, &mut pos, cnt, &[], &mut room) {
                 Some(v) => v,
                 None => return false,
             };
@@ -2555,39 +2553,15 @@ fn decode_log_prefix<O: Sink>(p: &[u8], mut pos: usize, orig_size: u64, out: &mu
     let nlines = get_u32(&p[pos..pos + 4]) as usize;
     let nirreg = get_u32(&p[pos + 4..pos + 8]) as usize;
     pos += 8;
-    if nirreg > nlines {
+    let Some((is_irreg, irreg_sl, tail_slice)) = read_irregular(p, &mut pos, nlines, nirreg) else {
         return false;
-    }
-
-    let mut is_irreg = vec![false; nlines];
-    let mut irreg_sl = vec![Slice::default(); nlines];
-    let mut ir = 0usize;
-    for _ in 0..nirreg {
-        let dr = match get_uvarint(p, &mut pos) { Some(v) => v as usize, None => return false };
-        let sl = match get_uvarint(p, &mut pos) { Some(v) => v as usize, None => return false };
-        ir = match ir.checked_add(dr) { Some(v) => v, None => return false };
-        if ir >= nlines || pos + sl > n {
-            return false;
-        }
-        is_irreg[ir] = true;
-        irreg_sl[ir] = Slice { off: pos as u32, len: sl as u32 };
-        pos += sl;
-    }
-    if pos + 4 > n {
-        return false;
-    }
-    let tail_len = get_u32(&p[pos..pos + 4]) as usize;
-    pos += 4;
-    if pos + tail_len > n {
-        return false;
-    }
-    let tail_slice = &p[pos..pos + tail_len];
-    pos += tail_len;
+    };
 
     let nrows = nlines - nirreg;
     let mut dcols = Vec::with_capacity(ncols);
+    let mut room = orig_size as usize;
     for _ in 0..ncols {
-        let dc = match decode_column(p, &mut pos, nrows, &dcols) {
+        let dc = match decode_column(p, &mut pos, nrows, &dcols, &mut room) {
             Some(v) => v,
             None => return false,
         };
@@ -2856,13 +2830,13 @@ fn decode_kv_lines<O: Sink>(p: &[u8], mut pos: usize, orig_size: u64, out: &mut 
     let mut counts = vec![0usize; nkeys];
     for k in 0..nkeys {
         let pl = match get_uvarint(p, &mut pos) { Some(v) => v as usize, None => return false };
-        if pos + pl > n {
+        if pl > n - pos {
             return false;
         }
         prefs[k] = &p[pos..pos + pl];
         pos += pl;
         let sl = match get_uvarint(p, &mut pos) { Some(v) => v as usize, None => return false };
-        if pos + sl + 4 > n {
+        if sl > n - pos || n - pos - sl < 4 {
             return false;
         }
         suffs[k] = &p[pos..pos + sl];
@@ -2882,9 +2856,10 @@ fn decode_kv_lines<O: Sink>(p: &[u8], mut pos: usize, orig_size: u64, out: &mut 
     pos += skel_len;
 
     let mut dcols = Vec::with_capacity(nkeys);
+    let mut room = orig_size as usize;
     for &cnt in counts.iter().take(nkeys) {
         if cnt > 0 {
-            let dc = match decode_column(p, &mut pos, cnt, &[]) {
+            let dc = match decode_column(p, &mut pos, cnt, &[], &mut room) {
                 Some(v) => v,
                 None => return false,
             };
@@ -2906,7 +2881,7 @@ fn decode_kv_lines<O: Sink>(p: &[u8], mut pos: usize, orig_size: u64, out: &mut 
         sp += 1;
         if code == 0xFF {
             let rl = match get_uvarint(skel, &mut sp) { Some(v) => v as usize, None => return false };
-            if sp + rl > skel_len {
+            if rl > skel_len - sp {
                 return false;
             }
             if rl > 0 {
@@ -3234,6 +3209,9 @@ pub fn decode_into<O: Sink>(p: &[u8], out: &mut O) -> bool {
     }
     let mode = p[2];
     let orig_size = get_u64(&p[3..11]);
+    if orig_size > out.limit() as u64 {
+        return false;
+    }
     match mode {
         1 => decode_csv(p, 11, orig_size, out),
         2 => decode_jsonl(p, 11, orig_size, out),
@@ -3246,8 +3224,12 @@ pub fn decode_into<O: Sink>(p: &[u8], out: &mut O) -> bool {
 }
 
 pub fn decode(p: &[u8], out: &mut Vec<u8>) -> bool {
-    out.clear();
-    decode_into(p, out)
+    decode_bounded(p, out, usize::MAX)
+}
+
+/// [`decode`] for at most `max_out` bytes: a stream that announces more is refused.
+pub fn decode_bounded(p: &[u8], out: &mut Vec<u8>, max_out: usize) -> bool {
+    decode_to(out, max_out, |out| decode_into(p, out))
 }
 
 pub fn decodes_to(p: &[u8], want: &[u8]) -> bool {

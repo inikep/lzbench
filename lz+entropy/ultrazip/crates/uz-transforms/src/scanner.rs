@@ -11,7 +11,7 @@
 //!    blocks), or a PDF partition whose syntax and unpacked streams make at least 1/64 of the
 //!    window (see [`crate::repr::pdf_repr`]). Such windows go on to the tests below.
 //! 2. File signatures: WAV, BMP, PNM, ELF, PE.
-//! 3. `ExecCode`: x86 `E8`/`E9` or ARM64 `BL` density (see [`crate::bcj::detect`]).
+//! 3. `ExecCode`: x86 or ARM64 branches (see [`crate::bcj::sample`]).
 //! 4. `Image2D` / `AudioPcm`: smooth 8-bit or smooth 16-bit little-endian signals.
 //! 5. Text-like data splits into `Markup`, `StructuredTable` (delimited lines) or `Text`.
 //! 6. Binary data with a sharp fixed record period is a `StructuredTable`, else `Generic`.
@@ -35,6 +35,37 @@ const SAMPLE_BYTES: usize = 256 << 10;
 const STRIDE_SAMPLE: usize = 64 << 10;
 const MAX_STRIDE: usize = 64;
 const MIN_ENTROPY_INPUT: usize = 4096;
+/// Shorter inputs hold too few branches to tell code from data.
+const MIN_CODE_INPUT: usize = 16 << 10;
+/// Chunk size for incremental byte-histogram scanning in [`classify`].
+const HIST_EARLY_EXIT_CHUNK: usize = 64 << 10;
+/// Conservative safety margin (in millibits) below [`HIGH_ENTROPY_MILLIBITS`] required before
+/// early-exiting the byte histogram via the continuous water-filling upper bound.
+///
+/// Soundness proof:
+/// - Any completion `x` of the remaining `r = n - scanned` bytes satisfies `x_i >= c_i` and
+///   `sum(x) = n`. Because `u -> u * log2(u)` is strictly convex on `[0, inf)`, exact Shannon
+///   entropy `H_exact(x) = log2(n) - (1/n) * sum_i x_i log2(x_i)` is uniquely maximized over
+///   real completions by water-filling `x*` up to a common level `L`.
+/// - `uz_kernels::fixed_math::log2_f32_det(u as f32)` has absolute error `< 3e-6` bits across
+///   `u in [1, 2^64)` (and `< 1e-6` bits for `L in [1/255, 1)`). Since the weights `x_i / n` are
+///   non-negative and sum to `1`, both `entropy_millibits` and the water-filling evaluation differ
+///   from exact Shannon entropy by at most `2 * 3e-6 = 6e-6` bits (`0.006` millibits) each, for a
+///   combined worst-case discrepancy `< 0.012` millibits.
+/// - Requiring `wf_millibits <= HIGH_ENTROPY_MILLIBITS - 2.0` (`7898.0`, versus the `7900.5`
+///   rounding threshold for `> 7900`) leaves a `2.5` millibit margin (> 200x worst-case error),
+///   making a false early exit mathematically impossible.
+const WATERFILL_MARGIN_MILLIBITS: f64 = 2.0;
+/// Minimum total excess mass above `floor(n / 256)` (as `n / WATERFILL_MIN_EXCESS_DIV`) required
+/// before evaluating the water-filling upper bound.
+///
+/// In the water-filling solution `x*`, the water level satisfies `L <= n / 256`, so the excess
+/// above `n / 256` equals `E = sum_i max(0, c_i - n / 256)`. By convexity of `8 - H(p)` over the
+/// simplex with total variation distance `e = E / n < 1 / 40 = 0.025`, `max(8 - H(p)) < 0.082`
+/// bits (`H(p) > 7.918 > 7.900`). Using `floor(n / 256)` only overestimates `E`, so skipping
+/// water-filling when `excess < n / 40` is strictly conservative and eliminates sorting and
+/// `log2` work on high-entropy windows.
+const WATERFILL_MIN_EXCESS_DIV: u64 = 40;
 const CUT_SEARCH_BACK: usize = 64 << 10;
 /// Head bytes searched for an `endobj` keyword when the input has no `%PDF-` header.
 const PDF_SIGNAL_BYTES: usize = 256 << 10;
@@ -65,7 +96,9 @@ pub struct ScanResult {
     /// the input fits in the window.
     pub recommended_cut: usize,
     pub is_high_entropy: bool,
-    /// Measured entropy of the window in thousandths of a bit per byte (8000 is random).
+    /// Measured entropy of the window (or of the scanned prefix when early-exiting a window
+    /// proven not to exceed [`HIGH_ENTROPY_MILLIBITS`]) in thousandths of a bit per byte
+    /// (8000 is random).
     pub entropy_millibits: u32,
     /// Detected fixed record length for binary tables, when there is a clear one.
     pub record_stride: Option<u16>,
@@ -77,13 +110,23 @@ pub fn scan_segment(input: &[u8]) -> ScanResult {
 }
 
 /// Like [`scan_segment`] with an explicit window size (a window of zero is treated as one byte).
+///
+/// Its two halves can run apart: [`segment_cut`] finds where the next window starts, so cuts are
+/// searched in turn, while [`classify_window`], by far the slower, can run on many windows at once.
 pub fn scan_segment_windowed(input: &[u8], window: usize) -> ScanResult {
-    let window = window.max(1);
-    let win = &input[..input.len().min(window)];
+    let win = &input[..input.len().min(window.max(1))];
+    classify_window(win, segment_cut(input, window))
+}
+
+/// Classifies `win`, the window in which [`segment_cut`] found `cut`.
+///
+/// `win` is the whole window, also past the cut. The segment alone may look like another kind
+/// (one short line before random bytes), and its archive would hold other bytes.
+pub fn classify_window(win: &[u8], cut: usize) -> ScanResult {
     let (kind, entropy_millibits, record_stride) = classify(win);
     ScanResult {
         kind,
-        recommended_cut: recommended_cut(input, window),
+        recommended_cut: cut,
         is_high_entropy: kind == StreamKind::HighEntropyRaw,
         entropy_millibits,
         record_stride,
@@ -155,7 +198,8 @@ pub(crate) fn rfind_subslice(hay: &[u8], needle: &[u8]) -> Option<usize> {
 // Statistics
 // ---------------------------------------------------------------------------------------------
 
-fn histogram(data: &[u8]) -> [u64; 256] {
+/// How often each byte value is in `data`.
+pub fn byte_histogram(data: &[u8]) -> [u64; 256] {
     let mut t = [[0u32; 256]; 4];
     let mut total = [0u64; 256];
     // Flush the 32-bit tables before they could overflow.
@@ -180,6 +224,26 @@ fn histogram(data: &[u8]) -> [u64; 256] {
     total
 }
 
+/// Jensen-Shannon divergence of two byte distributions: how many bits more a byte takes, on average,
+/// when one order-0 model codes as much of both as when each has its own. From 0 for the same
+/// distribution to 1 for no value in common, whatever the lengths. 0 if there are no bytes in one.
+pub fn histogram_divergence(a: &[u64; 256], b: &[u64; 256]) -> f32 {
+    let [total_a, total_b] = [a, b].map(|hist| hist.iter().sum::<u64>() as f32);
+    if total_a == 0.0 || total_b == 0.0 {
+        return 0.0;
+    }
+    let mut bits = 0.0;
+    for (&a, &b) in a.iter().zip(b) {
+        let (a, b) = (a as f32 / total_a, b as f32 / total_b);
+        for share in [a, b] {
+            if share > 0.0 {
+                bits += share * uz_kernels::fixed_math::log2_f32_det(2.0 * share / (a + b));
+            }
+        }
+    }
+    bits / 2.0
+}
+
 fn entropy_millibits(hist: &[u64; 256], total: u64) -> u32 {
     if total == 0 {
         return 0;
@@ -194,6 +258,147 @@ fn entropy_millibits(hist: &[u64; 256], total: u64) -> u32 {
     }
     let bits = (f64::from(uz_kernels::fixed_math::log2_f32_det(n as f32)) - s / n).max(0.0);
     (bits * 1000.0).round() as u32
+}
+
+/// Upper bound (in millibits) on the Shannon entropy of any completion of `hist` (summing to
+/// `scanned`) with `r = total - scanned` remaining bytes, via continuous water-filling.
+///
+/// Uses [`uz_kernels::fixed_math::log2_f32_det`] for cross-platform determinism without `libm`.
+fn waterfill_upper_bound_millibits(hist: &[u64; 256], scanned: u64, total: u64) -> f64 {
+    debug_assert!(scanned < total);
+    let r = total - scanned;
+    let mut a = *hist;
+    a.sort_unstable();
+
+    let mut prefix_sum = a[0];
+    let mut k = 1usize;
+    while k < 256 {
+        // Bucket `k` is submerged iff filling `0..k` up to `a[k]` uses at most `r` bytes:
+        // `k * a[k] - prefix_sum <= r`  <=>  `r + prefix_sum >= k * a[k]`.
+        if u128::from(r) + u128::from(prefix_sum) < u128::from(k as u64) * u128::from(a[k]) {
+            break;
+        }
+        prefix_sum += a[k];
+        k += 1;
+    }
+    if k == 256 {
+        // All 256 symbols can be raised to uniform `total / 256`, achieving 8.000 bits.
+        return 8000.0;
+    }
+
+    let submerged_sum = (r + prefix_sum) as f64;
+    let level = submerged_sum / (k as f64);
+    let mut s = submerged_sum * f64::from(uz_kernels::fixed_math::log2_f32_det(level as f32));
+    for &c in &a[k..] {
+        // Since `r > 0` and the loop only breaks when `k * a[k] > r + prefix_sum > 0`,
+        // every remaining count `c >= a[k] > 0`.
+        let cf = c as f64;
+        s += cf * f64::from(uz_kernels::fixed_math::log2_f32_det(cf as f32));
+    }
+    let n = total as f64;
+    let bits = (f64::from(uz_kernels::fixed_math::log2_f32_det(n as f32)) - s / n).max(0.0);
+    bits * 1000.0
+}
+
+/// Scans `win` for its byte histogram, stopping early once `distinct >= 8` and the water-filling
+/// upper bound proves that no completion of the remaining bytes can exceed
+/// [`HIGH_ENTROPY_MILLIBITS`].
+///
+/// Returns `(entropy_millibits, distinct, is_full_scan)`:
+/// - `is_full_scan == true`: `entropy_millibits` and `distinct` are exact over all of `win`.
+/// - `is_full_scan == false`: early exit; full-window entropy is proven `<= HIGH_ENTROPY_MILLIBITS`,
+///   `distinct >= 8` holds for the full window, and `entropy_millibits` is the prefix entropy.
+fn scan_histogram(win: &[u8]) -> (u32, usize, bool) {
+    let n = win.len();
+    if n < MIN_ENTROPY_INPUT || n <= HIST_EARLY_EXIT_CHUNK {
+        let hist = byte_histogram(win);
+        let entropy = entropy_millibits(&hist, n as u64);
+        let distinct = hist.iter().filter(|&&c| c > 0).count();
+        return (entropy, distinct, true);
+    }
+
+    let n_u64 = n as u64;
+    let uniform_floor = n_u64 / 256;
+    let min_excess = n_u64 / WATERFILL_MIN_EXCESS_DIV;
+    let threshold = f64::from(HIGH_ENTROPY_MILLIBITS) - WATERFILL_MARGIN_MILLIBITS;
+
+    let mut total = [0u64; 256];
+    let mut t = [[0u32; 256]; 4];
+    let mut scanned = 0usize;
+    let mut since_flush = 0usize;
+
+    for chunk in win.chunks(HIST_EARLY_EXIT_CHUNK) {
+        // Flush 32-bit tables before they could overflow (only relevant for > 1 GiB windows).
+        if since_flush + chunk.len() > (1 << 30) {
+            for (i, slot) in total.iter_mut().enumerate() {
+                *slot += u64::from(t[0][i])
+                    + u64::from(t[1][i])
+                    + u64::from(t[2][i])
+                    + u64::from(t[3][i]);
+            }
+            for table in &mut t {
+                table.fill(0);
+            }
+            since_flush = 0;
+        }
+
+        let (quads, rest) = chunk.as_chunks::<4>();
+        for c in quads {
+            t[0][c[0] as usize] += 1;
+            t[1][c[1] as usize] += 1;
+            t[2][c[2] as usize] += 1;
+            t[3][c[3] as usize] += 1;
+        }
+        for &b in rest {
+            t[0][b as usize] += 1;
+        }
+        scanned += chunk.len();
+        since_flush += chunk.len();
+
+        let remaining = n - scanned;
+        if remaining < MIN_ENTROPY_INPUT || (scanned as u64) < min_excess {
+            continue;
+        }
+
+        let mut distinct = 0usize;
+        let mut excess = 0u64;
+        for i in 0..256 {
+            let c = total[i]
+                + u64::from(t[0][i])
+                + u64::from(t[1][i])
+                + u64::from(t[2][i])
+                + u64::from(t[3][i]);
+            distinct += usize::from(c > 0);
+            excess += c.saturating_sub(uniform_floor);
+        }
+        if distinct >= 8 && excess >= min_excess {
+            let mut cur = [0u64; 256];
+            for (i, slot) in cur.iter_mut().enumerate() {
+                *slot = total[i]
+                    + u64::from(t[0][i])
+                    + u64::from(t[1][i])
+                    + u64::from(t[2][i])
+                    + u64::from(t[3][i]);
+            }
+            if waterfill_upper_bound_millibits(&cur, scanned as u64, n_u64) <= threshold {
+                let prefix_entropy = entropy_millibits(&cur, scanned as u64);
+                return (prefix_entropy, distinct, false);
+            }
+        }
+    }
+
+    let mut distinct = 0usize;
+    for (i, slot) in total.iter_mut().enumerate() {
+        let c = *slot
+            + u64::from(t[0][i])
+            + u64::from(t[1][i])
+            + u64::from(t[2][i])
+            + u64::from(t[3][i]);
+        *slot = c;
+        distinct += usize::from(c > 0);
+    }
+    let entropy = entropy_millibits(&total, n_u64);
+    (entropy, distinct, true)
 }
 
 /// Up to `max` bytes taken from the middle of `data`.
@@ -458,11 +663,20 @@ fn magic_kind(d: &[u8]) -> Option<StreamKind> {
     None
 }
 
+/// True for executable code, also where no branch filter helps: the record and image transforms
+/// of the other kinds break its matches.
+fn is_code(win: &[u8]) -> bool {
+    win.len() >= MIN_CODE_INPUT && bcj::sample(win).is_code()
+}
+
 fn classify(win: &[u8]) -> (StreamKind, u32, Option<u16>) {
     let n = win.len();
-    let hist = histogram(win);
-    let entropy = entropy_millibits(&hist, n as u64);
-    if n >= MIN_ENTROPY_INPUT && entropy > HIGH_ENTROPY_MILLIBITS && !has_hidden_structure(win) {
+    let (entropy, distinct, is_full_scan) = scan_histogram(win);
+    if is_full_scan
+        && n >= MIN_ENTROPY_INPUT
+        && entropy > HIGH_ENTROPY_MILLIBITS
+        && !has_hidden_structure(win)
+    {
         return (StreamKind::HighEntropyRaw, entropy, None);
     }
     if n < 16 {
@@ -471,7 +685,7 @@ fn classify(win: &[u8]) -> (StreamKind, u32, Option<u16>) {
     if let Some(kind) = magic_kind(win) {
         return (kind, entropy, None);
     }
-    if bcj::detect(win).is_some() {
+    if is_code(win) {
         return (StreamKind::ExecCode, entropy, None);
     }
     let mid = middle_sample(win, SAMPLE_BYTES);
@@ -483,7 +697,6 @@ fn classify(win: &[u8]) -> (StreamKind, u32, Option<u16>) {
     }
     let head = &win[..n.min(SAMPLE_BYTES)];
     let st = text_stats(head);
-    let distinct = hist.iter().filter(|&&c| c > 0).count();
     if st.control * 100 <= head.len() as u64 && distinct >= 8 {
         let kind = if is_markup(&st, head.len()) {
             StreamKind::Markup
@@ -563,7 +776,10 @@ fn pdf_endobj_cut(input: &[u8], window: usize) -> Option<usize> {
     None
 }
 
-fn recommended_cut(input: &[u8], window: usize) -> usize {
+/// Where to split `input` when it is longer than `window` (zero is treated as one byte): the
+/// `recommended_cut` of [`scan_segment_windowed`], without the classification.
+pub fn segment_cut(input: &[u8], window: usize) -> usize {
+    let window = window.max(1);
     let len = input.len();
     if len <= window {
         return len;
@@ -665,8 +881,23 @@ pub(crate) mod test_data {
 mod tests {
     use super::test_data::*;
     use super::*;
-    use crate::bcj::test_data::{fake_arm64, fake_x86};
+    use crate::bcj::test_data::{fake_arm64, fake_glyphs, fake_x86, unlinked_x86};
     use crate::wrt::test_data::english;
+
+    #[test]
+    fn histogram_divergence_goes_from_same_to_disjoint() {
+        let of = |bytes: &[u8]| byte_histogram(bytes);
+        let abc = of(b"abc");
+        assert_eq!(histogram_divergence(&abc, &abc), 0.0);
+        assert!(histogram_divergence(&abc, &of(&b"abc".repeat(1000))).abs() < 1e-5, "lengths matter");
+        assert!((histogram_divergence(&abc, &of(b"xy")) - 1.0).abs() < 1e-5);
+        // One model gives `a` 3/4 and `b` 1/4: 0.8113 bit a byte, against 0 for the first and 1 for
+        // the second.
+        let half = histogram_divergence(&of(b"aa"), &of(b"ab"));
+        assert!((half - 0.3113).abs() < 1e-4, "{half}");
+        assert_eq!(half, histogram_divergence(&of(b"ab"), &of(b"aa")));
+        assert_eq!(histogram_divergence(&abc, &of(b"")), 0.0);
+    }
 
     #[test]
     fn high_entropy_random_data() {
@@ -711,6 +942,9 @@ mod tests {
     fn x86_and_arm64_streams_are_exec_code() {
         assert_eq!(scan_segment(&fake_x86(65_536)).kind, StreamKind::ExecCode);
         assert_eq!(scan_segment(&fake_arm64(65_536)).kind, StreamKind::ExecCode);
+        assert_eq!(scan_segment(&unlinked_x86(65_536)).kind, StreamKind::ExecCode);
+        assert!(!is_code(&fake_x86(MIN_CODE_INPUT - 1)));
+        assert!(!is_code(&fake_glyphs(65_536)));
         let mut elf = vec![0x7F, b'E', b'L', b'F'];
         elf.extend(std::iter::repeat_n(0u8, 100));
         assert_eq!(scan_segment(&elf).kind, StreamKind::ExecCode);
@@ -784,6 +1018,51 @@ mod tests {
         assert_eq!(scan_segment(&data).recommended_cut, data.len());
         let blob = vec![b'x'; 5000];
         assert_eq!(scan_segment_windowed(&blob, 2000).recommended_cut, 2000);
+    }
+
+    /// A window is classified whole, past its cut too: a short segment cut from noise counts as
+    /// noise, although its own bytes do not show it.
+    #[test]
+    fn a_window_is_classified_whole_wherever_its_cut_is() {
+        let window = 64 << 10;
+        // Random bytes whose only line end is the eleventh byte.
+        let mut input = random_bytes(window + 1, 21);
+        for b in input.iter_mut().filter(|b| **b == b'\n') {
+            *b = 0;
+        }
+        input[10] = b'\n';
+        let cut = segment_cut(&input, window);
+        assert_eq!(cut, 11);
+        let scan = classify_window(&input[..window], cut);
+        assert_eq!(scan, scan_segment_windowed(&input, window));
+        assert_eq!((scan.kind, scan.recommended_cut), (StreamKind::HighEntropyRaw, 11));
+        assert_eq!(classify_window(&input[..cut], cut).kind, StreamKind::Generic);
+    }
+
+    #[test]
+    fn a_scan_is_its_cut_and_its_classification() {
+        let tar = tar_bytes(&[("a.txt", english(3000)), ("b.txt", english(5000))]);
+        let inputs = [
+            Vec::new(),
+            b"tiny".to_vec(),
+            english(20_000),
+            xml_pages(60),
+            csv(800),
+            binary_records(1500),
+            fake_x86(65_536),
+            tar,
+            packed_pdf(8, 4096, true),
+            random_bytes(65_536, 1),
+        ];
+        for (i, input) in inputs.iter().enumerate() {
+            for window in [0, 1, 4096, input.len() / 2, input.len(), input.len() + 1] {
+                let scan = scan_segment_windowed(input, window);
+                let cut = segment_cut(input, window);
+                let win = &input[..input.len().min(window.max(1))];
+                assert_eq!(scan.recommended_cut, cut, "input {i}, window {window}");
+                assert_eq!(scan, classify_window(win, cut), "input {i}, window {window}");
+            }
+        }
     }
 
     fn splitmix64(state: &mut u64) -> u64 {
@@ -1038,6 +1317,210 @@ mod tests {
             assert_eq!(rfind_subslice(&hay, &pat), naive);
             let x = rd64(&[0, 1, 0, 2, 0, 0, 3, 4, 9], 0);
             assert_eq!(zero_byte_count(x), 4);
+        }
+    }
+
+    fn classify_reference(win: &[u8]) -> (StreamKind, bool, Option<u16>) {
+        let n = win.len();
+        let hist = byte_histogram(win);
+        let entropy = entropy_millibits(&hist, n as u64);
+        if n >= MIN_ENTROPY_INPUT && entropy > HIGH_ENTROPY_MILLIBITS && !has_hidden_structure(win) {
+            return (StreamKind::HighEntropyRaw, true, None);
+        }
+        if n < 16 {
+            return (StreamKind::Generic, false, None);
+        }
+        if let Some(kind) = magic_kind(win) {
+            return (kind, false, None);
+        }
+        if is_code(win) {
+            return (StreamKind::ExecCode, false, None);
+        }
+        let mid = middle_sample(win, SAMPLE_BYTES);
+        if is_smooth_bytes(mid) {
+            return (StreamKind::Image2D, false, None);
+        }
+        if is_smooth_pcm16(mid) {
+            return (StreamKind::AudioPcm, false, None);
+        }
+        let head = &win[..n.min(SAMPLE_BYTES)];
+        let st = text_stats(head);
+        let distinct = hist.iter().filter(|&&c| c > 0).count();
+        if st.control * 100 <= head.len() as u64 && distinct >= 8 {
+            let kind = if is_markup(&st, head.len()) {
+                StreamKind::Markup
+            } else if is_delimited_table(head) {
+                StreamKind::StructuredTable
+            } else {
+                StreamKind::Text
+            };
+            return (kind, false, None);
+        }
+        match detect_record_stride(win) {
+            Some(k) => (StreamKind::StructuredTable, false, Some(k)),
+            None => (StreamKind::Generic, false, None),
+        }
+    }
+
+    fn assert_matches_reference(label: &str, win: &[u8]) {
+        let got = classify_window(win, win.len());
+        let expected = classify_reference(win);
+        assert_eq!(
+            (got.kind, got.is_high_entropy, got.record_stride),
+            expected,
+            "{label}: len={}",
+            win.len()
+        );
+    }
+
+    #[test]
+    fn waterfill_bound_and_log2_det_error_margin() {
+        let mut max_err = 0.0f64;
+        for exp in 0..64u32 {
+            let base = 1u64 << exp;
+            for k in 0..128u64 {
+                let u = base.saturating_add((base / 128).saturating_mul(k));
+                let got = f64::from(uz_kernels::fixed_math::log2_f32_det(u as f32));
+                let exact = (u as f64).log2();
+                max_err = max_err.max((got - exact).abs());
+            }
+        }
+        for num in 1..256u32 {
+            let v = f64::from(num) / 255.0;
+            let got = f64::from(uz_kernels::fixed_math::log2_f32_det(v as f32));
+            let exact = v.log2();
+            max_err = max_err.max((got - exact).abs());
+        }
+        assert!(max_err < 3e-6, "log2_f32_det max abs err {max_err} exceeded 3e-6");
+
+        // Water-filling upper bound must upper-bound integer optimal completion.
+        let win = english(256 << 10);
+        let n = win.len() as u64;
+        for &prefix_len in &[16 << 10, 64 << 10, 128 << 10, 192 << 10] {
+            let hist = byte_histogram(&win[..prefix_len]);
+            let ub = waterfill_upper_bound_millibits(&hist, prefix_len as u64, n);
+            // Construct the exact integer water-filling completion (greedily increment min bucket).
+            let mut completed = hist;
+            let mut rem = n - prefix_len as u64;
+            while rem > 0 {
+                let min_v = *completed.iter().min().unwrap();
+                let next_v = completed.iter().copied().filter(|&c| c > min_v).min().unwrap_or(u64::MAX);
+                let count_min = completed.iter().filter(|&&c| c == min_v).count() as u64;
+                let step = (next_v - min_v).min(rem / count_min);
+                if step > 0 {
+                    for c in &mut completed {
+                        if *c == min_v {
+                            *c += step;
+                        }
+                    }
+                    rem -= step * count_min;
+                } else {
+                    for c in &mut completed {
+                        if *c == min_v && rem > 0 {
+                            *c += 1;
+                            rem -= 1;
+                        }
+                    }
+                }
+            }
+            let max_int_ent = entropy_millibits(&completed, n);
+            assert!(
+                ub + 0.5 >= f64::from(max_int_ent),
+                "prefix {prefix_len}: ub={ub} < max_int_ent={max_int_ent}"
+            );
+        }
+    }
+
+    #[test]
+    fn early_exit_triggers_on_compressible_and_never_on_random() {
+        let text = english(DEFAULT_WINDOW);
+        let (ent, distinct, is_full) = scan_histogram(&text);
+        assert!(!is_full, "expected early exit on 4 MiB English text");
+        assert!(distinct >= 8);
+        assert!(ent <= HIGH_ENTROPY_MILLIBITS);
+        assert_matches_reference("4 MiB english", &text);
+
+        let rand = xoshiro_bytes(DEFAULT_WINDOW, 42);
+        let (ent_r, distinct_r, is_full_r) = scan_histogram(&rand);
+        assert!(is_full_r, "must not early-exit on 4 MiB random data");
+        assert_eq!(distinct_r, 256);
+        assert!(ent_r > HIGH_ENTROPY_MILLIBITS);
+        assert_matches_reference("4 MiB random", &rand);
+    }
+
+    #[test]
+    fn early_exit_matches_full_histogram_adversarial_and_boundaries() {
+        // 1. Boundary sizes: 0..=4096 (dense around every threshold) and larger chunk boundaries.
+        let big_rand = xoshiro_bytes(256 << 10, 9001);
+        let big_text = english(256 << 10);
+        for len in (0..=64)
+            .chain(1020..=1030)
+            .chain(4090..=4105)
+            .chain((0..=4096).step_by(193))
+            .chain([65_535, 65_536, 65_537, 69_631, 69_632, 131_072, 262_144])
+        {
+            assert_matches_reference("boundary rand", &big_rand[..len]);
+            assert_matches_reference("boundary text", &big_text[..len]);
+        }
+
+        // 2. Seven distinct ASCII bytes in prefix + 8th distinct byte at the very last byte `n - 1`.
+        //    Non-periodic so `detect_record_stride` returns `None`, distinguishing `Generic` (< 8)
+        //    from `Text` (>= 8).
+        for &len in &[65_536usize, 262_144, 1 << 20, DEFAULT_WINDOW] {
+            let mut seed = 0x5EED_u32 ^ (len as u32);
+            let mut seven: Vec<u8> = (0..len).map(|_| b'a' + (lcg(&mut seed) % 7) as u8).collect();
+            assert_matches_reference("7 distinct only", &seven);
+            assert_eq!(classify_window(&seven, len).kind, StreamKind::Generic);
+
+            seven[len - 1] = b'h';
+            assert_matches_reference("7 distinct + 8th at n-1", &seven);
+            assert_eq!(classify_window(&seven, len).kind, StreamKind::Text);
+        }
+
+        // 3. Adversarial near-threshold windows: low-entropy / all-zero prefix + random tail
+        //    sweeping right across 7895..=7905 millibits.
+        for &(win_len, kind_label, fill_text) in &[
+            (262_144usize, "256K zero+rand", false),
+            (262_144usize, "256K text+rand", true),
+            (DEFAULT_WINDOW, "4M zero+rand", false),
+            (DEFAULT_WINDOW, "4M text+rand", true),
+        ] {
+            let tail = xoshiro_bytes(win_len, 12345 ^ win_len as u64);
+            let pref_src = if fill_text { english(win_len) } else { vec![0u8; win_len] };
+
+            // Binary-search prefix length where full-window entropy lands near 7900 millibits.
+            let mut lo = 0usize;
+            let mut hi = win_len / 2;
+            let mut buf = tail.clone();
+            while hi - lo > 16 {
+                let mid = (lo + hi) / 2;
+                buf[..mid].copy_from_slice(&pref_src[..mid]);
+                buf[mid..].copy_from_slice(&tail[mid..]);
+                let e = entropy_millibits(&byte_histogram(&buf), win_len as u64);
+                if e > HIGH_ENTROPY_MILLIBITS {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+
+            // Sweep around the exact crossover so we bracket 7895..=7905 millibits.
+            let step = (win_len / 8192).max(1);
+            let mut min_seen = u32::MAX;
+            let mut max_seen = 0u32;
+            for delta in -40isize..=40 {
+                let p = (lo as isize + delta * step as isize).clamp(0, win_len as isize) as usize;
+                buf[..p].copy_from_slice(&pref_src[..p]);
+                buf[p..].copy_from_slice(&tail[p..]);
+                let e = entropy_millibits(&byte_histogram(&buf), win_len as u64);
+                min_seen = min_seen.min(e);
+                max_seen = max_seen.max(e);
+                assert_matches_reference(kind_label, &buf);
+            }
+            assert!(
+                min_seen <= 7895 && max_seen >= 7905,
+                "{kind_label}: sweep [{min_seen}..={max_seen}] did not bracket 7895..=7905"
+            );
         }
     }
 }

@@ -9,6 +9,7 @@
 //! - `i16` blocks: `w[b][p][j][q]` is row `8b + j`, column `2p + q`
 //!   ([`raw::quant_pack_i16_rows8`], [`i16_pair_index`]).
 
+use super::int::is_matrix;
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
 use super::int::madd_i16_acc;
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
@@ -526,7 +527,8 @@ pub fn pack_f32_rows8(dst: &mut [f32], src: &[f32], n: usize) {
 /// `out.len() * x.len()` values and `base`/`q13`, when given, match `out`.
 pub fn gemv_f32_packed(out: &mut [f32], base: Option<&[f32]>, q13: Option<&[u16]>, packed: &[f32], x: &[f32]) {
     let (g, n) = (out.len(), x.len());
-    assert!(g.is_multiple_of(8) && n.is_multiple_of(8) && packed.len() == g * n, "gemv_f32_packed: bad lengths");
+    let fits = g.is_multiple_of(8) && n.is_multiple_of(8) && is_matrix(packed.len(), g, n);
+    assert!(fits, "gemv_f32_packed: bad lengths");
     assert!(base.is_none_or(|b| b.len() == g) && q13.is_none_or(|q| q.len() == g), "gemv_f32_packed: bad bias");
     let base = base.map_or(core::ptr::null(), <[f32]>::as_ptr);
     let q13 = q13.map_or(core::ptr::null(), <[u16]>::as_ptr);
@@ -574,7 +576,8 @@ pub fn quant_pack_i16_rows8(dst: &mut [i16], src: &[f32], src_stride: usize, col
 /// `out.len() * x.len()` values.
 pub fn gemv_i16_packed(out: &mut [i32], packed: &[i16], x: &[i16]) {
     let (g, n) = (out.len(), x.len());
-    assert!(g.is_multiple_of(8) && n.is_multiple_of(2) && packed.len() == g * n, "gemv_i16_packed: bad lengths");
+    let fits = g.is_multiple_of(8) && n.is_multiple_of(2) && is_matrix(packed.len(), g, n);
+    assert!(fits, "gemv_i16_packed: bad lengths");
     let dst = out.as_mut_ptr();
     // SAFETY: lengths checked; `emit` writes block `b`, i.e. `out[8b..8b + 8]`.
     unsafe {
@@ -607,6 +610,18 @@ mod tests {
     #[should_panic(expected = "quant_pack_i16_rows8: bad lengths")]
     fn quant_pack_refuses_a_stride_that_wraps() {
         quant_pack_i16_rows8(&mut [0; 64], &[0.0; 8], usize::MAX / 7 + 1, 0, 8, 1.0);
+    }
+
+    #[test]
+    #[should_panic(expected = "gemv_f32_packed: bad lengths")]
+    fn f32_gemv_refuses_a_short_matrix() {
+        gemv_f32_packed(&mut [0.0; 8], None, None, &[0.0; 63], &[0.0; 8]);
+    }
+
+    #[test]
+    #[should_panic(expected = "gemv_i16_packed: bad lengths")]
+    fn i16_gemv_refuses_a_short_matrix() {
+        gemv_i16_packed(&mut [0; 8], &[0; 63], &[0; 8]);
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! Block level of the optimal parser (levels 5..=9): block splitting, match collection, the
+//! Block level of the optimal parser (levels 6..=9): block splitting, match collection, the
 //! helper thread that finds blocks ahead of the parser, and replay.
 
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
@@ -88,7 +88,7 @@ pub(super) struct OptWorkerState {
     replay_search: OptSearch,
     /// DP states kept per position, if not the level's (`UZ_DP_STATES`, tests).
     pub(super) states: Option<DpStates>,
-    /// One dense match-finder tree over the whole window of levels 5..=7, when the
+    /// One dense match-finder tree over the whole window of levels 6, 7 and 9, when the
     /// memory plan holds it (`BTMatchFinder::init_with`).
     pub(super) full_dense: bool,
 }
@@ -165,7 +165,9 @@ pub(super) fn choose_adaptive_blk_len(
 ) -> usize {
     const MIN_BLK: usize = 64 * 1024;
     const SPLIT_THRESHOLD_BYTES: f64 = 6000.0;
-    const MAX_CHUNKS: usize = 32;
+    // At 2 MiB, look for a boundary every 32 KiB. Two cumulative histograms
+    // of 65 rows each still fit the 256 rows in the shared scratch.
+    const MAX_CHUNKS: usize = 64;
 
     let avail = max_blk_sz.min(n - blk_pos);
     let sub = (max_blk_sz / MAX_CHUNKS).clamp(16 * 1024, 64 * 1024);
@@ -243,7 +245,7 @@ pub(super) fn choose_adaptive_blk_len(
     if hi < m { hi * sub } else { avail }
 }
 
-/// Search effort of one optimal-parser level (5..=9).
+/// Search effort of one optimal-parser level (6..=9).
 #[derive(Clone, Copy)]
 pub(super) struct OptParams {
     pub(super) max_win: u32,
@@ -252,8 +254,7 @@ pub(super) struct OptParams {
     dp_passes: usize,
     /// Largest block the level parses and codes in one piece.
     pub(super) blk_sz: usize,
-    /// A segment longer than twice the dense window (`bt_opt`) reaches 128 MiB back
-    /// through the sampled tiers, not just `max_win`.
+    /// Extend a tiered search past 16 MiB with the denser samples and 128 MiB reach.
     pub(super) ldm: bool,
     /// States the last DP pass keeps per position (`DpStates`).
     pub(super) dp_slots: usize,
@@ -261,13 +262,20 @@ pub(super) struct OptParams {
 
 pub(super) const fn opt_params(level: i32) -> OptParams {
     let (max_win, depth, nice_len, dp_passes, blk_sz, ldm, dp_slots) = match level {
-        5 => (1u32 << 23, 32, 64, 2, 256 * 1024, false, 1),
-        6 => (1u32 << 24, 48, 96, 2, 256 * 1024, false, 1),
-        7 => (1u32 << 25, 64, 128, 2, 256 * 1024, false, 1),
-        8 => (1u32 << 26, 128, 192, 2, 512 * 1024, false, 1),
-        _ => (1u32 << 26, 256, 273, 3, 2048 * 1024, true, 4),
+        6 => (1u32 << 24, 20, 64, 1, 256 * 1024, false, 1),
+        7 => (1u32 << 25, 32, 64, 2, 256 * 1024, false, 1),
+        8 => (1u32 << 26, 64, 192, 2, 1024 * 1024, true, 4),
+        _ => (1u32 << 27, 256, 273, 4, 2048 * 1024, true, 4),
     };
     OptParams { max_win, depth, nice_len, dp_passes, blk_sz, ldm, dp_slots }
+}
+
+/// Positions inside a match at least this long have no normal match list.
+fn skip_threshold(level: i32, nice_len: u32) -> u32 {
+    match level {
+        6 | 7 => 32,
+        _ => nice_len.clamp(64, 128),
+    }
 }
 
 /// Keep at most 32 words per position, so a full buffer covers at least
@@ -293,7 +301,7 @@ pub(super) fn append_matches(words: &mut Vec<u32>, matches: &[Match]) {
 }
 
 #[inline(always)]
-fn push_match(words: &mut Vec<u32>, m: Match) {
+pub(super) fn push_match(words: &mut Vec<u32>, m: Match) {
     debug_assert!((1..=1 << DIST_BITS).contains(&m.dist) && m.len >= 2);
     words.push((m.dist - 1) | ((m.len - 2).min(31) << DIST_BITS));
     if m.len > 32 {
@@ -302,7 +310,6 @@ fn push_match(words: &mut Vec<u32>, m: Match) {
 }
 
 #[cfg(test)]
-#[inline(always)]
 pub(super) fn unpack_match(word: u32, words: &mut core::slice::Iter<'_, u32>) -> Match {
     let code = word >> DIST_BITS;
     let len = if code == 31 { *words.next().expect("extended length") } else { code + 2 };
@@ -318,8 +325,9 @@ const fn opt_match_cap(max_blk: usize) -> usize {
 /// list, three DP arrays, and the block buffers.
 pub(super) const fn opt_block_bytes(max_blk: usize) -> usize {
     opt_match_cap(max_blk) * core::mem::size_of::<u32>()
-        + (max_blk + 1) * (2 * core::mem::size_of::<u32>() + core::mem::size_of::<OptNode>())
+        + (max_blk + 1) * core::mem::size_of::<u32>()
         + BlockLimits::opt(max_blk).bytes()
+        + (max_blk + 1) * (size_of::<u32>() + size_of::<OptNode>())
 }
 
 /// Bytes a helper thread takes for a worker that codes blocks of at most `max_blk` bytes: a
@@ -328,14 +336,14 @@ const fn helper_bytes(max_blk: usize) -> usize {
     (opt_match_cap(max_blk) + max_blk + 1) * core::mem::size_of::<u32>() + (1 << 20)
 }
 
-/// What a Turbo worker at levels 5..=9 asks [`SpareThreads::try_take_mem`] for, for its first
+/// What a Turbo worker at levels 6..=9 asks [`SpareThreads::try_take_mem`] for, for its first
 /// helper thread. No part of `encode_worker_bytes`: the archive must not depend on it.
 ///
-/// `None` where a segment has fewer than four blocks. A helper starts with the second one, so it
-/// finds too few of them to count on.
+/// `None` below level 6, and where a segment has fewer than four blocks. A helper starts with the
+/// second one, so it finds too few of them to count on.
 pub fn turbo_helper_bytes(level: i32, segment_bytes: usize) -> Option<usize> {
     let blk_sz = opt_params(level).blk_sz;
-    (segment_bytes / blk_sz >= 4).then(|| helper_bytes(blk_sz))
+    (level >= 6 && segment_bytes / blk_sz >= 4).then(|| helper_bytes(blk_sz))
 }
 
 /// Cuts the block that starts at `blk_pos` and lists its matches. Returns its length, whether a
@@ -400,11 +408,13 @@ fn find_opt_block(
             if p + skip > blk_end {
                 skip = blk_end - p;
             }
-            for s in 1..skip {
-                m_start[rel + s] = blk_matches.len() as u32;
-                if s < 8 || s + 4 >= skip {
-                    search.skip_pos(p + s);
-                }
+            m_start[rel + 1..rel + skip].fill(blk_matches.len() as u32);
+            // Index the ends of the skipped match.
+            for s in 1..8.min(skip) {
+                search.skip_pos(p + s);
+            }
+            for s in 8.max(skip.saturating_sub(4))..skip {
+                search.skip_pos(p + s);
             }
             p += skip;
         } else {
@@ -615,7 +625,7 @@ fn out_of_line<T>(f: impl FnOnce() -> T) -> T {
     f()
 }
 
-// Optimal BT4 + iterative DP chunk compressor (levels 5..9).
+// Optimal BT4 + iterative DP chunk compressor (levels 6..9).
 // Reuses `OptWorkerState` across chunks and performs per-block replay using cached
 // `(m_start, blk_matches)` so BT4 is NEVER executed twice when `allow_replay` triggers.
 // `blk_sz` is the level's block size or a smaller one chosen to fit a memory plan.
@@ -644,7 +654,7 @@ pub(super) fn compress_chunk_opt_with_spare(
     let OptParams { max_win, depth, nice_len, dp_passes, ldm: enable_ldm, dp_slots, .. } = params;
     let states = st.states.unwrap_or(DpStates { slots: dp_slots, last_only: true });
     let nice_cap = nice_len.min(273);
-    let skip_pass0_la = dp_passes >= 2;
+    let skip_pass0_la = dp_passes >= 2 || level == 6;
 
     st.mf.init_with(n, max_win, depth, enable_ldm, st.full_dense);
     st.pm.reset_default(true);
@@ -653,9 +663,9 @@ pub(super) fn compress_chunk_opt_with_spare(
     // up to `opt_block_bytes`.
     let max_blk = blk_sz.min(n);
     let match_cap = opt_match_cap(max_blk);
-    let lim = BlockLimits::opt(max_blk);
     reserve_total(&mut st.blk_matches, match_cap);
     reserve_total(&mut st.m_start, max_blk + 1);
+    let lim = BlockLimits::opt(max_blk);
     reserve_total(&mut st.dp_price, max_blk + 1);
     reserve_total(&mut st.dp, max_blk + 1);
     reserve_total(&mut st.seqs, lim.seqs);
@@ -669,13 +679,14 @@ pub(super) fn compress_chunk_opt_with_spare(
         }
     }
 
+    let skip_thresh = skip_threshold(level, nice_len);
     let finder = BlockFinder {
         src,
         mf: &mut st.mf,
         blk_sz,
-        adaptive_split: level >= 5,
+        adaptive_split: true,
         nice_len,
-        skip_thresh: nice_len.clamp(64, 128),
+        skip_thresh,
         match_cap,
         tmp_m: [Match::default(); 300],
         pos: 0,
@@ -699,6 +710,9 @@ pub(super) fn compress_chunk_opt_with_spare(
         };
         let mut rep = [1u32, 4, 8, 16];
         let mut normal_search = OptSearch::new(0, 0);
+        if level == 6 {
+            normal_search.skip_len = skip_thresh;
+        }
 
         while let Some(found) = blocks.next(&mut st.bb.hist_scratch) {
             if found.after_split {
@@ -722,10 +736,9 @@ pub(super) fn compress_chunk_opt_with_spare(
             #[cfg(test)]
             LAST_PASS_SLOTS.with(|v| v.borrow_mut().push(blk_states.slots));
 
-            // Step 2: Run 2..3 passes of exact-price forward DP over the block.
+            // Step 2: price the edges and backtrack the best path.
             st.dp_price.resize(blk_len + 1, 0);
             st.dp.resize(blk_len + 1, OptNode::default());
-
             let can_replay = allow_replay && !st.replay_search.exhausted;
             if can_replay {
                 if let Some(ref mut saved) = st.pm_saved {
@@ -735,6 +748,13 @@ pub(super) fn compress_chunk_opt_with_spare(
                 }
             }
 
+            // The one-pass preset has no prices to inherit after a split.
+            // Fit that block once before taking its final path.
+            let dp_passes = if level == 6 && (blk_pos == 0 || found.after_split) {
+                2
+            } else {
+                dp_passes
+            };
             normal_search.changed = false;
             // Inlined into this loop, its only caller, the passes would be 1.3 % slower at one
             // thread (Turbo L9, ml_bge).
@@ -775,6 +795,7 @@ pub(super) fn compress_chunk_opt_with_spare(
                 &saved_rep,
                 2,
                 true,
+                fit_last,
                 &mut st.bb,
                 out,
             ) {
@@ -830,6 +851,7 @@ pub(super) fn compress_chunk_opt_with_spare(
                         &saved_rep,
                         2,
                         true,
+                        fit_last,
                         &mut st.bb,
                         &mut st.replay_blk_out,
                     ) {
@@ -912,7 +934,10 @@ mod tests {
         }
 
         fn skip_thresh(&self) -> u32 {
-            self.nice_len.clamp(64, 128)
+            match self.tables {
+                Tables::Level(level) => skip_threshold(level, self.nice_len),
+                Tables::Small { .. } => self.nice_len.clamp(64, 128),
+            }
         }
     }
 
@@ -1052,7 +1077,7 @@ mod tests {
         probe::take(Mode::Overlapped);
         // Every fourth position in one tree of the tables the levels use.
         let strings = one_bucket(20, 16);
-        for level in [5, 9] {
+        for level in [6, 9] {
             let src: Vec<u8> = (0..3000).flat_map(|_| strings[rng.below(strings.len())]).collect();
             assert_same(&src, Setup::level(level));
         }
@@ -1124,7 +1149,7 @@ mod tests {
         // Next to matches the parser skips, in the tables of the levels, and with a tier.
         let src = rng.copies(8000, 20, 9, &[4, 60, 125, 300], (1, 3000));
         for match_cap in [64, 71, 128, 333] {
-            for level in [5, 9] {
+            for level in [6, 9] {
                 assert_same(&src, Setup { match_cap, ..Setup::level(level) });
             }
             assert_same(&src, Setup { match_cap, ..Setup::small(8, 8, true, 32, 64) });
@@ -1247,6 +1272,8 @@ mod tests {
             extra_ml extra_ml_lut extra_ll_inc lit_mode pos_sub_mask pos_sub_sh pos_sub_prev_sh use_align4);
     }
 
+    /// Nor does what the emission takes from the last price update of a block, which only the
+    /// blocks fitted to their last parse have.
     #[test]
     fn prices_nothing_reads_change_no_coded_byte() {
         // Text and records in turn, which the encoder splits, and more text, which it does not.
@@ -1263,7 +1290,7 @@ mod tests {
         }
         src.truncate(600_000);
         let mut alone = Vec::new();
-        for (level, replay, helper) in [(5, false, false), (6, false, true), (9, true, false), (9, true, true)] {
+        for (level, replay, helper) in [(7, false, false), (6, false, true), (9, true, false), (9, true, true)] {
             let blk_sz = opt_params(level).blk_sz.min(128 << 10);
             let code = |fit_every_block| {
                 FIT_EVERY_BLOCK.set(fit_every_block);
@@ -1288,6 +1315,17 @@ mod tests {
         }
     }
 
+    /// Builds without `debug-trace` leave out the DP kernels that no level reaches: eight states, and
+    /// several states in a pass 0 without look-ahead.
+    #[test]
+    fn levels_only_ask_for_the_dp_kernels_of_a_normal_build() {
+        for level in 6..=9 {
+            let OptParams { dp_passes, dp_slots, .. } = opt_params(level);
+            assert!(matches!(dp_slots, 1 | 4), "level {level}: {dp_slots} states");
+            assert!(dp_slots == 1 || dp_passes >= 2, "level {level}: {dp_passes} passes");
+        }
+    }
+
     /// Text of some ten blocks of 64 KiB, and its chunk at `level` with the threads of `spare`.
     #[cfg(feature = "multi-thread")]
     fn ten_blocks(level: i32, src: &[u8], spare: Option<&SpareThreads>) -> Vec<u8> {
@@ -1307,7 +1345,7 @@ mod tests {
         use std::{cell::Cell, rc::Rc};
         const SLACK: usize = 64 << 20;
         let src = Rng(12).copies(600_000, 26, 12, &[3, 5, 9, 30], (1, 30_000));
-        for level in [5, 9] {
+        for level in [6, 9] {
             let alone = ten_blocks(level, &src, None);
             let helped = ["thread", "memory"].map(|lacking| {
                 let spare: &SpareThreads = Box::leak(Box::new(SpareThreads::with_mem_slack(2, SLACK)));
@@ -1347,7 +1385,7 @@ mod tests {
             for i in 0..4 {
                 scope.spawn(move || {
                     let src = Rng(20 + i).copies(200_000 + 70_000 * i as usize, 26, 12, &[3, 5, 9, 30], (1, 30_000));
-                    for level in [5 + i as i32, 9, 5] {
+                    for level in [6 + i as i32, 9, 6] {
                         let shared = {
                             let _worker = spare.enter();
                             ten_blocks(level, &src, Some(spare))
@@ -1432,7 +1470,7 @@ mod tests {
             let mut src = vec![0; 100_000];
             file.seek(SeekFrom::Start(at)).unwrap();
             file.read_exact(&mut src).unwrap();
-            for level in [5, 9] {
+            for level in [6, 9] {
                 assert_same(&src, Setup::level(level));
             }
             assert_same(&src[..40_000], Setup { match_cap: 200, ..Setup::level(9) });

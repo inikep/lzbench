@@ -1,5 +1,8 @@
 //! Standalone entropy-free block codec based on Format-4 concepts.
 //!
+//! Fast hash-match lineage: LZ4 / Zstandard; uses Yann Collet's `xxHash64` `PRIME64_1`
+//! (`0x9E37_79B1_85EB_CA87`, BSD-2-Clause).
+//!
 //! The block starts with a four-byte format identifier and a little-endian u64
 //! decoded length. Literal headers use CC00LLLL. CC carries the low two bits
 //! of the following distance minus one. LLLL stores the literal length, with

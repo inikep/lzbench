@@ -1,4 +1,6 @@
 //! Forward DP of the optimal parser: state relaxation, DP passes and windows, backtracking.
+//!
+//! Forward optimal LZ DP lineage: Igor Pavlov (LZMA), Charles Bloom, Zopfli, and Zstandard.
 
 use super::*;
 
@@ -85,7 +87,10 @@ impl DpStates {
     #[cfg(test)]
     pub(super) const SINGLE: Self = Self { slots: 1, last_only: false };
 
-    /// `UZ_DP_STATES=<slots>[,last]` (read once), which replaces every level's states.
+    /// `UZ_DP_STATES=<slots>[,last]` (read once), which replaces every level's states. Only
+    /// tests and `debug-trace` builds read it: in any other build, the archive depends on the
+    /// input and the options alone.
+    #[cfg(any(test, feature = "debug-trace"))]
     pub(super) fn from_env() -> Option<Self> {
         static CFG: std::sync::OnceLock<Option<DpStates>> = std::sync::OnceLock::new();
         *CFG.get_or_init(|| {
@@ -99,6 +104,11 @@ impl DpStates {
                 last_only: rest.contains(&"last"),
             })
         })
+    }
+
+    #[cfg(not(any(test, feature = "debug-trace")))]
+    pub(super) fn from_env() -> Option<Self> {
+        None
     }
 }
 
@@ -1222,6 +1232,12 @@ fn run_dp_pass<const REPLAY: bool, const LIT_MODE: u8, const DO_LA: bool, const 
                 }
                 prev_l = ml;
             }
+            // At level 6 there are no normal matches inside this span. The
+            // edge to its end has already been offered. The deeper levels
+            // still explore literal and repeat paths through the interior.
+            if K == 1 && !REPLAY && prev_l >= search.skip_len {
+                next_i = next_i.max(i + prev_l as usize);
+            }
             if REPLAY && search.exhausted {
                 return;
             }
@@ -1396,7 +1412,11 @@ pub(super) fn run_dp_windows<const REPLAY: bool, const DO_LA: bool>(
         match slots {
             2 => pass!(2),
             4 => pass!(4),
-            _ => pass!(8),
+            #[cfg(any(test, feature = "debug-trace"))]
+            8 => pass!(8),
+            // Levels keep 1 or 4 states, `LongCover::last_pass` lowers them to 1 or 2, and only
+            // `UZ_DP_STATES` or a test asks for 8.
+            _ => unreachable!("{slots} DP states"),
         }
         if REPLAY && search.exhausted {
             return None;
@@ -1493,10 +1513,20 @@ pub(super) fn run_dp_passes<const REPLAY: bool>(
                     dp, seqs, search, states,
                 )
             } else {
-                run_dp_windows::<REPLAY, false>(
-                    src, blk_pos, blk_len, nice_cap, saved_rep, pm, m_start, blk_matches, dp_price,
-                    dp, seqs, search, states,
-                )
+                #[cfg(any(test, feature = "debug-trace"))]
+                {
+                    run_dp_windows::<REPLAY, false>(
+                        src, blk_pos, blk_len, nice_cap, saved_rep, pm, m_start, blk_matches,
+                        dp_price, dp, seqs, search, states,
+                    )
+                }
+                // Only pass 0 skips the look-ahead, and with `last_only` it keeps several states
+                // only when it is the last pass too: levels 8 and 9, the ones with several
+                // states, run two passes or more.
+                #[cfg(not(any(test, feature = "debug-trace")))]
+                {
+                    unreachable!("several DP states without look-ahead")
+                }
             };
             let Some((run, rep, _)) = parse else { return (0, *saved_rep) };
             last = (run, rep);
@@ -1529,7 +1559,8 @@ pub(super) fn run_dp_passes<const REPLAY: bool>(
         }
         if pass + 1 < dp_passes || fit_last {
             let hs_box = hs.get_or_insert_with(LitModeHistScratch::new);
-            update_prices_from_parse(src, blk_pos, seqs, last.0, saved_rep, hist, pm, hs_box);
+            let is_last = pass + 1 == dp_passes;
+            update_prices_from_parse(src, blk_pos, seqs, last.0, saved_rep, hist, pm, hs_box, is_last);
         }
         if !REPLAY {
             enc_prof::lap(enc_prof::DP0 + 2 * pass + 1);
@@ -1788,8 +1819,8 @@ mod tests {
         let mixed = inputs.each_ref().map(|v| [&v[..], &[0; 3000]].concat()).concat();
         for (input, src) in inputs.iter().chain([&mixed]).enumerate() {
             for (level, states) in [
-                (5, Some(DpStates { slots: 1, last_only: false })),
-                (5, Some(DpStates { slots: 4, last_only: false })),
+                (6, Some(DpStates { slots: 1, last_only: false })),
+                (6, Some(DpStates { slots: 4, last_only: false })),
                 (9, None),
                 (9, Some(DpStates { slots: 2, last_only: true })),
                 (9, Some(DpStates { slots: 4, last_only: true })),

@@ -1,10 +1,7 @@
 // Fast 16-bit-renormalized static rANS (4-way interleaved + 2-way multi-context).
-// Uses exact high-half reciprocal multiplication on encode and single-load 32-bit LUT on decode.
-
-#[inline(always)]
-pub fn put_u16(out: &mut Vec<u8>, v: u16) {
-    out.extend_from_slice(&v.to_le_bytes());
-}
+// Inspired by Jarek Duda (2013, rANS) and Fabian Giesen's `ryg_rans` (2014, CC0), with
+// Granlund & Montgomery (1994) invariant reciprocal division.
+// Uses exact reciprocal multiplication on encode and single-load 32-bit LUT on decode.
 
 #[inline(always)]
 pub fn put_u32(out: &mut Vec<u8>, v: u32) {
@@ -49,16 +46,6 @@ unsafe fn get_u16_ptr(p: *const u8) -> u16 {
 unsafe fn get_u32_ptr(p: *const u8) -> u32 {
     // SAFETY: caller guarantees p is valid for 4 bytes.
     u32::from_le(unsafe { core::ptr::read_unaligned(p as *const u32) })
-}
-
-/// Reads a little-endian `u64` from an unaligned pointer.
-///
-/// # Safety
-/// `p` must be valid for reads of 8 bytes.
-#[inline(always)]
-unsafe fn get_u64_ptr(p: *const u8) -> u64 {
-    // SAFETY: caller guarantees p is valid for 8 bytes.
-    u64::from_le(unsafe { core::ptr::read_unaligned(p as *const u64) })
 }
 
 #[derive(Copy, Clone, Default)]
@@ -223,9 +210,130 @@ pub fn normalize_freqs<const PROB_BITS: u32>(counts: &[u32], freqs: &mut [u16]) 
     (active, 0)
 }
 
+/// `round(4096 * log2(v))` for `v` up to 4096, and 0 for 0. Built without floating point, so
+/// what levels 1 to 4 decide with it is the same on every machine.
+static LOG2_Q12: [u16; 4097] = {
+    let mut tbl = [0u16; 4097];
+    let mut v = 1usize;
+    while v <= 4096 {
+        let lg = v.ilog2();
+        // The mantissa, in [1, 2) with 31 fraction bits: each squaring gives one more bit.
+        let mut x = (v as u64) << (31 - lg);
+        let mut log = lg;
+        let mut i = 0;
+        while i < 13 {
+            x = (x * x) >> 31;
+            let bit = (x >> 32) as u32;
+            x >>= bit;
+            log = 2 * log + bit;
+            i += 1;
+        }
+        tbl[v] = ((log + 1) >> 1) as u16;
+        v += 1;
+    }
+    tbl
+};
+
+/// `4096 * log2(v)`, from the 12 leading bits of `v`; 0 for 0. It never falls as `v` grows.
+#[inline(always)]
+pub(super) fn log2_q12(v: u32) -> u32 {
+    if v <= 4096 {
+        return u32::from(LOG2_Q12[v as usize]);
+    }
+    let cut = 20 - v.leading_zeros();
+    u32::from(LOG2_Q12[(v >> cut) as usize]) + 4096 * cut
+}
+
+/// Integer version of [`normalize_freqs`], for levels 1 to 4. The shares are rounded to the
+/// nearest frequency; symbols under one unit take it from all the others in proportion. What
+/// rounding leaves goes to the most frequent symbol, or, when that would distort it, to the
+/// shares closest to the next frequency.
+// Against `normalize_freqs`, levels 1 to 3 on Silesia and enwik8-10M: under 0.001 % larger.
+pub(super) fn normalize_freqs_fast<const PROB_BITS: u32>(
+    counts: &[u32],
+    freqs: &mut [u16],
+) -> (usize, usize) {
+    // At most 256 symbols: with 1024 units or more, they cannot all be under 1.44 units.
+    const { assert!(PROB_BITS >= 10 && PROB_BITS <= 12) };
+    let m = 1u32 << PROB_BITS;
+    let nsym = counts.len();
+    assert!(nsym <= 256 && freqs.len() >= nsym);
+    let freqs = &mut freqs[..nsym];
+
+    let total: u32 = counts.iter().sum();
+    let active = counts.iter().filter(|&&c| c != 0).count();
+    if active <= 1 {
+        let last = counts.iter().rposition(|&c| c != 0).unwrap_or(0);
+        freqs.fill(0);
+        if active == 1 {
+            freqs[last] = m as u16;
+        }
+        return (active, last);
+    }
+
+    // One unit beats two up to a share of 1 / ln(2) = 1.44 units. A larger one stays above one
+    // unit, as 255 rare symbols at most take theirs from 1024 or more.
+    let low = ((u64::from(total) * 23) >> (PROB_BITS + 4)) as u32;
+    let (mut rare, mut rare_total) = (0, 0);
+    for &c in counts {
+        rare += u32::from(c != 0 && c <= low);
+        rare_total += if c <= low { c } else { 0 };
+    }
+    let step = (u64::from(m - rare) << 32) / u64::from(total - rare_total);
+    let share = |c: u32| u64::from(c) * step + (1 << 31);
+    let mut sum = 0;
+    for (slot, &c) in freqs.iter_mut().zip(counts) {
+        let f = if c <= low { u32::from(c != 0) } else { (share(c) >> 32) as u32 };
+        *slot = f as u16;
+        sum += f;
+    }
+    let mut top = 0;
+    for (s, &f) in freqs.iter().enumerate() {
+        if f > freqs[top] {
+            top = s;
+        }
+    }
+    let top_f = u32::from(freqs[top]);
+    let left = m.abs_diff(sum);
+    if 16 * left <= top_f {
+        freqs[top] = (top_f + m - sum) as u16;
+        return (active, 0);
+    }
+
+    // One unit each for the largest remainders, sorted into 64 classes.
+    let up = sum < m;
+    let class = |c: u32| (share(c) as u32 >> 26) as usize ^ if up { 63 } else { 0 };
+    let movable = |c: u32, f: u16| c > low && (up || f > 1);
+    let mut quota = [0u32; 64];
+    for (&f, &c) in freqs.iter().zip(counts) {
+        if movable(c, f) {
+            quota[class(c)] += 1;
+        }
+    }
+    let mut left = left;
+    for q in &mut quota {
+        *q = left.min(*q);
+        left -= *q;
+    }
+    for (f, &c) in freqs.iter_mut().zip(counts) {
+        if movable(c, *f) && quota[class(c)] != 0 {
+            quota[class(c)] -= 1;
+            *f = if up { *f + 1 } else { *f - 1 };
+        }
+    }
+    // Rounding is half a unit off at most, so there are enough shares to move.
+    debug_assert_eq!(left, 0);
+    (active, 0)
+}
+
 static LOG2_U16: std::sync::LazyLock<[f64; 4097]> = std::sync::LazyLock::new(|| {
     core::array::from_fn(|i| if i == 0 { 0.0 } else { (i as f64).log2() })
 });
+
+/// `log2` of the integers up to 4096, and 0 for 0.
+pub(super) fn log2_table() -> &'static [f64; 4097] {
+    &LOG2_U16
+}
 
 #[inline(always)]
 pub(super) fn log2_u16(v: u16) -> f64 {
@@ -610,6 +718,9 @@ fn fresh_shape_stats<const CLASS: bool>(freqs: &[u16]) -> (FreshShape, FreshStat
 }
 
 fn analyze_fresh_table<const PROB_BITS: u32, const CLASS: bool>(freqs: &[u16]) -> FreshTablePlan {
+    if CLASS && PROB_BITS != 10 {
+        return analyze_fresh_table::<PROB_BITS, false>(freqs);
+    }
     let (shape, stats) = fresh_shape_stats::<CLASS>(freqs);
     if shape.active == 0 {
         return FreshTablePlan {
@@ -714,8 +825,12 @@ pub fn write_rans_table<const PROB_BITS: u32>(out: &mut Vec<u8>, freqs: &[u16]) 
 // 0..11 mean 1..12, 12..15 supply two high bits above a trailing byte.
 // Mode 7 supports 3 bit-packed Exp-Golomb(k) fresh layouts omitting the last nonzero frequency.
 fn write_table<const PROB_BITS: u32, const CLASS: bool>(out: &mut Vec<u8>, freqs: &[u16]) {
+    write_planned_table(out, freqs, &analyze_fresh_table::<PROB_BITS, CLASS>(freqs));
+}
+
+/// Writes `freqs` in the layout [`analyze_fresh_table`] found for them.
+fn write_planned_table(out: &mut Vec<u8>, freqs: &[u16], plan: &FreshTablePlan) {
     let start = out.len();
-    let plan = analyze_fresh_table::<PROB_BITS, CLASS>(freqs);
     match plan.kind {
         FreshTableKind::Empty => {
             out.push(0);
@@ -1377,7 +1492,7 @@ fn polish_fresh<const PROB_BITS: u32, const CLASS: bool>(
     }
 }
 
-/// Header-aware refinement of a fresh table (#205). `f0` holds the KL-optimal frequencies of
+/// Header-aware refinement of a fresh table. `f0` holds the KL-optimal frequencies of
 /// `counts` (sum `1 << PROB_BITS`, at least 2 active symbols). Searches frequencies with the same
 /// support and sum that lower the exact fresh cost `8 * table_bytes + sum c_s log2(M / f_s)`:
 /// a frequency just above a header threshold (an Exp-Golomb bucket boundary of mode 7, 128 for
@@ -1392,6 +1507,9 @@ fn refine_fresh_freqs<const PROB_BITS: u32, const CLASS: bool>(
     f0: &[u16],
     out: &mut [u16; 256],
 ) -> Option<f64> {
+    if CLASS && PROB_BITS != 10 {
+        return refine_fresh_freqs::<PROB_BITS, false>(counts, f0, out);
+    }
     const ROUNDS: usize = 2;
     const KKT_MOVES: usize = 256;
     const POLISH_MOVES: usize = 8;
@@ -1485,6 +1603,76 @@ fn refine_fresh_freqs<const PROB_BITS: u32, const CLASS: bool>(
     (jx < j0 - 1e-3).then_some(jx)
 }
 
+/// How much work the frequency tables of a stream are worth.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum TableEffort {
+    /// Levels 1 to 3: integer arithmetic, a new table or the last one again.
+    Fast,
+    /// Levels 5 to 9: the fewest bits, over refined tables and patches of the last one too.
+    Full,
+}
+
+/// Normalizes `counts` into `freqs` and writes their table. `prev` is the last table of the
+/// same stream; when it is used again, `freqs` takes its frequencies.
+#[inline]
+fn put_table<const PROB_BITS: u32, const CLASS: bool>(
+    effort: TableEffort,
+    counts: &[u32],
+    freqs: &mut [u16],
+    prev: Option<&[u16]>,
+    out: &mut Vec<u8>,
+    allow_single: bool,
+) -> (usize, usize) {
+    match effort {
+        TableEffort::Fast => {
+            put_table_fast::<PROB_BITS, CLASS>(counts, freqs, prev, out, allow_single)
+        }
+        TableEffort::Full => {
+            choose_and_write_table::<PROB_BITS, CLASS>(counts, freqs, prev, out, allow_single)
+        }
+    }
+}
+
+/// [`put_table`] at levels 1 to 4: writes a fresh table (modes 0 to 4 and 7), or repeats
+/// `prev` (mode 5) when that takes no more bits, table and symbols together.
+fn put_table_fast<const PROB_BITS: u32, const CLASS: bool>(
+    counts: &[u32],
+    freqs: &mut [u16],
+    prev: Option<&[u16]>,
+    out: &mut Vec<u8>,
+    allow_single: bool,
+) -> (usize, usize) {
+    if CLASS && PROB_BITS != 10 {
+        return put_table_fast::<PROB_BITS, false>(counts, freqs, prev, out, allow_single);
+    }
+    let (mut active, single) = normalize_freqs_fast::<PROB_BITS>(counts, freqs);
+    if !allow_single && active == 1 {
+        freqs[single] = (1 << PROB_BITS) - 1;
+        freqs[single ^ 1] = 1;
+        active = 2;
+    }
+    let plan = analyze_fresh_table::<PROB_BITS, CLASS>(freqs);
+    if active >= 2
+        && let Some(prev) = prev
+    {
+        // What the symbols save with the fresh table, in 1/4096 bit.
+        let mut saved = 0i64;
+        let mut missing = false;
+        for ((&c, &f), &p) in counts.iter().zip(freqs.iter()).zip(prev) {
+            missing |= c != 0 && p == 0;
+            let bits = i64::from(LOG2_Q12[usize::from(f)]) - i64::from(LOG2_Q12[usize::from(p)]);
+            saved += i64::from(c) * bits;
+        }
+        if !missing && saved <= 8 * 4096 * (plan.best_bytes as i64 - 1) {
+            out.push(5);
+            freqs.copy_from_slice(prev);
+            return (active, single);
+        }
+    }
+    write_planned_table(out, freqs, &plan);
+    (active, single)
+}
+
 /// Normalizes `counts` into `freqs` and writes the table using fresh (modes 2/3/4), exact reuse
 /// (mode 5), or Lagrangian sparse zigzag delta patch (mode 6) against `prev`, choosing whichever
 /// minimizes exact total bits (table header + coded stream entropy). If mode 5 or 6 wins, `freqs`
@@ -1496,6 +1684,9 @@ fn choose_and_write_table<const PROB_BITS: u32, const CLASS: bool>(
     out: &mut Vec<u8>,
     allow_single: bool,
 ) -> (usize, usize) {
+    if CLASS && PROB_BITS != 10 {
+        return choose_and_write_table::<PROB_BITS, false>(counts, freqs, prev, out, allow_single);
+    }
     let (mut active, single) = normalize_freqs::<PROB_BITS>(counts, freqs);
     if !allow_single && active == 1 {
         debug_assert!(freqs.len() >= 2);
@@ -1754,7 +1945,7 @@ fn choose_and_write_table<const PROB_BITS: u32, const CLASS: bool>(
         }
     }
 
-    // #205: the fresh table may trade entropy for header bits. The patch above keeps the
+    // The fresh table may trade entropy for header bits. The patch above keeps the
     // KL-optimal targets. Skipped when reuse or the patch costs less than the fresh entropy plus
     // two header bytes, which no fresh table of two or more symbols undercuts in practice.
     let mut fresh_bits = fresh_bits;
@@ -1826,7 +2017,18 @@ pub(super) fn read_rans_table_with_prev<const PROB_BITS: u32>(
     freqs: &mut [u16],
     prev: Option<&[u16]>,
 ) -> Option<(usize, usize, bool)> {
-    let m: u32 = 1u32 << PROB_BITS;
+    read_rans_table_with_prev_dyn(PROB_BITS, data, pos, freqs, prev)
+}
+
+#[inline(never)]
+fn read_rans_table_with_prev_dyn(
+    prob_bits: u32,
+    data: &[u8],
+    pos: &mut usize,
+    freqs: &mut [u16],
+    prev: Option<&[u16]>,
+) -> Option<(usize, usize, bool)> {
+    let m: u32 = 1u32 << prob_bits;
     let nsym = freqs.len();
     freqs.fill(0);
     let end = data.len();
@@ -1929,7 +2131,7 @@ pub(super) fn read_rans_table_with_prev<const PROB_BITS: u32>(
         if active < 2 {
             return None;
         }
-    } else if mode == 4 && PROB_BITS == 10 && nsym == 256 {
+    } else if mode == 4 && prob_bits == 10 && nsym == 256 {
         let bitmap = data.get(*pos..)?.get(..32)?;
         *pos += 32;
         let count = bitmap.iter().map(|b| b.count_ones() as usize).sum::<usize>();
@@ -2009,10 +2211,10 @@ pub(super) fn read_rans_table_with_prev<const PROB_BITS: u32>(
         }
         let layout = sub & 3;
         let k = u32::from((sub >> 2) & 3);
-        if layout > 2 || k > 2 || PROB_BITS < k {
+        if layout > 2 || k > 2 || prob_bits < k {
             return None;
         }
-        let max_b = PROB_BITS - k;
+        let max_b = prob_bits - k;
         if layout == 0 {
             let bm_bytes = nsym.div_ceil(8);
             let bitmap = data.get(*pos..)?.get(..bm_bytes)?;
@@ -2128,7 +2330,7 @@ pub(super) fn read_rans_table_with_prev<const PROB_BITS: u32>(
         }
         let k_gap = patch_k_gap(nsym, edits);
         let max_b_gap = 9u32.saturating_sub(k_gap);
-        let max_b_delta = (PROB_BITS + 2).saturating_sub(k_delta);
+        let max_b_delta = (prob_bits + 2).saturating_sub(k_delta);
         let mut next_sym = 0usize;
         let mut delta_sum: i32 = 0;
         for i in 0..edits {
@@ -2174,53 +2376,145 @@ pub(super) fn read_rans_table_with_prev<const PROB_BITS: u32>(
     Some((active, 0, reused_exact))
 }
 
-static RCP_LUT: [u64; 4097] = {
-    let mut tbl = [0u64; 4097];
-    let mut f = 1usize;
-    while f <= 4096 {
-        tbl[f] = u64::MAX / (f as u64);
-        f += 1;
-    }
-    tbl
-};
-
-/// AoS symbol entry for fast rANS encoding (16 bytes, single cache-line fetch).
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct EncSym {
-    rcp: u64,
-    freq: u32,
-    cum: u32,
+fn rcp_lut() -> &'static [u64; 4097] {
+    static RCP_LUT: std::sync::OnceLock<Box<[u64; 4097]>> = std::sync::OnceLock::new();
+    RCP_LUT.get_or_init(|| {
+        let mut tbl = Vec::with_capacity(4097);
+        tbl.push(0);
+        for f in 1usize..=4096 {
+            tbl.push(u64::MAX / (f as u64));
+        }
+        tbl.into_boxed_slice().try_into().expect("len == 4097")
+    })
 }
 
-impl EncSym {
-    #[inline(always)]
-    fn new(freq: u32, cum: u32) -> Self {
-        let idx = freq as usize;
-        let rcp = if idx < RCP_LUT.len() {
-            RCP_LUT[idx]
-        } else {
-            u64::MAX.checked_div(u64::from(freq)).unwrap_or(0)
-        };
-        Self { rcp, freq, cum }
-    }
+/// Lower bound of every coder state; a decoder takes a word when a state falls below it.
+const RANS_L: u32 = 1 << 16;
 
+/// Encoder side of one frequency table, indexed by symbol: 4 KiB.
+#[derive(Clone)]
+struct EncRow {
+    /// `ceil(2^(32 + PROB_BITS) / freq)`.
+    rcp: [u64; 256],
+    /// The largest state that takes the symbol without giving up a word first.
+    limit: [u32; 256],
+    cum: [u16; 256],
+    /// `2^PROB_BITS - freq`.
+    cmpl: [u16; 256],
+}
+
+impl EncRow {
+    /// Every symbol certain: a step keeps the state and gives up no word.
+    const IDENTITY: Self =
+        Self { rcp: [0; 256], limit: [u32::MAX; 256], cum: [0; 256], cmpl: [0; 256] };
+
+    /// Sets the entries of the symbols `freqs` covers; the frequencies add up to `2^PROB_BITS`.
     #[inline(always)]
-    fn advance<const PROB_BITS: u32>(self, x: u32) -> u32 {
-        // Write 2^64 = f*rcp + d, 1 <= d <= f. Then
-        // (x+1)*rcp/2^64 = (x+1 - (x+1)*d/2^64)/f.
-        // The subtracted term is strictly between 0 and 1 for u32 x
-        // and 0 < f < 2^32, so the high half equals floor(x/f).
-        let q = (((u64::from(x) + 1) as u128 * u128::from(self.rcp)) >> 64) as u32;
-        // q*M + (x - q*f) + cum. Renormalization ensures q < 2^(32-P).
-        x + q * ((1 << PROB_BITS) - self.freq) + self.cum
+    fn set<const PROB_BITS: u32>(&mut self, freqs: &[u16]) {
+        let rcp_lut = rcp_lut();
+        let mut cum = 0u16;
+        for (s, &f) in freqs.iter().enumerate() {
+            // `rcp_lut[f]` is `floor((2^64 - 1) / f)`: the shift divides it by
+            // `2^(32 - PROB_BITS)`, and one more is the ceiling, for powers of two as well.
+            self.rcp[s] = (rcp_lut[usize::from(f)] >> (32 - PROB_BITS)) + 1;
+            self.limit[s] = (u32::from(f) << (32 - PROB_BITS)).wrapping_sub(1);
+            self.cum[s] = cum;
+            self.cmpl[s] = (1 << PROB_BITS) - f;
+            cum += f;
+        }
     }
+}
+
+/// The first `nctx` rows of the table scratch.
+fn enc_rows(rows: &mut Vec<EncRow>, nctx: usize) -> &mut [EncRow] {
+    if rows.len() < nctx {
+        rows.resize(nctx, EncRow::IDENTITY);
+    }
+    &mut rows[..nctx]
+}
+
+/// Codes `sym` on the state `x` and returns the new state. The words of the stream are written
+/// from the last to the first: `words + *head` is where it starts so far, and the word below
+/// is written whether the state gives one up or not, so that nothing depends on a branch.
+///
+/// # Safety
+/// `*head` is at least 1 and `words + *head - 1` is valid for writes.
+#[inline(always)]
+unsafe fn enc_step<const PROB_BITS: u32>(
+    x: u32,
+    row: &EncRow,
+    sym: u8,
+    words: *mut u16,
+    head: &mut usize,
+) -> u32 {
+    let s = usize::from(sym);
+    // SAFETY: the caller's contract.
+    unsafe { words.add(*head - 1).write((x as u16).to_le()) };
+    let keep = row.limit[s] >= x;
+    *head = *head - 1 + usize::from(keep);
+    let x = core::hint::select_unpredictable(keep, x, x >> 16);
+    // `x < f * 2^(32 - P)` here. `rcp` exceeds `2^(32 + P) / f` by less than 1, so the product
+    // stays below 2^64 and the quotient is too high by less than `f / 2^(2P) <= 1 / f`: not
+    // enough to reach the next integer.
+    let q = ((u64::from(x) * row.rcp[s]) >> (32 + PROB_BITS)) as u32;
+    // `q * M + (x - q * f) + cum`.
+    x + u32::from(row.cum[s]) + q * u32::from(row.cmpl[s])
+}
+
+/// Makes room for the at most `n` words of a stream and returns where [`enc_step`] writes them.
+fn word_room(scratch_u16: &mut Vec<u16>, n: usize) -> *mut u16 {
+    scratch_u16.clear();
+    scratch_u16.reserve(n + 16);
+    scratch_u16.as_mut_ptr()
+}
+
+/// Appends the size of the payload, the final states and the words `head..n`.
+///
+/// # Safety
+/// [`enc_step`] wrote every word in `words + head..words + n`.
+unsafe fn put_payload(out: &mut Vec<u8>, st: &[u32], words: *const u16, head: usize, n: usize) {
+    // SAFETY: the caller's contract; an initialized `u16` is two valid bytes.
+    let bytes = unsafe { core::slice::from_raw_parts(words.add(head).cast::<u8>(), 2 * (n - head)) };
+    put_u32(out, (4 * st.len() + bytes.len()) as u32);
+    for &x in st {
+        put_u32(out, x);
+    }
+    out.extend_from_slice(bytes);
+}
+
+/// How often each byte value occurs in `src`.
+///
+/// Four tables take turns: with one, a repeated byte waits for its own last count to leave
+/// the store buffer. Under 512 bytes, clearing and adding up the tables costs more.
+pub(super) fn byte_counts(src: &[u8]) -> [u32; 256] {
+    let mut counts = [0u32; 256];
+    if src.len() < 512 {
+        for &b in src {
+            counts[usize::from(b)] += 1;
+        }
+        return counts;
+    }
+    let mut turns = [[0u32; 256]; 4];
+    let (quads, rest) = src.as_chunks::<4>();
+    for quad in quads {
+        turns[0][usize::from(quad[0])] += 1;
+        turns[1][usize::from(quad[1])] += 1;
+        turns[2][usize::from(quad[2])] += 1;
+        turns[3][usize::from(quad[3])] += 1;
+    }
+    for &b in rest {
+        turns[0][usize::from(b)] += 1;
+    }
+    for (s, count) in counts.iter_mut().enumerate() {
+        *count = turns[0][s] + turns[1][s] + turns[2][s] + turns[3][s];
+    }
+    counts
 }
 
 /// Reusable scratch buffers for multi-context rANS encoding (avoids per-call Vec alloc/free).
 pub struct Rans2CtxScratch {
     counts: Vec<u32>,
-    enc: Vec<EncSym>,
+    enc: Vec<EncRow>,
 }
 
 impl Rans2CtxScratch {
@@ -2241,64 +2535,101 @@ impl Default for Rans2CtxScratch {
 /// Fills one symbol run of the packed decode LUT; `dst.len()` is the symbol frequency.
 #[inline(always)]
 fn fill_lut_run(dst: &mut [u32], sym: u32) {
-    let freq = dst.len() as u32;
     // Packed LUT layout: bits [0..7] = sym, bits [8..19] = bias (0..4095), bits [20..31] = freq (1..4095).
     // Placing freq in the top 12 bits removes `& 0xFFF` from the multiply critical path.
-    let base = sym | (freq << 20);
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-    let k = {
-        let mut k: u32 = 0;
-        use core::arch::x86_64::*;
-        if freq >= 8 {
-            let lim = freq & !7u32;
-            let p = dst.as_mut_ptr();
-            // SAFETY: AVX2 is statically enabled for this build (cfg above), so calling the
-            // `#[target_feature(enable = "avx2")]` intrinsics is sound; each 32-byte unaligned
-            // store covers `k..k + 8` with `k + 8 <= lim <= dst.len()`.
-            unsafe {
-                let mut v = _mm256_add_epi32(
-                    _mm256_set1_epi32(base as i32),
-                    _mm256_setr_epi32(0, 1 << 8, 2 << 8, 3 << 8, 4 << 8, 5 << 8, 6 << 8, 7 << 8),
-                );
-                let step = _mm256_set1_epi32(8 << 8);
-                while k < lim {
-                    _mm256_storeu_si256(p.add(k as usize) as *mut __m256i, v);
-                    v = _mm256_add_epi32(v, step);
-                    k += 8;
-                }
-            }
-        }
-        k
-    };
-    #[cfg(all(target_arch = "x86_64", target_feature = "sse2", not(target_feature = "avx2")))]
-    let k = {
-        let mut k: u32 = 0;
-        use core::arch::x86_64::*;
-        if freq >= 4 {
-            let lim = freq & !3u32;
-            let p = dst.as_mut_ptr();
-            // SAFETY: SSE2 is statically enabled for this build (cfg above); each 16-byte unaligned
-            // store covers `k..k + 4` with `k + 4 <= lim <= dst.len()`.
-            unsafe {
-                let mut v = _mm_add_epi32(
-                    _mm_set1_epi32(base as i32),
-                    _mm_setr_epi32(0, 1 << 8, 2 << 8, 3 << 8),
-                );
-                let step = _mm_set1_epi32(4 << 8);
-                while k < lim {
-                    _mm_storeu_si128(p.add(k as usize) as *mut __m128i, v);
-                    v = _mm_add_epi32(v, step);
-                    k += 4;
-                }
-            }
-        }
-        k
-    };
-    #[cfg(not(all(target_arch = "x86_64", any(target_feature = "avx2", target_feature = "sse2"))))]
-    let k: u32 = 0;
-    for (slot, kk) in dst[k as usize..].iter_mut().zip(k..) {
-        *slot = base | (kk << 8);
+    let base = sym | ((dst.len() as u32) << 20);
+    for (slot, k) in dst.iter_mut().zip(0u32..) {
+        *slot = base | (k << 8);
     }
+}
+
+/// Fills a packed decode LUT; the frequencies add up to its length.
+fn fill_lut(lut: &mut [u32], freqs: &[u16]) {
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx2") {
+        // SAFETY: the CPU has AVX2.
+        return unsafe { fill_lut_avx2(lut, freqs) };
+    }
+    fill_lut_blocks(lut, freqs);
+}
+
+/// [`fill_lut_blocks`] compiled for AVX2, in builds for the x86-64 baseline too.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn fill_lut_avx2(lut: &mut [u32], freqs: &[u16]) {
+    fill_lut_blocks(lut, freqs);
+}
+
+/// Writes whole blocks of 16 slots, past the end of a run: the next runs overwrite the rest.
+/// Most runs take one block, so their length costs no branch miss.
+#[inline(always)]
+fn fill_lut_blocks(lut: &mut [u32], freqs: &[u16]) {
+    let mut start = 0usize;
+    for (s, &f) in freqs.iter().enumerate() {
+        let end = start + usize::from(f);
+        if end + 16 <= lut.len() {
+            let mut base = s as u32 | (u32::from(f) << 20);
+            let mut at = start;
+            loop {
+                for (slot, k) in lut[at..at + 16].iter_mut().zip(0u32..) {
+                    *slot = base + (k << 8);
+                }
+                at += 16;
+                if at >= end {
+                    break;
+                }
+                base += 16 << 8;
+            }
+        } else {
+            // Slicing enforces the sum invariant; validated tables never exceed `lut.len()`.
+            fill_lut_run(&mut lut[start..end], s as u32);
+        }
+        start = end;
+    }
+}
+
+/// Keeps the state of one decoder lane in a general register.
+///
+/// Where AVX2 is enabled at compile time, LLVM packs the four lanes into one vector, then takes
+/// them apart again for the table loads, and decoding takes more than twice as long. The empty
+/// `asm!` hides the states from that pass and emits no instruction.
+#[inline(always)]
+fn scalar_lane(x: u32) -> u32 {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    {
+        let mut x = x;
+        // SAFETY: the template is empty, so `x` keeps its value and nothing else is touched.
+        unsafe {
+            core::arch::asm!("/* {0:e} */", inout(reg) x, options(pure, nomem, nostack, preserves_flags));
+        }
+        x
+    }
+    #[cfg(not(all(target_arch = "x86_64", not(miri))))]
+    x
+}
+
+/// Renormalize one lane, returning its new state and the number of 16-bit words
+/// consumed. The caller has room to read a word even when the lane skips it.
+/// The fixed shift and select avoid both a variable shift and a branch on the state.
+#[inline(always)]
+pub(super) fn renorm(x: u32, word: u16) -> (u32, usize) {
+    let refill = x < RANS_L;
+    let next = core::hint::select_unpredictable(refill, (x << 16) | u32::from(word), x);
+    (next, usize::from(refill))
+}
+
+/// Moves the state `x` past the symbol of its table entry `e`. `taken` counts the 16-bit words
+/// of the stream at `words` used so far; the next one is read whether the state takes it or not.
+///
+/// # Safety
+/// `words + 2 * *taken` is valid for reads of 2 bytes.
+#[inline(always)]
+unsafe fn dec_step<const PROB_BITS: u32>(x: u32, e: u32, words: *const u8, taken: &mut usize) -> u32 {
+    let x = scalar_lane((e >> 20) * (x >> PROB_BITS) + ((e >> 8) & 0xFFF));
+    // SAFETY: the caller's contract.
+    let (next, used) = renorm(x, unsafe { get_u16_ptr(words.add(2 * *taken)) });
+    *taken += used;
+    next
 }
 
 /// Packed decode table: 1 u32 per slot.
@@ -2322,20 +2653,11 @@ impl<const PROB_BITS: u32> RansDecTable<PROB_BITS> {
 
     /// Builds the LUT from frequencies validated by `read_rans_table` (sum == `1 << PROB_BITS`).
     pub fn init(&mut self, freqs: &[u16]) {
-        let mut c: usize = 0;
-        for (s, &fr) in freqs.iter().enumerate() {
-            let f = fr as usize;
-            if f == 0 {
-                continue;
-            }
-            // Slicing enforces the sum invariant; validated tables never exceed `lut.len()`.
-            fill_lut_run(&mut self.lut[c..c + f], s as u32);
-            c += f;
-        }
+        fill_lut(&mut self.lut, freqs);
     }
 }
 
-/// 4-way interleaved rANS encode using exact high-half reciprocal multiplication.
+/// 4-way interleaved rANS encode using exact reciprocal multiplication.
 pub fn rans4_encode<const PROB_BITS: u32>(
     src: &[u8],
     nsym: usize,
@@ -2353,19 +2675,28 @@ pub(super) fn rans4_encode_with_hist<const PROB_BITS: u32>(
     prev: Option<&[u16]>,
     next: Option<(&mut bool, &mut [u16])>,
 ) {
+    let counts = byte_counts(src);
+    let effort = TableEffort::Full;
+    rans4_encode_counted::<PROB_BITS>(src, &counts[..nsym], effort, out, scratch_u16, prev, next);
+}
+
+/// [`rans4_encode_with_hist`] for symbols already counted: `counts[s]` is how often `s` occurs
+/// in `src`, and no symbol of `src` is `counts.len()` or more.
+pub(super) fn rans4_encode_counted<const PROB_BITS: u32>(
+    src: &[u8],
+    counts: &[u32],
+    effort: TableEffort,
+    out: &mut Vec<u8>,
+    scratch_u16: &mut Vec<u16>,
+    prev: Option<&[u16]>,
+    next: Option<(&mut bool, &mut [u16])>,
+) {
     let n = src.len();
-    let mut counts = [0u32; 256];
-    for &b in src {
-        counts[b as usize] += 1;
-    }
+    let nsym = counts.len();
+    debug_assert_eq!(counts.iter().map(|&c| c as usize).sum::<usize>(), n);
     let mut freqs = [0u16; 256];
-    let (active, _) = choose_and_write_table::<PROB_BITS, false>(
-        &counts[..nsym],
-        &mut freqs[..nsym],
-        prev,
-        out,
-        true,
-    );
+    let (active, _) =
+        put_table::<PROB_BITS, false>(effort, counts, &mut freqs[..nsym], prev, out, true);
     if active >= 2 {
         if let Some((nv, nf)) = next {
             nf[..nsym].copy_from_slice(&freqs[..nsym]);
@@ -2376,111 +2707,31 @@ pub(super) fn rans4_encode_with_hist<const PROB_BITS: u32>(
         return;
     }
 
-    let mut syms = [EncSym::default(); 256];
-    let mut c: u32 = 0;
-    for (es, &fr) in syms.iter_mut().zip(&freqs[..nsym]) {
-        let f = fr as u32;
-        *es = EncSym::new(f, c);
-        c += f;
-    }
+    let mut row = EncRow::IDENTITY;
+    row.set::<PROB_BITS>(&freqs[..nsym]);
 
-    const RANS_L: u32 = 1u32 << 16;
-    let xmax_shift: u32 = 32 - PROB_BITS;
-
-    let mut st = [RANS_L; 4];
-    scratch_u16.clear();
-    if scratch_u16.capacity() < n + 16 {
-        scratch_u16.reserve(n + 16 - scratch_u16.len());
-    }
-
-    let mut slen: usize = 0;
-    // SAFETY: every `src_p.add(i)` uses `i < n == src.len()`; `syms`/`st` indices are a `u8`
-    // (< 256) and `i & 3` (< 4). Each symbol emits at most one u16 (x < 2^32 and
-    // `x_max >= 2^16` for PROB_BITS <= 16), so `slen <= n < capacity (>= n + 16)` for every
-    // `sp.add(slen)` write, and `set_len(slen)` only exposes written elements.
+    let words = word_room(scratch_u16, n);
+    let mut head = n;
+    // SAFETY: a step lowers `head` by at most 1, so before each of the `n` steps `head >= 1`, and
+    // `head - 1 < n` is in the room `word_room` made. `src_p.add(i)` uses `i < n == src.len()`.
+    // What `put_payload` reads was written: `head` only passes over words a step wrote.
     unsafe {
-        let sp = scratch_u16.as_mut_ptr();
         let src_p = src.as_ptr();
-
-        // Tail: indices from n-1 down to n & !3.
-        let n4 = n & !3usize;
+        let mut st = [RANS_L; 4];
         let mut i = n;
-        while i > n4 {
+        while !i.is_multiple_of(4) {
             i -= 1;
-            let lane = i & 3;
-            let s = *src_p.add(i) as usize;
-            let es = *syms.get_unchecked(s);
-            let mut x = *st.get_unchecked(lane);
-            let x_max = es.freq << xmax_shift;
-            if x >= x_max {
-                *sp.add(slen) = (x & 0xFFFF) as u16;
-                slen += 1;
-                x >>= 16;
-            }
-            *st.get_unchecked_mut(lane) = es.advance::<PROB_BITS>(x);
+            st[i % 4] = enc_step::<PROB_BITS>(st[i % 4], &row, *src_p.add(i), words, &mut head);
         }
-
-        // 4-way unrolled register loop: i-1 (lane 3), i-2 (lane 2), i-3 (lane 1), i-4 (lane 0).
-        let (mut s0, mut s1, mut s2, mut s3) = (st[0], st[1], st[2], st[3]);
-        while i >= 4 {
+        let [mut s0, mut s1, mut s2, mut s3] = st;
+        while i > 0 {
             i -= 4;
-            let es3 = *syms.get_unchecked(*src_p.add(i + 3) as usize);
-            if s3 >= (es3.freq << xmax_shift) {
-                *sp.add(slen) = (s3 & 0xFFFF) as u16;
-                slen += 1;
-                s3 >>= 16;
-            }
-            s3 = es3.advance::<PROB_BITS>(s3);
-
-            let es2 = *syms.get_unchecked(*src_p.add(i + 2) as usize);
-            if s2 >= (es2.freq << xmax_shift) {
-                *sp.add(slen) = (s2 & 0xFFFF) as u16;
-                slen += 1;
-                s2 >>= 16;
-            }
-            s2 = es2.advance::<PROB_BITS>(s2);
-
-            let es1 = *syms.get_unchecked(*src_p.add(i + 1) as usize);
-            if s1 >= (es1.freq << xmax_shift) {
-                *sp.add(slen) = (s1 & 0xFFFF) as u16;
-                slen += 1;
-                s1 >>= 16;
-            }
-            s1 = es1.advance::<PROB_BITS>(s1);
-
-            let es0 = *syms.get_unchecked(*src_p.add(i) as usize);
-            if s0 >= (es0.freq << xmax_shift) {
-                *sp.add(slen) = (s0 & 0xFFFF) as u16;
-                slen += 1;
-                s0 >>= 16;
-            }
-            s0 = es0.advance::<PROB_BITS>(s0);
+            s3 = enc_step::<PROB_BITS>(s3, &row, *src_p.add(i + 3), words, &mut head);
+            s2 = enc_step::<PROB_BITS>(s2, &row, *src_p.add(i + 2), words, &mut head);
+            s1 = enc_step::<PROB_BITS>(s1, &row, *src_p.add(i + 1), words, &mut head);
+            s0 = enc_step::<PROB_BITS>(s0, &row, *src_p.add(i), words, &mut head);
         }
-        st = [s0, s1, s2, s3];
-        scratch_u16.set_len(slen);
-    }
-
-    let payload_bytes = 16u32 + (slen as u32) * 2;
-    put_u32(out, payload_bytes);
-    for &s in &st {
-        put_u32(out, s);
-    }
-    let base = out.len();
-    out.reserve(slen * 2);
-    // SAFETY: `reserve` guarantees capacity for `base + 2 * slen` bytes; we write exactly
-    // `2 * slen` bytes after `base` (reading `scratch_u16[0..slen]`) before `set_len`.
-    unsafe {
-        let mut dst = out.as_mut_ptr().add(base);
-        let sp = scratch_u16.as_ptr();
-        let mut k = slen;
-        while k > 0 {
-            k -= 1;
-            let w = (*sp.add(k)).to_le_bytes();
-            *dst = w[0];
-            *dst.add(1) = w[1];
-            dst = dst.add(2);
-        }
-        out.set_len(base + slen * 2);
+        put_payload(out, &[s0, s1, s2, s3], words, head, n);
     }
 }
 
@@ -2569,158 +2820,62 @@ pub(super) fn rans4_decode_prefix_with_hist<const PROB_BITS: u32>(
     tab.init(&freqs[..nsym]);
 
     let mask: u32 = (1u32 << PROB_BITS) - 1;
-    const RANS_L: u32 = 1u32 << 16;
 
+    let avail = (payload_bytes - 16) / 2;
     // SAFETY: `sp_start + payload_bytes <= data.len()` and `payload_bytes >= 16` cover the
-    // four initial u32 loads. Stream loads are guarded by `send - sp`: the 8-symbol loop needs
-    // >= 16 bytes for two u64 loads (sp advances <= 8 between them), the 4-symbol loop >= 8
-    // for one u64, the scalar tail >= 2 for one u16. LUT indices are `& mask` (< 1 << PROB_BITS
-    // <= lut.len(), enforced by `tab.init`). Output stores stay below `n <= dst.len()`.
+    // four initial u32 loads and the `avail` words after them. A step reads word `taken`: the
+    // 8-symbol loop starts with 8 words left and its steps take at most one each, the checked
+    // loop compares first. LUT indices are `& mask` (< 1 << PROB_BITS <= lut.len(), enforced
+    // by `tab.init`). Output stores stay below `n <= dst.len()`.
     unsafe {
-        let base_ptr = data.as_ptr();
-        let mut sp = base_ptr.add(sp_start);
-        let send = base_ptr.add(send_off);
-        let mut s0 = get_u32_ptr(sp);
-        let mut s1 = get_u32_ptr(sp.add(4));
-        let mut s2 = get_u32_ptr(sp.add(8));
-        let mut s3 = get_u32_ptr(sp.add(12));
-        sp = sp.add(16);
+        let states = data.as_ptr().add(sp_start);
+        let words = states.add(16);
+        let mut s0 = get_u32_ptr(states);
+        let mut s1 = get_u32_ptr(states.add(4));
+        let mut s2 = get_u32_ptr(states.add(8));
+        let mut s3 = get_u32_ptr(states.add(12));
 
         let lut = tab.lut.as_ptr();
         let dst_p = dst.as_mut_ptr();
+        let mut taken = 0usize;
+        let mut i = 0usize;
 
-        let mut i: usize = 0;
-        let n8 = n & !7usize;
-        while i < n8 && (send as usize) - (sp as usize) >= 16 {
-            // First 4 symbols
-            let e0 = *lut.add((s0 & mask) as usize);
-            let e1 = *lut.add((s1 & mask) as usize);
-            let e2 = *lut.add((s2 & mask) as usize);
-            let e3 = *lut.add((s3 & mask) as usize);
-            let lo = (e0 & 0xFF)
-                | ((e1 & 0xFF) << 8)
-                | ((e2 & 0xFF) << 16)
-                | ((e3 & 0xFF) << 24);
-
-            s0 = (e0 >> 20) * (s0 >> PROB_BITS) + ((e0 >> 8) & 0xFFF);
-            s1 = (e1 >> 20) * (s1 >> PROB_BITS) + ((e1 >> 8) & 0xFFF);
-            s2 = (e2 >> 20) * (s2 >> PROB_BITS) + ((e2 >> 8) & 0xFFF);
-            s3 = (e3 >> 20) * (s3 >> PROB_BITS) + ((e3 >> 8) & 0xFFF);
-
-            let raw = get_u64_ptr(sp);
-            let m0 = (s0 < RANS_L) as u32;
-            let m1 = (s1 < RANS_L) as u32;
-            let m2 = (s2 < RANS_L) as u32;
-            let m3 = (s3 < RANS_L) as u32;
-            let m01 = m0 + m1;
-            let m23 = m2 + m3;
-            let w0 = (raw & 0xFFFF) as u32;
-            let w1 = ((raw >> (m0 << 4)) & 0xFFFF) as u32;
-            let w2 = ((raw >> (m01 << 4)) & 0xFFFF) as u32;
-            let w3 = ((raw >> ((m01 + m2) << 4)) & 0xFFFF) as u32;
-            s0 = if m0 != 0 { (s0 << 16) | w0 } else { s0 };
-            s1 = if m1 != 0 { (s1 << 16) | w1 } else { s1 };
-            s2 = if m2 != 0 { (s2 << 16) | w2 } else { s2 };
-            s3 = if m3 != 0 { (s3 << 16) | w3 } else { s3 };
-            sp = sp.add(((m01 + m23) as usize) << 1);
-
-            // Second 4 symbols
-            let f0 = *lut.add((s0 & mask) as usize);
-            let f1 = *lut.add((s1 & mask) as usize);
-            let f2 = *lut.add((s2 & mask) as usize);
-            let f3 = *lut.add((s3 & mask) as usize);
-            let hi = (f0 & 0xFF)
-                | ((f1 & 0xFF) << 8)
-                | ((f2 & 0xFF) << 16)
-                | ((f3 & 0xFF) << 24);
-            let out8 = (lo as u64) | ((hi as u64) << 32);
-            core::ptr::write_unaligned(dst_p.add(i) as *mut u64, out8.to_le());
-
-            s0 = (f0 >> 20) * (s0 >> PROB_BITS) + ((f0 >> 8) & 0xFFF);
-            s1 = (f1 >> 20) * (s1 >> PROB_BITS) + ((f1 >> 8) & 0xFFF);
-            s2 = (f2 >> 20) * (s2 >> PROB_BITS) + ((f2 >> 8) & 0xFFF);
-            s3 = (f3 >> 20) * (s3 >> PROB_BITS) + ((f3 >> 8) & 0xFFF);
-
-            let raw2 = get_u64_ptr(sp);
-            let n0 = (s0 < RANS_L) as u32;
-            let n1 = (s1 < RANS_L) as u32;
-            let n2 = (s2 < RANS_L) as u32;
-            let n3 = (s3 < RANS_L) as u32;
-            let n01 = n0 + n1;
-            let n23 = n2 + n3;
-            let v0 = (raw2 & 0xFFFF) as u32;
-            let v1 = ((raw2 >> (n0 << 4)) & 0xFFFF) as u32;
-            let v2 = ((raw2 >> (n01 << 4)) & 0xFFFF) as u32;
-            let v3 = ((raw2 >> ((n01 + n2) << 4)) & 0xFFFF) as u32;
-            s0 = if n0 != 0 { (s0 << 16) | v0 } else { s0 };
-            s1 = if n1 != 0 { (s1 << 16) | v1 } else { s1 };
-            s2 = if n2 != 0 { (s2 << 16) | v2 } else { s2 };
-            s3 = if n3 != 0 { (s3 << 16) | v3 } else { s3 };
-            sp = sp.add(((n01 + n23) as usize) << 1);
-
+        macro_rules! lane {
+            ($s:ident, $i:expr) => {{
+                let e = *lut.add(($s & mask) as usize);
+                *dst_p.add($i) = e as u8;
+                $s = dec_step::<PROB_BITS>($s, e, words, &mut taken);
+            }};
+        }
+        while i + 8 <= n && taken + 8 <= avail {
+            lane!(s0, i);
+            lane!(s1, i + 1);
+            lane!(s2, i + 2);
+            lane!(s3, i + 3);
+            lane!(s0, i + 4);
+            lane!(s1, i + 5);
+            lane!(s2, i + 6);
+            lane!(s3, i + 7);
             i += 8;
         }
-        let n4 = n & !3usize;
-        while i < n4 && (send as usize) - (sp as usize) >= 8 {
-            let e0 = *lut.add((s0 & mask) as usize);
-            let e1 = *lut.add((s1 & mask) as usize);
-            let e2 = *lut.add((s2 & mask) as usize);
-            let e3 = *lut.add((s3 & mask) as usize);
-            let out4 = (e0 & 0xFF)
-                | ((e1 & 0xFF) << 8)
-                | ((e2 & 0xFF) << 16)
-                | ((e3 & 0xFF) << 24);
-            core::ptr::write_unaligned(dst_p.add(i) as *mut u32, out4.to_le());
 
-            s0 = (e0 >> 20) * (s0 >> PROB_BITS) + ((e0 >> 8) & 0xFFF);
-            s1 = (e1 >> 20) * (s1 >> PROB_BITS) + ((e1 >> 8) & 0xFFF);
-            s2 = (e2 >> 20) * (s2 >> PROB_BITS) + ((e2 >> 8) & 0xFFF);
-            s3 = (e3 >> 20) * (s3 >> PROB_BITS) + ((e3 >> 8) & 0xFFF);
-
-            // Single 64-bit load breaks the 4-way serialized `sp` dependency chain.
-            let raw = get_u64_ptr(sp);
-            let m0 = (s0 < RANS_L) as u32;
-            let m1 = (s1 < RANS_L) as u32;
-            let m2 = (s2 < RANS_L) as u32;
-            let m3 = (s3 < RANS_L) as u32;
-
-            let sh1 = m0 << 4;
-            let m01 = m0 + m1;
-            let sh2 = m01 << 4;
-            let m012 = m01 + m2;
-            let sh3 = m012 << 4;
-
-            let w0 = (raw & 0xFFFF) as u32;
-            let w1 = ((raw >> sh1) & 0xFFFF) as u32;
-            let w2 = ((raw >> sh2) & 0xFFFF) as u32;
-            let w3 = ((raw >> sh3) & 0xFFFF) as u32;
-
-            s0 = if m0 != 0 { (s0 << 16) | w0 } else { s0 };
-            s1 = if m1 != 0 { (s1 << 16) | w1 } else { s1 };
-            s2 = if m2 != 0 { (s2 << 16) | w2 } else { s2 };
-            s3 = if m3 != 0 { (s3 << 16) | w3 } else { s3 };
-            sp = sp.add(((m012 + m3) as usize) << 1);
-
-            i += 4;
-        }
         let mut st = [s0, s1, s2, s3];
         while i < n {
-            let lane = i & 3;
-            let mut x = st[lane];
+            let mut x = st[i % 4];
             let e = *lut.add((x & mask) as usize);
             *dst_p.add(i) = e as u8;
             x = (e >> 20) * (x >> PROB_BITS) + ((e >> 8) & 0xFFF);
             if x < RANS_L {
-                if (send as usize) - (sp as usize) < 2 {
+                if taken == avail {
                     return false;
                 }
-                x = (x << 16) | (get_u16_ptr(sp) as u32);
-                sp = sp.add(2);
+                x = (x << 16) | u32::from(get_u16_ptr(words.add(2 * taken)));
+                taken += 1;
             }
-            st[lane] = x;
+            st[i % 4] = x;
             i += 1;
         }
-        !full || sp == send
+        !full || 2 * taken == payload_bytes - 16
     }
 }
 
@@ -2748,8 +2903,18 @@ pub(super) fn encode_ctx<const PROB_BITS: u32, const CLASS: bool>(
     prev: Option<(&[u8; 64], &[[u16; 256]; 64])>,
     mut next: Option<(&mut [u8; 64], &mut [[u16; 256]; 64])>,
 ) {
-    const RANS_L: u32 = 1u32 << 16;
-    let xmax_shift: u32 = 32 - PROB_BITS;
+    if CLASS && PROB_BITS != 10 {
+        return encode_ctx::<PROB_BITS, false>(
+            syms,
+            ctxs,
+            nctx,
+            out,
+            scratch_u16,
+            ctx_scratch,
+            prev,
+            next,
+        );
+    }
     let n = syms.len();
     assert!(nctx <= 64 && ctxs.len() >= n);
 
@@ -2767,11 +2932,7 @@ pub(super) fn encode_ctx<const PROB_BITS: u32, const CLASS: bool>(
         counts[((c as usize) << 8) | s as usize] += 1;
     }
 
-    if ctx_scratch.enc.len() < needed {
-        ctx_scratch.enc.resize(needed, EncSym::default());
-    }
-    let enc = &mut ctx_scratch.enc[..needed];
-    let mut is_single = [0u8; 64];
+    let enc = enc_rows(&mut ctx_scratch.enc, nctx);
     let mut freqs = [0u16; 256];
 
     for c in 0..nctx {
@@ -2786,81 +2947,42 @@ pub(super) fn encode_ctx<const PROB_BITS: u32, const CLASS: bool>(
             PROB_BITS < 12,
         );
         if act <= 1 {
-            is_single[c] = 1;
+            enc[c] = EncRow::IDENTITY;
         } else {
             if let Some((npb, nf)) = next.as_mut() {
                 nf[c].copy_from_slice(&freqs);
                 npb[c] = PROB_BITS as u8;
             }
-            let mut acc: u32 = 0;
-            let dst = &mut enc[c * 256..(c + 1) * 256];
-            for (es, &fr) in dst.iter_mut().zip(&freqs) {
-                let f = fr as u32;
-                *es = EncSym::new(f, acc);
-                acc += f;
-            }
+            enc[c].set::<PROB_BITS>(&freqs);
         }
     }
 
-    let mut st = [RANS_L; 2];
-    scratch_u16.clear();
-    if scratch_u16.capacity() < n + 16 {
-        scratch_u16.reserve(n + 16 - scratch_u16.len());
-    }
-
-    let mut slen: usize = 0;
-    // SAFETY: `i < n <= syms.len(), ctxs.len()`; every `c < nctx <= 64` (proven by the checked
-    // histogram above), so `single_p.add(c)` is within `is_single` and
-    // `c * 256 + sym < nctx * 256 == enc.len()`; `lane < 2`. At most one u16 is emitted per
-    // symbol, so `slen <= n < capacity` and `set_len(slen)` exposes only written elements.
+    let words = word_room(scratch_u16, n);
+    let mut head = n;
+    // SAFETY: `i < n <= syms.len(), ctxs.len()`, and every `ctxs[i] < nctx == enc.len()` (proven
+    // by the checked histogram above). Writes and `put_payload`: as in `rans4_encode_with_hist`.
     unsafe {
-        let sp = scratch_u16.as_mut_ptr();
         let sym_p = syms.as_ptr();
         let ctx_p = ctxs.as_ptr();
         let enc_p = enc.as_ptr();
-        let single_p = is_single.as_ptr();
-
+        macro_rules! put {
+            ($s:ident, $i:expr) => {{
+                let row = &*enc_p.add(usize::from(*ctx_p.add($i)));
+                $s = enc_step::<PROB_BITS>($s, row, *sym_p.add($i), words, &mut head);
+            }};
+        }
+        let (mut s0, mut s1) = (RANS_L, RANS_L);
         let mut i = n;
-        while i > 0 {
+        if !i.is_multiple_of(2) {
             i -= 1;
-            let c = *ctx_p.add(i) as usize;
-            if *single_p.add(c) != 0 {
-                continue;
-            }
-            let lane = i & 1;
-            let es = *enc_p.add(c * 256 + (*sym_p.add(i) as usize));
-            let mut x = *st.get_unchecked(lane);
-            let x_max = es.freq << xmax_shift;
-            if x >= x_max {
-                *sp.add(slen) = (x & 0xFFFF) as u16;
-                slen += 1;
-                x >>= 16;
-            }
-            *st.get_unchecked_mut(lane) = es.advance::<PROB_BITS>(x);
+            put!(s0, i);
         }
-        scratch_u16.set_len(slen);
-    }
-
-    let payload_bytes = 8u32 + (slen as u32) * 2;
-    put_u32(out, payload_bytes);
-    put_u32(out, st[0]);
-    put_u32(out, st[1]);
-    let base = out.len();
-    out.reserve(slen * 2);
-    // SAFETY: `reserve` guarantees capacity for `base + 2 * slen` bytes; we write exactly
-    // `2 * slen` bytes after `base` (reading `scratch_u16[0..slen]`) before `set_len`.
-    unsafe {
-        let mut dst = out.as_mut_ptr().add(base);
-        let sp = scratch_u16.as_ptr();
-        let mut k = slen;
-        while k > 0 {
-            k -= 1;
-            let w = (*sp.add(k)).to_le_bytes();
-            *dst = w[0];
-            *dst.add(1) = w[1];
-            dst = dst.add(2);
+        while i > 0 {
+            i -= 2;
+            put!(s1, i + 1);
+            put!(s0, i);
         }
-        out.set_len(base + slen * 2);
+        put_payload(out, &[s0, s1], words, head, n);
     }
 }
 
@@ -3003,15 +3125,7 @@ fn read_ctx_luts<const PROB_BITS: u32>(
                 None => true,
             };
             if need_fill {
-                let mut acc: usize = 0;
-                for (s, &fr) in freqs.iter().enumerate() {
-                    let f = fr as usize;
-                    if f == 0 {
-                        continue;
-                    }
-                    fill_lut_run(&mut lut[acc..acc + f], s as u32);
-                    acc += f;
-                }
+                fill_lut(lut, &freqs);
             }
         } else {
             if let Some((pbs, prev, synced)) = hist.as_mut() {
@@ -3020,15 +3134,7 @@ fn read_ctx_luts<const PROB_BITS: u32>(
                 synced[c] = true;
             }
             // `read_rans_table_with_prev` verified sum(freqs) == M == lut.len().
-            let mut acc: usize = 0;
-            for (s, &fr) in freqs.iter().enumerate() {
-                let f = fr as usize;
-                if f == 0 {
-                    continue;
-                }
-                fill_lut_run(&mut lut[acc..acc + f], s as u32);
-                acc += f;
-            }
+            fill_lut(lut, &freqs);
         }
     }
     true
@@ -3064,6 +3170,37 @@ pub(super) fn rans4q_class_counts(syms: &[u8], shift: u32, counts: &mut [[u32; 2
     }
 }
 
+/// [`rans4q_class_counts`] for the 8 classes of `shift` 5, with the symbol as the first index.
+pub(super) fn rans4q_class8_counts(syms: &[u8]) -> [[u32; 8]; 256] {
+    let mut counts = [0u32; 8 * 256];
+    // A symbol and the one before it, read as one number: `symbol << 3 | before >> 5`.
+    let mut count = |pair: &[u8; 2]| counts[usize::from(u16::from_le_bytes(*pair) >> 5)] += 1;
+    let q = syms.len() / 4;
+    let (a, rest) = syms.split_at(q);
+    let (b, rest) = rest.split_at(q);
+    let (c, d) = rest.split_at(q);
+    for part in [a, b, c, d] {
+        if let Some(&first) = part.first() {
+            count(&[0, first]);
+        }
+    }
+    // The four chains in turn: the same pair twice in a row waits for its own last count.
+    let ab = a.array_windows().zip(b.array_windows());
+    let cd = c.array_windows().zip(d.array_windows());
+    for ((a, b), (c, d)) in ab.zip(cd) {
+        count(a);
+        count(b);
+        count(c);
+        count(d);
+    }
+    // What the last quarter has beyond the others.
+    for pair in d[q.max(1) - 1..].array_windows() {
+        count(pair);
+    }
+    let (rows, _) = counts.as_chunks::<8>();
+    core::array::from_fn(|s| rows[s])
+}
+
 /// Codes `syms` with the quartered class coder. `counts` comes from
 /// [`rans4q_class_counts`] on the same symbols and `shift` (2 to 7).
 #[allow(clippy::too_many_arguments)]
@@ -3071,14 +3208,13 @@ pub(super) fn rans4q_class_encode<const PROB_BITS: u32>(
     syms: &[u8],
     shift: u32,
     counts: &[[u32; 256]],
+    effort: TableEffort,
     out: &mut Vec<u8>,
     scratch_u16: &mut Vec<u16>,
     ctx_scratch: &mut Rans2CtxScratch,
     prev: Option<(&[u8; 64], &[[u16; 256]; 64])>,
     mut next: Option<(&mut [u8; 64], &mut [[u16; 256]; 64])>,
 ) {
-    const RANS_L: u32 = 1u32 << 16;
-    let xmax_shift: u32 = 32 - PROB_BITS;
     let n = syms.len();
     const { assert!(PROB_BITS >= 10 && PROB_BITS <= 12) };
     assert!((2..=7).contains(&shift));
@@ -3086,103 +3222,65 @@ pub(super) fn rans4q_class_encode<const PROB_BITS: u32>(
     let counts = &counts[..nctx];
     debug_assert_eq!(counts.iter().flatten().map(|&c| c as usize).sum::<usize>(), n);
 
-    let needed = nctx * 256;
-    if ctx_scratch.enc.len() < needed {
-        ctx_scratch.enc.resize(needed, EncSym::default());
-    }
-    let enc = &mut ctx_scratch.enc[..needed];
-    let mut is_single = [false; 64];
+    let enc = enc_rows(&mut ctx_scratch.enc, nctx);
     let mut freqs = [0u16; 256];
     for (c, row) in counts.iter().enumerate() {
         let prev_row = prev.and_then(|(pbs, rows)| {
             if pbs[c] == PROB_BITS as u8 { Some(&rows[c][..]) } else { None }
         });
-        let (act, _) = choose_and_write_table::<PROB_BITS, true>(
-            row,
-            &mut freqs,
-            prev_row,
-            out,
-            PROB_BITS < 12,
-        );
+        let (act, _) = if PROB_BITS == 10 {
+            put_table::<10, true>(effort, row, &mut freqs, prev_row, out, true)
+        } else {
+            put_table::<PROB_BITS, false>(effort, row, &mut freqs, prev_row, out, PROB_BITS < 12)
+        };
         if act <= 1 {
-            is_single[c] = true;
+            enc[c] = EncRow::IDENTITY;
         } else {
             if let Some((npb, nf)) = next.as_mut() {
                 nf[c].copy_from_slice(&freqs);
                 npb[c] = PROB_BITS as u8;
             }
-            let mut acc: u32 = 0;
-            for (es, &fr) in enc[c * 256..(c + 1) * 256].iter_mut().zip(&freqs) {
-                let f = fr as u32;
-                *es = EncSym::new(f, acc);
-                acc += f;
-            }
+            enc[c].set::<PROB_BITS>(&freqs);
         }
     }
 
     let q = n / 4;
-    let mut st = [RANS_L; 4];
-    scratch_u16.clear();
-    if scratch_u16.capacity() < n + 16 {
-        scratch_u16.reserve(n + 16 - scratch_u16.len());
-    }
-
-    let mut slen: usize = 0;
+    let words = word_room(scratch_u16, n);
+    let mut head = n;
     // SAFETY: every symbol index is below `n == syms.len()`, and a symbol that is not the
     // first of its quarter has the one before it in the same slice. A class is a byte
-    // `>> shift`, below `nctx <= 64`, so `is_single[c]` and `enc[c * 256 + sym]` are in
-    // bounds. A symbol emits at most one u16 whatever its table entry holds (one `if`), so
-    // `slen <= n < capacity` and `set_len(slen)` exposes only written elements.
+    // `>> shift`, below `nctx == enc.len()`. Writes and `put_payload`: as in
+    // `rans4_encode_with_hist`.
     unsafe {
-        let sp = scratch_u16.as_mut_ptr();
         let sym_p = syms.as_ptr();
         let enc_p = enc.as_ptr();
 
-        // Codes the symbol at `$idx` on `$lane`; `$first` says it starts its quarter.
+        // Codes the symbol at `$idx` on the state `$s`; `$first` says it starts its quarter.
         macro_rules! put {
-            ($lane:expr, $idx:expr, $first:expr) => {{
+            ($s:ident, $idx:expr, $first:expr) => {{
                 let idx: usize = $idx;
-                let c = if $first { 0 } else { (*sym_p.add(idx - 1) >> shift) as usize };
-                if !*is_single.get_unchecked(c) {
-                    let es = *enc_p.add(c * 256 + *sym_p.add(idx) as usize);
-                    let mut x = st[$lane];
-                    if x >= (es.freq << xmax_shift) {
-                        *sp.add(slen) = (x & 0xFFFF) as u16;
-                        slen += 1;
-                        x >>= 16;
-                    }
-                    st[$lane] = es.advance::<PROB_BITS>(x);
-                }
+                let c = if $first { 0 } else { usize::from(*sym_p.add(idx - 1) >> shift) };
+                $s = enc_step::<PROB_BITS>($s, &*enc_p.add(c), *sym_p.add(idx), words, &mut head);
             }};
         }
 
         // The reverse of the decoding order: the symbols the last quarter has beyond the
         // others, then every position of a quarter from the last one, quarters 3 to 0.
+        let (mut s0, mut s1, mut s2, mut s3) = (RANS_L, RANS_L, RANS_L, RANS_L);
         let mut t = n;
         while t > 4 * q {
             t -= 1;
-            put!(3, t, t == 3 * q);
+            put!(s3, t, t == 3 * q);
         }
         let mut i = q;
         while i > 0 {
             i -= 1;
-            put!(3, 3 * q + i, i == 0);
-            put!(2, 2 * q + i, i == 0);
-            put!(1, q + i, i == 0);
-            put!(0, i, i == 0);
+            put!(s3, 3 * q + i, i == 0);
+            put!(s2, 2 * q + i, i == 0);
+            put!(s1, q + i, i == 0);
+            put!(s0, i, i == 0);
         }
-        scratch_u16.set_len(slen);
-    }
-
-    let payload_bytes = 16u32 + (slen as u32) * 2;
-    put_u32(out, payload_bytes);
-    for &s in &st {
-        put_u32(out, s);
-    }
-    // The words were produced last to first.
-    out.reserve(slen * 2);
-    for &w in scratch_u16.iter().rev() {
-        put_u16(out, w);
+        put_payload(out, &[s0, s1, s2, s3], words, head, n);
     }
 }
 
@@ -3219,94 +3317,71 @@ pub(super) fn rans4q_class_decode<const PROB_BITS: u32>(
     *pos = send_off;
 
     let mask: u32 = (1u32 << PROB_BITS) - 1;
-    const RANS_L: u32 = 1u32 << 16;
     // The table row of the class of a symbol starts at `(symbol >> shift) << PROB_BITS`:
     // one shift and one mask of the table entry, whose low byte is the symbol.
     let up = PROB_BITS - shift;
     let rows = (0xFFu32 >> shift) << PROB_BITS;
     let q = n / 4;
 
+    let avail = (payload_bytes - 16) / 2;
     // SAFETY: `sp_start + payload_bytes <= data.len()` and `payload_bytes >= 16` cover the
-    // four initial u32 loads. The four-symbol loop needs 8 stream bytes for its one u64 load
-    // and takes at most 8; a checked step needs 2 for its u16. A table index is a row start,
-    // at most `rows`, plus a state `& mask`: below `(256 >> shift) << PROB_BITS`, the length
-    // `read_ctx_luts` gave `luts`. Output stores are below `4 * q <= n <= dst.len()` in the
-    // loops over the quarters and below `n` after them.
+    // four initial u32 loads and the `avail` words after them. A step reads word `taken`: the
+    // four-symbol loop starts with 4 words left and its steps take at most one each, a checked
+    // step compares first. A table index is a row start, at most `rows`, plus a state
+    // `& mask`: below `(256 >> shift) << PROB_BITS`, the length `read_ctx_luts` gave `luts`.
+    // Output stores are below `4 * q <= n <= dst.len()` in the loops over the quarters and
+    // below `n` after them.
     unsafe {
-        let base_ptr = data.as_ptr();
-        let mut sp = base_ptr.add(sp_start);
-        let send = base_ptr.add(send_off);
-        let mut s0 = get_u32_ptr(sp);
-        let mut s1 = get_u32_ptr(sp.add(4));
-        let mut s2 = get_u32_ptr(sp.add(8));
-        let mut s3 = get_u32_ptr(sp.add(12));
-        sp = sp.add(16);
+        let states = data.as_ptr().add(sp_start);
+        let words = states.add(16);
+        let mut s0 = get_u32_ptr(states);
+        let mut s1 = get_u32_ptr(states.add(4));
+        let mut s2 = get_u32_ptr(states.add(8));
+        let mut s3 = get_u32_ptr(states.add(12));
 
         let lut = luts.as_ptr();
         let d0 = dst.as_mut_ptr();
         let d1 = d0.add(q);
         let d2 = d0.add(2 * q);
         let d3 = d0.add(3 * q);
-        let (mut r0, mut r1, mut r2, mut r3) = (0usize, 0usize, 0usize, 0usize);
+        let (mut r0, mut r1, mut r2, mut r3) = (lut, lut, lut, lut);
+        let mut taken = 0usize;
+        let mut i = 0usize;
 
-        let mut i: usize = 0;
-        while i < q && (send as usize) - (sp as usize) >= 8 {
-            let e0 = *lut.add(r0 + (s0 & mask) as usize);
-            let e1 = *lut.add(r1 + (s1 & mask) as usize);
-            let e2 = *lut.add(r2 + (s2 & mask) as usize);
-            let e3 = *lut.add(r3 + (s3 & mask) as usize);
-            *d0.add(i) = e0 as u8;
-            *d1.add(i) = e1 as u8;
-            *d2.add(i) = e2 as u8;
-            *d3.add(i) = e3 as u8;
-            r0 = ((e0 << up) & rows) as usize;
-            r1 = ((e1 << up) & rows) as usize;
-            r2 = ((e2 << up) & rows) as usize;
-            r3 = ((e3 << up) & rows) as usize;
-
-            s0 = (e0 >> 20) * (s0 >> PROB_BITS) + ((e0 >> 8) & 0xFFF);
-            s1 = (e1 >> 20) * (s1 >> PROB_BITS) + ((e1 >> 8) & 0xFFF);
-            s2 = (e2 >> 20) * (s2 >> PROB_BITS) + ((e2 >> 8) & 0xFFF);
-            s3 = (e3 >> 20) * (s3 >> PROB_BITS) + ((e3 >> 8) & 0xFFF);
-
-            // One 64-bit load serves the four states, as in `rans4_decode`.
-            let raw = get_u64_ptr(sp);
-            let m0 = (s0 < RANS_L) as u32;
-            let m1 = (s1 < RANS_L) as u32;
-            let m2 = (s2 < RANS_L) as u32;
-            let m3 = (s3 < RANS_L) as u32;
-            let m01 = m0 + m1;
-            let m012 = m01 + m2;
-            let w0 = (raw & 0xFFFF) as u32;
-            let w1 = ((raw >> (m0 << 4)) & 0xFFFF) as u32;
-            let w2 = ((raw >> (m01 << 4)) & 0xFFFF) as u32;
-            let w3 = ((raw >> (m012 << 4)) & 0xFFFF) as u32;
-            s0 = if m0 != 0 { (s0 << 16) | w0 } else { s0 };
-            s1 = if m1 != 0 { (s1 << 16) | w1 } else { s1 };
-            s2 = if m2 != 0 { (s2 << 16) | w2 } else { s2 };
-            s3 = if m3 != 0 { (s3 << 16) | w3 } else { s3 };
-            sp = sp.add(((m012 + m3) as usize) << 1);
+        macro_rules! lane {
+            ($s:ident, $r:ident, $d:ident) => {{
+                let e = *$r.add(($s & mask) as usize);
+                *$d.add(i) = e as u8;
+                $r = lut.add(((e << up) & rows) as usize);
+                $s = dec_step::<PROB_BITS>($s, e, words, &mut taken);
+            }};
+        }
+        while i < q && taken + 4 <= avail {
+            lane!(s0, r0, d0);
+            lane!(s1, r1, d1);
+            lane!(s2, r2, d2);
+            lane!(s3, r3, d3);
             i += 1;
         }
 
-        // Checked steps: what is left of the quarters once fewer than 8 stream bytes
-        // remain, then the symbols the last quarter has beyond the others.
+        // Checked steps: what is left of the quarters once fewer than 4 words remain, then
+        // the symbols the last quarter has beyond the others.
         let mut st = [s0, s1, s2, s3];
         let mut row = [r0, r1, r2, r3];
         macro_rules! step {
             ($lane:expr, $idx:expr) => {{
                 let lane: usize = $lane;
                 let mut x = st[lane];
-                let e = *lut.add(row[lane] + (x & mask) as usize);
+                let e = *row[lane].add((x & mask) as usize);
                 *d0.add($idx) = e as u8;
-                row[lane] = ((e << up) & rows) as usize;
+                row[lane] = lut.add(((e << up) & rows) as usize);
                 x = (e >> 20) * (x >> PROB_BITS) + ((e >> 8) & 0xFFF);
                 if x < RANS_L {
-                    if (send as usize) - (sp as usize) < 2 {
+                    if taken == avail {
                         return false;
                     }
-                    x = (x << 16) | (get_u16_ptr(sp) as u32);
-                    sp = sp.add(2);
+                    x = (x << 16) | u32::from(get_u16_ptr(words.add(2 * taken)));
+                    taken += 1;
                 }
                 st[lane] = x;
             }};
@@ -3321,7 +3396,7 @@ pub(super) fn rans4q_class_decode<const PROB_BITS: u32>(
             step!(3, t);
         }
         // Decoding must invert all four chains back to the encoder seed.
-        sp == send && st == [RANS_L; 4]
+        2 * taken == payload_bytes - 16 && st == [RANS_L; 4]
     }
 }
 
@@ -3871,18 +3946,28 @@ mod tests {
     }
 
     #[test]
-    fn reciprocal_step_matches_integer_division() {
+    fn encoder_step_matches_integer_division() {
         fn check<const P: u32>() {
             let m = 1u32 << P;
-            for f in 1..m {
-                let sym = EncSym::new(f, m - f);
-                let limit = f << (32 - P);
-                for q in [0, 1, 17, (1 << (32 - P)) - 1] {
-                    let x = q * f;
-                    for v in [x.saturating_sub(1), x, x + 1, x + f - 1, limit - 1] {
-                        if v < limit {
-                            assert_eq!(sym.advance::<P>(v), (v / f) * m + v % f + (m - f));
-                        }
+            for f in 1..=m {
+                let mut row = EncRow::IDENTITY;
+                row.set::<P>(&[(m - f) as u16, f as u16]);
+                // The first state that gives up a word; none does for a certain symbol.
+                let limit = u64::from(f) << (32 - P);
+                for q in [0, 1, 17, (1u64 << (32 - P)) - 1] {
+                    let x = q * u64::from(f);
+                    let last = x + u64::from(f) - 1;
+                    for v in [x.saturating_sub(1), x, x + 1, last, limit - 1, limit, u64::from(u32::MAX)] {
+                        let Ok(v) = u32::try_from(v) else { continue };
+                        let mut words = [0u16; 2];
+                        let mut head = 2;
+                        // SAFETY: `head` is 2 and `words` holds 2 words.
+                        let got = unsafe { enc_step::<P>(v, &row, 1, words.as_mut_ptr(), &mut head) };
+                        let spill = u64::from(v) >= limit;
+                        let x = if spill { v >> 16 } else { v };
+                        assert_eq!(got, (x / f) * m + x % f + (m - f), "f {f}, state {v}");
+                        assert_eq!(head, if spill { 1 } else { 2 }, "f {f}, state {v}");
+                        assert!(!spill || u16::from_le(words[1]) == v as u16, "f {f}, state {v}");
                     }
                 }
             }
@@ -3922,6 +4007,7 @@ mod tests {
             src,
             shift,
             &counts,
+            TableEffort::Full,
             &mut enc,
             &mut Vec::new(),
             &mut Rans2CtxScratch::new(),
@@ -4013,6 +4099,451 @@ mod tests {
             bad[at] ^= 0x5A;
             let _ = decode(&bad, src.len(), 5);
             bad[at] = enc[at];
+        }
+    }
+
+    // Reference coder: the stream format spelled out with integer divisions, one checked word
+    // and one symbol at a time. The coders above must give the same bytes and the same answers.
+
+    /// Where a symbol of a stream goes, in decoding order.
+    #[derive(Clone, Copy)]
+    struct Place {
+        lane: usize,
+        at: usize,
+        /// The symbol whose class picks the table; none at the start of a quarter.
+        after: Option<usize>,
+    }
+
+    /// `n` symbols dealt to `lanes` states in turn.
+    fn dealt(n: usize, lanes: usize) -> Vec<Place> {
+        (0..n).map(|at| Place { lane: at % lanes, at, after: None }).collect()
+    }
+
+    /// `n` symbols cut into four quarters, the last one taking the rest.
+    fn quarters(n: usize) -> Vec<Place> {
+        let q = n / 4;
+        let side_by_side = (0..4 * q).map(|k| (k % 4, k % 4 * q + k / 4));
+        side_by_side
+            .chain((4 * q..n).map(|at| (3, at)))
+            .map(|(lane, at)| Place { lane, at, after: (at != lane * q).then(|| at - 1) })
+            .collect()
+    }
+
+    /// The payload of `syms`: size, final states, words. `row` names the frequencies of a place.
+    fn reference_payload(
+        p: u32,
+        lanes: usize,
+        rows: &[[u16; 256]],
+        order: &[Place],
+        syms: &[u8],
+        row: impl Fn(&Place) -> usize,
+    ) -> Vec<u8> {
+        let mut st = vec![1u32 << 16; lanes];
+        let mut words = Vec::new();
+        for place in order.iter().rev() {
+            let freqs = &rows[row(place)];
+            let s = usize::from(syms[place.at]);
+            let f = u32::from(freqs[s]);
+            let cum: u32 = freqs[..s].iter().map(|&f| u32::from(f)).sum();
+            let mut x = st[place.lane];
+            if u64::from(x) >= u64::from(f) << (32 - p) {
+                words.push(x as u16);
+                x >>= 16;
+            }
+            st[place.lane] = ((x / f) << p) + x % f + cum;
+        }
+        let mut out = Vec::new();
+        put_u32(&mut out, (4 * lanes + 2 * words.len()) as u32);
+        for x in st {
+            put_u32(&mut out, x);
+        }
+        out.extend(words.iter().rev().flat_map(|w| w.to_le_bytes()));
+        out
+    }
+
+    /// The first symbols of a four-state stream, one per place of `order`, and whether they use
+    /// up its payload; `None` where it is malformed. `row` names the table of a place.
+    fn reference_symbols(
+        p: u32,
+        rows: &[[u16; 256]],
+        payload: &[u8],
+        order: &[Place],
+        row: impl Fn(&[u8], &Place) -> usize,
+    ) -> Option<(Vec<u8>, bool, [u32; 4])> {
+        let mut st: [u32; 4] = core::array::from_fn(|k| get_u32(&payload[4 * k..]));
+        let mut left = &payload[16..];
+        let mut out = vec![0u8; order.len()];
+        for place in order {
+            let x = st[place.lane];
+            let slot = x & ((1 << p) - 1);
+            let mut cum = 0u32;
+            let (s, f) = rows[row(&out, place)].iter().enumerate().find_map(|(s, &f)| {
+                cum += u32::from(f);
+                (slot < cum).then_some((s, u32::from(f)))
+            })?;
+            let mut x = f * (x >> p) + slot - (cum - f);
+            if x < 1 << 16 {
+                x = (x << 16) | u32::from(get_u16(left.get(..2)?));
+                left = &left[2..];
+            }
+            st[place.lane] = x;
+            out[place.at] = s as u8;
+        }
+        Some((out, left.is_empty(), st))
+    }
+
+    /// Splits off the payload that starts at `pos`, as every decoder does.
+    fn payload_at(data: &[u8], pos: usize) -> Option<&[u8]> {
+        let size = get_u32(data.get(pos..pos + 4)?) as usize;
+        if size < 16 { None } else { data.get(pos + 4..pos + 4 + size) }
+    }
+
+    const SOURCES: usize = 6;
+    /// `n` bytes of one of `SOURCES` kinds.
+    fn source(kind: usize, n: usize) -> Vec<u8> {
+        let mut x = 0x9E37_79B9_7F4A_7C15u64 ^ (n as u64) << 20 ^ kind as u64;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x >> 16
+        };
+        match kind {
+            // Uniform.
+            0 => (0..n).map(|_| next() as u8).collect(),
+            // Each symbol half as frequent as the one before.
+            1 => (0..n).map(|_| (next() | 1 << 20).trailing_zeros() as u8 * 11).collect(),
+            // One symbol; one and, past 500 bytes, a rare second.
+            2 => vec![0xC3; n],
+            3 => (0..n).map(|i| if i % 997 == 500 { 0xFF } else { 0x07 }).collect(),
+            // All 256 symbols, five of them frequent.
+            4 => (0..n).map(|i| if i < 256 { i as u8 } else { (next() % 5) as u8 }).collect(),
+            _ => class_chain(n, next() | 1),
+        }
+    }
+
+    /// Codes `src` and compares the stream with the reference, then every way to decode it.
+    fn check_rans4<const P: u32>(src: &[u8], prefixes: &[usize]) {
+        let n = src.len();
+        let mut scratch = Vec::with_capacity(n + 16);
+        let mut enc = vec![0x55; 3];
+        rans4_encode::<P>(src, 256, &mut enc, &mut scratch);
+        assert_eq!(scratch.capacity(), n + 16, "the budgeted scratch grew");
+        let mut pos = 3;
+        let mut freqs = [0u16; 256];
+        let (active, _) = read_rans_table::<P>(&enc, &mut pos, &mut freqs).unwrap();
+        if active < 2 {
+            assert_eq!(pos, enc.len());
+        } else {
+            let want = reference_payload(P, 4, &[freqs], &dealt(n, 4), src, |_| 0);
+            assert!(enc[pos..] == want, "P {P}, {n} symbols: other stream than the reference");
+        }
+        // Trailing bytes belong to the next stream.
+        let end = enc.len();
+        enc.extend([0xEE; 5]);
+        let mut tab = RansDecTable::<P>::new();
+        let mut dst = vec![0u8; n + 9];
+        for &k in prefixes.iter().chain(&[n]).filter(|&&k| k <= n) {
+            dst.fill(0xA5);
+            let mut pos = 3;
+            assert!(rans4_decode_prefix_with_hist(&enc, &mut pos, &mut dst, n, k, 256, &mut tab, None));
+            assert_eq!(pos, end, "P {P}, {k} of {n} symbols");
+            assert!(dst[..k] == src[..k], "P {P}, {k} of {n} symbols");
+            assert!(dst[k..].iter().all(|&b| b == 0xA5), "P {P}: wrote past {k} of {n} symbols");
+        }
+    }
+
+    fn rans4_matches_the_reference<const P: u32>() {
+        for n in 0..=4096usize {
+            check_rans4::<P>(&source((n + P as usize) % SOURCES, n), &[n / 2, n.saturating_sub(1)]);
+        }
+        for kind in 0..SOURCES {
+            for n in (0..40).chain([255, 256, 257, 511, 512, 513, 4096]) {
+                check_rans4::<P>(&source(kind, n), &(0..n.min(40)).collect::<Vec<_>>());
+            }
+            check_rans4::<P>(&source(kind, 65536), &[0, 1, 7, 8, 9, 4096, 65535]);
+        }
+    }
+
+    #[test]
+    fn rans4_matches_the_reference_at_10_bits() {
+        rans4_matches_the_reference::<10>();
+    }
+
+    #[test]
+    fn rans4_matches_the_reference_at_11_bits() {
+        rans4_matches_the_reference::<11>();
+    }
+
+    #[test]
+    fn rans4_matches_the_reference_at_12_bits() {
+        rans4_matches_the_reference::<12>();
+    }
+
+    /// Whether the first `k` of `n` symbols of `data` decode as the reference has it: same answer,
+    /// and the same symbols and end where they do. Gives the answer.
+    fn check_rans4_prefix<const P: u32>(
+        data: &[u8],
+        n: usize,
+        k: usize,
+        tab: &mut RansDecTable<P>,
+        what: &str,
+    ) -> bool {
+        let reference = || {
+            let mut pos = 0;
+            let mut freqs = [0u16; 256];
+            let (active, single) = read_rans_table::<P>(data, &mut pos, &mut freqs)?;
+            match active {
+                0 => return None,
+                1 => return Some((vec![single as u8; k], pos)),
+                _ => {}
+            }
+            let payload = payload_at(data, pos)?;
+            let (out, used_up, _) = reference_symbols(P, &[freqs], payload, &dealt(k, 4), |_, _| 0)?;
+            (used_up || k < n).then_some((out, pos + 4 + payload.len()))
+        };
+        let want = reference();
+        let mut dst = vec![0u8; n];
+        let mut pos = 0;
+        let ok = rans4_decode_prefix_with_hist(data, &mut pos, &mut dst, n, k, 256, tab, None);
+        assert_eq!(ok, want.is_some(), "P {P}, {what}, {k} of {n} symbols");
+        if let Some((out, end)) = want {
+            assert!(dst[..k] == out && pos == end, "P {P}, {what}, {k} of {n} symbols");
+        }
+        ok
+    }
+
+    #[test]
+    fn rans4_decoder_judges_damaged_streams_as_the_reference_does() {
+        fn check<const P: u32>(kind: usize) {
+            // The rare second symbol of source 3 comes after 500 others.
+            let n = if kind == 3 { 611 } else { 203 };
+            let src = source(kind, n);
+            let mut good = Vec::new();
+            rans4_encode::<P>(&src, 256, &mut good, &mut Vec::new());
+            let mut table = 0;
+            let (active, _) = read_rans_table::<P>(&good, &mut table, &mut [0u16; 256]).unwrap();
+            assert!(active >= 2);
+
+            let mut streams: Vec<Vec<u8>> = (0..good.len()).map(|len| good[..len].to_vec()).collect();
+            for at in 0..good.len() {
+                for flip in [0x01, 0xFF] {
+                    let mut bad = good.clone();
+                    bad[at] ^= flip;
+                    streams.push(bad);
+                }
+            }
+            // One byte or one word more than the symbols take.
+            let size = get_u32(&good[table..]);
+            for extra in [1, 2] {
+                let mut bad = good.clone();
+                bad[table..table + 4].copy_from_slice(&(size + extra).to_le_bytes());
+                bad.extend_from_slice(&[0; 2]);
+                streams.push(bad);
+            }
+            let whole = streams.len();
+            streams.push(good);
+
+            let mut tab = RansDecTable::<P>::new();
+            let mut refused = 0;
+            for (i, data) in streams.iter().enumerate() {
+                for k in [n, n - 1, n / 2] {
+                    let ok = check_rans4_prefix(data, n, k, &mut tab, &format!("source {kind}, stream {i}"));
+                    refused += usize::from(k == n && !ok);
+                    assert!(i != whole || ok);
+                }
+            }
+            // Every cut and both payloads with bytes left over, at least.
+            assert!(refused >= streams[whole].len() + 2, "P {P}, source {kind}: {refused} refused");
+        }
+        for kind in [0, 1, 3, 4, 5] {
+            check::<10>(kind);
+            check::<11>(kind);
+            check::<12>(kind);
+        }
+    }
+
+    #[test]
+    fn rans4_decoder_stops_at_the_end_of_the_payload() {
+        fn check<const P: u32>() {
+            // Symbol 9 takes all `P` bits, so in a run of it the eight lanes want a word at once.
+            let mut src = [7u8; 5000];
+            src[0] = 9;
+            let mut enc = Vec::new();
+            rans4_encode::<P>(&src, 256, &mut enc, &mut Vec::new());
+            let mut table = 0;
+            let mut freqs = [0u16; 256];
+            read_rans_table::<P>(&enc, &mut table, &mut freqs).unwrap();
+            assert_eq!(freqs[9], 1);
+            let mut tab = RansDecTable::<P>::new();
+            // Payloads of every length: in some of them only the eighth word of a group is missing.
+            for n in 48..64 {
+                let good = reference_payload(P, 4, &[freqs], &dealt(n, 4), &[9; 64], |_| 0);
+                for size in (16..good.len() - 3).step_by(2) {
+                    let mut data = enc[..table].to_vec();
+                    put_u32(&mut data, size as u32);
+                    data.extend_from_slice(&good[4..4 + size]);
+                    for k in (0..n).step_by(8).chain([n]) {
+                        let ok = check_rans4_prefix(&data, n, k, &mut tab, &format!("{size} byte payload"));
+                        assert!(k < n || ok == (size == good.len() - 4));
+                    }
+                }
+            }
+        }
+        check::<10>();
+        check::<11>();
+        check::<12>();
+    }
+
+    #[test]
+    fn context_coders_match_the_reference() {
+        /// Reads the `nctx` tables at the front of `enc`. A context with one symbol is certain.
+        fn tables<const P: u32>(enc: &[u8], nctx: usize) -> (Vec<[u16; 256]>, usize) {
+            let mut pos = 0;
+            let rows = (0..nctx)
+                .map(|_| {
+                    let mut freqs = [0u16; 256];
+                    let (active, single) = read_rans_table::<P>(enc, &mut pos, &mut freqs).unwrap();
+                    if active < 2 {
+                        freqs = [0; 256];
+                        freqs[usize::from(single as u8)] = 1 << P;
+                    }
+                    freqs
+                })
+                .collect();
+            (rows, pos)
+        }
+        fn check<const P: u32>(src: &[u8], shift: u32, scratch: &mut Rans2CtxScratch) {
+            let n = src.len();
+            let nctx = 256usize >> shift;
+            let what = format!("P {P}, shift {shift}, {n} symbols");
+
+            let mut counts = vec![[0u32; 256]; nctx];
+            rans4q_class_counts(src, shift, &mut counts);
+            let mut enc = Vec::new();
+            let mut words = Vec::with_capacity(n + 16);
+            let effort = TableEffort::Full;
+            rans4q_class_encode::<P>(
+                src, shift, &counts, effort, &mut enc, &mut words, scratch, None, None,
+            );
+            assert_eq!(words.capacity(), n + 16, "{what}: the budgeted scratch grew");
+            let (rows, pos) = tables::<P>(&enc, nctx);
+            let class =
+                |after: Option<usize>, syms: &[u8]| after.map_or(0, |at| usize::from(syms[at] >> shift));
+            let order = quarters(n);
+            let want = reference_payload(P, 4, &rows, &order, src, |place| class(place.after, src));
+            assert!(enc[pos..] == want, "{what}: other quartered stream than the reference");
+            let mut dst = vec![0u8; n];
+            let mut luts = Vec::new();
+            assert!(rans4q_class_decode::<P>(&enc, &mut 0, &mut dst, n, shift, &mut luts, None), "{what}");
+            assert!(dst == src, "{what}");
+
+            // Damaged words and states: same answer, same symbols.
+            for at in (pos + 4..enc.len()).step_by(1 + n / 8) {
+                let mut bad = enc.clone();
+                bad[at] ^= 0x10;
+                let payload = payload_at(&bad, pos).unwrap();
+                let want = reference_symbols(P, &rows, payload, &order, |out, place| class(place.after, out))
+                    .filter(|(_, used_up, st)| *used_up && *st == [1 << 16; 4]);
+                let ok = rans4q_class_decode::<P>(&bad, &mut 0, &mut dst, n, shift, &mut luts, None);
+                assert_eq!(ok, want.is_some(), "{what}, byte {at}");
+                assert!(want.is_none_or(|(out, ..)| out == dst), "{what}, byte {at}");
+            }
+
+            let ctxs: Vec<u8> = (0..n).map(|i| if i == 0 { 0 } else { src[i - 1] >> shift }).collect();
+            let mut enc = Vec::new();
+            rans2_ctx_encode::<P>(src, &ctxs, nctx, &mut enc, &mut words, scratch);
+            assert_eq!(words.capacity(), n + 16, "{what}: the budgeted scratch grew");
+            let (rows, pos) = tables::<P>(&enc, nctx);
+            let want = reference_payload(P, 2, &rows, &dealt(n, 2), src, |place| usize::from(ctxs[place.at]));
+            assert!(enc[pos..] == want, "{what}: other two-state stream than the reference");
+        }
+        // One scratch for all: rows of a stream must not show in the next.
+        let mut scratch = Rans2CtxScratch::new();
+        for kind in 0..SOURCES {
+            for n in (0..10).chain([17, 64, 1001, 2051]) {
+                let src = source(kind, n);
+                for shift in 2..=7 {
+                    check::<10>(&src, shift, &mut scratch);
+                    if shift >= 3 {
+                        check::<11>(&src, shift, &mut scratch);
+                    }
+                    if shift >= 4 {
+                        check::<12>(&src, shift, &mut scratch);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn decode_tables_are_exact_with_and_without_avx2() {
+        fn check<const P: u32>(freqs: &[u16]) {
+            let want: Vec<u32> = (0u32..)
+                .zip(freqs)
+                .flat_map(|(s, &f)| (0..u32::from(f)).map(move |k| s | (k << 8) | (u32::from(f) << 20)))
+                .collect();
+            assert_eq!(want.len(), 1 << P);
+            // What a table held before must not show.
+            let mut lut = vec![u32::MAX; 1 << P];
+            fill_lut_blocks(&mut lut, freqs);
+            assert!(lut == want, "P {P}, blocks: {freqs:?}");
+            #[cfg(target_arch = "x86_64")]
+            if std::is_x86_feature_detected!("avx2") {
+                lut.fill(u32::MAX);
+                // SAFETY: the CPU has AVX2.
+                unsafe { fill_lut_avx2(&mut lut, freqs) };
+                assert!(lut == want, "P {P}, AVX2: {freqs:?}");
+            }
+            let mut tab = RansDecTable::<P>::new();
+            tab.lut.fill(u32::MAX);
+            tab.init(freqs);
+            assert!(tab.lut == want, "P {P}, dispatched: {freqs:?}");
+        }
+        fn check_all<const P: u32>() {
+            let m = 1u16 << P;
+            for f in (1..m).step_by(1 << (P - 10)).chain(1..40).chain(m - 40..m) {
+                check::<P>(&[f, m - f]);
+                check::<P>(&[0, f, 0, 0, m - f, 0]);
+            }
+            // `active` symbols of 256, spread out or together at either end, with frequencies
+            // drawn by cutting the table at random places.
+            let mut cuts = source(0, 1 << 16).into_iter().map(u16::from);
+            for active in [2usize, 3, 17, 128, 255, 256] {
+                for first in [0, (256 - active) / 2, 256 - active] {
+                    let mut at = std::collections::BTreeSet::from([0, m]);
+                    while at.len() <= active {
+                        let r = (cuts.next().unwrap() << 8 | cuts.next().unwrap()) % m;
+                        at.insert((r..m).chain(1..r).find(|c| !at.contains(c)).unwrap());
+                    }
+                    let at: Vec<u16> = at.into_iter().collect();
+                    let mut freqs = [0u16; 256];
+                    for (k, pair) in at.windows(2).enumerate() {
+                        freqs[first + k] = pair[1] - pair[0];
+                    }
+                    check::<P>(&freqs);
+                    let mut spread = [0u16; 256];
+                    for (k, pair) in at.windows(2).enumerate() {
+                        spread[k * 256 / active] = pair[1] - pair[0];
+                    }
+                    check::<P>(&spread);
+                }
+            }
+        }
+        check_all::<10>();
+        check_all::<11>();
+        check_all::<12>();
+    }
+
+    #[test]
+    fn byte_counts_count_every_byte() {
+        for kind in 0..SOURCES {
+            for n in (0..20).chain(505..520).chain([4096, 65_537]) {
+                let src = source(kind, n);
+                let mut want = [0u32; 256];
+                src.iter().for_each(|&b| want[usize::from(b)] += 1);
+                assert!(byte_counts(&src) == want, "source {kind}, {n} bytes");
+            }
         }
     }
 
@@ -4192,7 +4723,7 @@ mod tests {
             let mut qnpb = qhist.lit_ctx_pb;
             let mut qnrows = qhist.lit_ctx;
             rans4q_class_encode::<12>(
-                &src, shift, &counts, &mut enc, &mut scratch_u16, &mut scratch,
+                &src, shift, &counts, TableEffort::Full, &mut enc, &mut scratch_u16, &mut scratch,
                 Some((&qhist.lit_ctx_pb, &qhist.lit_ctx)),
                 Some((&mut qnpb, &mut qnrows)),
             );
@@ -4216,7 +4747,7 @@ mod tests {
         assert!(!read_ctx_luts::<11>(&[0u8; 64], &mut 0, 33, &mut dummy_luts, None));
     }
 
-    // ---- #205: header-aware fresh tables ----
+    // ---- header-aware fresh tables ----
 
     /// Exact fresh cost: table bytes plus the entropy of `counts` under `freqs`.
     fn fresh_bits<const P: u32, const CLASS: bool>(counts: &[u32], freqs: &[u16]) -> f64 {
@@ -4553,5 +5084,245 @@ mod tests {
         check::<12>(244, &mut seed, &mut changed);
         check::<12>(256, &mut seed, &mut changed);
         assert!(changed >= 10, "refined {changed} tables");
+    }
+
+    // ---- Levels 1 to 3: integer tables ----
+
+    #[test]
+    fn log2_q12_is_close_and_never_falls() {
+        assert_eq!(log2_q12(0), 0);
+        let mut last = 0;
+        for v in (1..40_000).chain((40_000..u32::MAX - 99_991).step_by(99_991)).chain([u32::MAX]) {
+            let got = log2_q12(v);
+            let off = f64::from(got) - 4096.0 * f64::from(v).log2();
+            // Rounded; past 4096, the bits it drops are worth 4096 * log2(1 + 1 / 2048) = 2.9.
+            let below = if v <= 4096 { 0.0 } else { 2.9 };
+            assert!((-0.51 - below..0.51).contains(&off), "{v}: {off}");
+            assert!(got >= last, "{v}");
+            last = got;
+        }
+    }
+
+    /// [`normalize_freqs_fast`], checked for what the coders rely on: the frequencies add up to
+    /// `1 << P`, and a symbol has one exactly when it occurs.
+    fn fast_freqs<const P: u32>(counts: &[u32]) -> Vec<u16> {
+        // What `freqs` held does not matter, and what follows the symbols stays.
+        let mut freqs = vec![0xABCD; counts.len() + 1];
+        let (active, single) = normalize_freqs_fast::<P>(counts, &mut freqs);
+        assert_eq!(freqs.pop(), Some(0xABCD));
+        assert_eq!(active, counts.iter().filter(|&&c| c != 0).count());
+        assert!(freqs.iter().zip(counts).all(|(&f, &c)| (f != 0) == (c != 0)), "{counts:?}");
+        let sum: u32 = freqs.iter().map(|&f| u32::from(f)).sum();
+        assert_eq!(sum, if active == 0 { 0 } else { 1 << P }, "{counts:?}");
+        assert!(active != 1 || u32::from(freqs[single]) == 1 << P, "{counts:?}");
+        freqs
+    }
+
+    #[test]
+    fn fast_normalization_handles_every_shape() {
+        fn check<const P: u32>(seed: &mut u64) {
+            const MANY: u32 = 1 << 22;
+            let m = 1u16 << P;
+            // No symbol, one, two.
+            assert_eq!(fast_freqs::<P>(&[0; 64]), [0; 64]);
+            for (s, c) in [(0, 1), (0, MANY), (63, 1), (63, MANY)] {
+                let mut counts = [0; 64];
+                counts[s] = c;
+                assert_eq!(fast_freqs::<P>(&counts)[s], m);
+            }
+            assert_eq!(fast_freqs::<P>(&[1, 1]), [m / 2; 2]);
+            assert_eq!(fast_freqs::<P>(&[3 * MANY, 0, MANY]), [m / 4 * 3, 0, m / 4]);
+            assert_eq!(fast_freqs::<P>(&[1, MANY]), [1, m - 1]);
+            assert_eq!(fast_freqs::<P>(&[MANY, 1]), [m - 1, 1]);
+            // All 256: even, one that takes nearly all, half of them rare.
+            for c in [1, 1000, MANY / 256] {
+                assert_eq!(fast_freqs::<P>(&[c; 256]), [m / 256; 256]);
+            }
+            let mut counts = [1; 256];
+            counts[77] = MANY;
+            assert_eq!(fast_freqs::<P>(&counts)[77], m - 255);
+            let freqs = fast_freqs::<P>(&core::array::from_fn::<_, 256, _>(|s| [1, 5000][s % 2]));
+            assert!((0..256).step_by(2).all(|s| freqs[s] == 1 && freqs[s + 1] >= m / 128 - 1));
+
+            // Any other: no worse than the reference by more than 1 bit in 1000, all together.
+            let (mut fast_bits, mut full_bits) = (0.0, 0.0);
+            for i in 0..3000 {
+                let n = [2, 3, 16, 48, 64, 244, 256][i % 7];
+                let spread = 1 + xorshift(seed) % 24;
+                let counts: Vec<u32> = if i % 3 == 0 {
+                    sparse_counts(n, seed)
+                } else {
+                    (0..n).map(|_| (xorshift(seed) & 0xFFFF) as u32 >> (xorshift(seed) % spread)).collect()
+                };
+                let freqs = fast_freqs::<P>(&counts);
+                let mut full = vec![0; n];
+                if normalize_freqs::<P>(&counts, &mut full).0 >= 2 {
+                    fast_bits += payload_bits::<P>(&counts, &freqs);
+                    full_bits += payload_bits::<P>(&counts, &full);
+                }
+            }
+            assert!(fast_bits <= full_bits * 1.001, "P = {P}: {fast_bits} against {full_bits} bits");
+        }
+        let mut seed = 0x9E37_79B9_7F4A_7C15;
+        check::<10>(&mut seed);
+        check::<11>(&mut seed);
+        check::<12>(&mut seed);
+    }
+
+    #[test]
+    fn fast_tables_round_trip_and_repeat_the_last_one_when_it_pays() {
+        fn check<const P: u32, const CLASS: bool>(nsym: usize, seed: &mut u64) {
+            let mut prev: Option<Vec<u16>> = None;
+            let mut base = Vec::new();
+            let mut repeated = 0;
+            for i in 0..400 {
+                // Four blocks of nearly the same statistics, then others.
+                if i % 4 == 0 {
+                    base = sparse_counts(nsym, seed);
+                }
+                let counts: Vec<u32> =
+                    base.iter().map(|&c| c + (xorshift(seed) % u64::from(1 + c / 8)) as u32).collect();
+                let mut freqs = vec![0; nsym];
+                let mut out = vec![0xAA];
+                let last = prev.as_deref();
+                let (active, single) =
+                    put_table_fast::<P, CLASS>(&counts, &mut freqs, last, &mut out, !CLASS);
+                let (mut pos, mut read) = (1, vec![0; nsym]);
+                let got = read_rans_table_with_prev::<P>(&out, &mut pos, &mut read, last).unwrap();
+                assert_eq!((got.0, pos), (active, out.len()));
+                assert_eq!(read, freqs);
+                assert!(active != 1 || (!CLASS && got.1 == single));
+                assert!(counts.iter().zip(&freqs).all(|(&c, &f)| c == 0 || f != 0));
+
+                // The shorter of both, up to the rounding of the logarithms.
+                if active >= 2 && counts.iter().filter(|&&c| c != 0).count() >= 2 {
+                    let bits = |table: usize, f: &[u16]| 8.0 * table as f64 + payload_bits::<P>(&counts, f);
+                    let fresh = fast_freqs::<P>(&counts);
+                    let mut best = bits(table_bytes::<P, CLASS>(&fresh), &fresh);
+                    if let Some(p) = last && counts.iter().zip(p).all(|(&c, &f)| c == 0 || f != 0) {
+                        best = best.min(bits(1, p));
+                    }
+                    let slack = 0.01 + f64::from(counts.iter().sum::<u32>()) / 4096.0;
+                    assert!(bits(out.len() - 1, &freqs) <= best + slack);
+                }
+                repeated += usize::from(got.2);
+                if active >= 2 {
+                    prev = Some(freqs);
+                }
+            }
+            assert!((40..360).contains(&repeated), "P = {P}, {nsym} symbols: {repeated} repeated");
+        }
+        let mut seed = 0x2545_F491_4F6C_DD1D;
+        check::<10, false>(48, &mut seed);
+        check::<10, false>(64, &mut seed);
+        check::<10, true>(256, &mut seed);
+        check::<11, false>(256, &mut seed);
+        check::<12, false>(244, &mut seed);
+    }
+
+    #[test]
+    fn fast_tables_round_trip_through_the_coders() {
+        // Blocks in turn against the tables of the ones before them, as in a chunk.
+        let blocks = || {
+            [0, 1, 2, 5, 100, 5_000, 5_001]
+                .into_iter()
+                .flat_map(|n| (0..2 * SOURCES).map(move |kind| source(kind % SOURCES, n)))
+        };
+        fn check<const P: u32>(nsym: usize, blocks: impl Iterator<Item = Vec<u8>>) {
+            let (mut enc_valid, mut enc_table) = (false, vec![0; nsym]);
+            let (mut dec_valid, mut dec_table) = (false, vec![0; nsym]);
+            for (i, block) in blocks.enumerate() {
+                let src: Vec<u8> = block.iter().map(|&b| (usize::from(b) % nsym) as u8).collect();
+                let prev = enc_table.clone();
+                let mut enc = vec![0xAA];
+                rans4_encode_counted::<P>(
+                    &src,
+                    &byte_counts(&src)[..nsym],
+                    TableEffort::Fast,
+                    &mut enc,
+                    &mut Vec::new(),
+                    enc_valid.then_some(&prev[..]),
+                    Some((&mut enc_valid, &mut enc_table)),
+                );
+                let (mut pos, mut dst) = (1, vec![0; src.len()]);
+                let hist = Some((&mut dec_valid, &mut dec_table[..]));
+                let tab = &mut RansDecTable::<P>::new();
+                assert!(rans4_decode_with_hist::<P>(&enc, &mut pos, &mut dst, src.len(), nsym, tab, hist));
+                assert!(pos == enc.len() && dst == src, "P = {P}, {nsym} symbols, block {i}");
+                assert_eq!((dec_valid, &dec_table), (enc_valid, &enc_table), "block {i}");
+            }
+        }
+        check::<10>(48, blocks());
+        check::<10>(64, blocks());
+        check::<11>(256, blocks());
+        check::<12>(244, blocks());
+
+        let (mut enc_hist, mut dec_hist) = (TableHistory::new(), TableHistory::new());
+        let (mut luts, mut synced) = (Vec::new(), [false; 64]);
+        for (i, src) in blocks().enumerate() {
+            let mut counts = [[0; 256]; 8];
+            rans4q_class_counts(&src, 5, &mut counts);
+            let (mut next_pb, mut next_rows) = (enc_hist.lit_ctx_pb, enc_hist.lit_ctx);
+            let mut enc = Vec::new();
+            rans4q_class_encode::<10>(
+                &src,
+                5,
+                &counts,
+                TableEffort::Fast,
+                &mut enc,
+                &mut Vec::new(),
+                &mut Rans2CtxScratch::new(),
+                Some((&enc_hist.lit_ctx_pb, &enc_hist.lit_ctx)),
+                Some((&mut next_pb, &mut next_rows)),
+            );
+            (enc_hist.lit_ctx_pb, enc_hist.lit_ctx) = (next_pb, next_rows);
+            let (mut pos, mut dst) = (0, vec![0; src.len()]);
+            let hist = Some((&mut dec_hist.lit_ctx_pb, &mut dec_hist.lit_ctx, &mut synced));
+            assert!(rans4q_class_decode::<10>(&enc, &mut pos, &mut dst, src.len(), 5, &mut luts, hist));
+            assert!(pos == enc.len() && dst == src, "classes, block {i}");
+            assert!(dec_hist.lit_ctx_pb == enc_hist.lit_ctx_pb && dec_hist.lit_ctx == enc_hist.lit_ctx);
+        }
+    }
+
+    #[test]
+    fn class8_counts_are_the_class_counts_of_shift_5() {
+        for kind in 0..SOURCES {
+            for n in (0..20).chain([4096, 65_535, 65_537]) {
+                let src = source(kind, n);
+                let mut want = [[0; 256]; 8];
+                rans4q_class_counts(&src, 5, &mut want);
+                let got = rans4q_class8_counts(&src);
+                let same = |s: usize| (0..8).all(|class| got[s][class] == want[class][s]);
+                assert!((0..256).all(same), "source {kind}, {n} bytes");
+            }
+        }
+    }
+
+    #[test]
+    fn read_rans_table_supports_prob_bits_16() {
+        let f = [16384u16; 4];
+        let mut out = vec![];
+        let mut got = [0u16; 4];
+        write_rans_table::<16>(&mut out, &f);
+        assert_eq!(read_rans_table::<16>(&out, &mut 0, &mut got), Some((4, 0)));
+        assert_eq!(got, f);
+    }
+
+    #[test]
+    fn rcp_lut_matches_exact_formula_all_12291_cases() {
+        let lut = rcp_lut();
+        fn check_all<const P: u32>(lut: &[u64; 4097]) -> usize {
+            let mut checked = 0usize;
+            for f in 0u16..=4096 {
+                let full_lut = if f == 0 { 0u64 } else { u64::MAX / u64::from(f) };
+                let expected = (full_lut >> (32 - P)) + 1;
+                let got = (lut[usize::from(f)] >> (32 - P)) + 1;
+                assert_eq!(got, expected, "mismatch for P={P}, f={f}");
+                checked += 1;
+            }
+            checked
+        }
+        let total = check_all::<10>(lut) + check_all::<11>(lut) + check_all::<12>(lut);
+        assert_eq!(total, 12_291);
     }
 }

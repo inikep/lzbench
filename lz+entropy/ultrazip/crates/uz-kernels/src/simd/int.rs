@@ -307,6 +307,13 @@ pub mod raw {
     }
 }
 
+/// True when `len` is `rows * cols`. The functions that ask are safe to call, so a product that
+/// wraps must not pass for the length of a short slice: the kernel would read far beyond it.
+#[inline]
+pub(super) fn is_matrix(len: usize, rows: usize, cols: usize) -> bool {
+    rows.checked_mul(cols) == Some(len)
+}
+
 /// `out[r] = (w[r] . x) * inv_scale + e[r] [+ q13[r] / 8192]` over `g = e.len()` rows of
 /// `k = x.len()` `i16` weights.
 ///
@@ -316,7 +323,8 @@ pub mod raw {
 pub fn dot_i16_rows8(out: &mut [f32], e: &[f32], w: &[i16], x: &[i16], q13: Option<&[u16]>, inv_scale: f32) {
     let (g, k) = (e.len(), x.len());
     assert!(g.is_multiple_of(8) && k.is_multiple_of(16), "dot_i16_rows8: bad shape");
-    assert!(out.len() == g && w.len() == g * k && q13.is_none_or(|q| q.len() == g), "dot_i16_rows8: bad lengths");
+    let fits = out.len() == g && is_matrix(w.len(), g, k) && q13.is_none_or(|q| q.len() == g);
+    assert!(fits, "dot_i16_rows8: bad lengths");
     let q13 = q13.map_or(core::ptr::null(), <[u16]>::as_ptr);
     // SAFETY: lengths checked.
     unsafe { raw::dot8_q16_f16(out.as_mut_ptr(), e.as_ptr(), w.as_ptr(), x.as_ptr(), q13, g, k, inv_scale) }
@@ -347,7 +355,7 @@ pub fn quant_unit_i8(src: &[f32], dst_i8: &mut [i8], dst_u8: Option<&mut [u8]>, 
 /// Panics unless `q_i8.len()` is a multiple of 32, the lengths match and no key is `-128`.
 pub fn dot4_i8(keys: &[i8], ksum: &[i32; 4], q_u8: &[u8], q_i8: &[i8]) -> [i32; 4] {
     let dim = q_i8.len();
-    assert!(dim.is_multiple_of(32) && q_u8.len() == dim && keys.len() == 4 * dim, "dot4_i8: bad lengths");
+    assert!(dim.is_multiple_of(32) && q_u8.len() == dim && is_matrix(keys.len(), 4, dim), "dot4_i8: bad lengths");
     assert!(!keys.contains(&i8::MIN), "dot4_i8: keys must not contain -128");
     let mut out = [0i32; 4];
     // SAFETY: lengths checked.
@@ -359,6 +367,31 @@ pub fn dot4_i8(keys: &[i8], ksum: &[i32; 4], q_u8: &[u8], q_i8: &[i8]) -> [i32; 
 mod tests {
     use super::*;
     use crate::simd::testutil::{Rng, bits};
+
+    /// Slices with a product that wraps need 2^32 elements, so the check is tested on lengths alone.
+    #[test]
+    fn matrix_length_refuses_a_product_that_wraps() {
+        assert!(is_matrix(0, 0, 8) && is_matrix(24 * 64, 24, 64));
+        assert!(!is_matrix(24 * 64 - 1, 24, 64) && !is_matrix(24 * 64 + 1, 24, 64));
+        let root = 1usize << (usize::BITS / 2);
+        let quarter = 1usize << (usize::BITS - 2);
+        for (len, rows, cols) in [(0, root, root), (0, 4, quarter), (64, 8, quarter / 2 + 8)] {
+            assert_eq!(rows.wrapping_mul(cols), len, "the case must wrap to the length");
+            assert!(!is_matrix(len, rows, cols), "{rows} x {cols}");
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "dot_i16_rows8: bad lengths")]
+    fn i16_rows_refuse_a_short_matrix() {
+        dot_i16_rows8(&mut [0.0; 8], &[0.0; 8], &[0; 8 * 16 - 1], &[0; 16], None, 1.0);
+    }
+
+    #[test]
+    #[should_panic(expected = "dot4_i8: bad lengths")]
+    fn i8_rows_refuse_short_keys() {
+        dot4_i8(&[0; 4 * 32 - 1], &[0; 4], &[128; 32], &[0; 32]);
+    }
 
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
     #[test]

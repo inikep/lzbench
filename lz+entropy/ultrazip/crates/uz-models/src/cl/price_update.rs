@@ -174,9 +174,7 @@ fn eval_o2_lit_cands_from_parse(
     if n_act_o2 <= 16 {
         return;
     }
-    active_o2[..n_act_o2].sort_unstable_by(|&a, &b| {
-        o2_tot[b as usize].cmp(&o2_tot[a as usize]).then(a.cmp(&b))
-    });
+    sort_o2_by_count(&mut active_o2[..n_act_o2], &o2_tot);
     let n_direct = if n_act_o2 <= 256 { n_act_o2 } else { 255 };
     let mut state_slot = [u8::MAX; 1024];
     let mut slot_rep = [0u16; 256];
@@ -309,6 +307,9 @@ fn eval_o2_lit_cands_from_parse(
     }
 }
 
+/// Fits `pm` to a parse. After the `last` pass of a block, `hs.costs` keeps what the emission of
+/// this parse would work out again.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn update_prices_from_parse(
     src: &[u8],
     blk_start: usize,
@@ -318,6 +319,7 @@ pub(super) fn update_prices_from_parse(
     hist: &TableHistory,
     pm: &mut PriceModel,
     hs: &mut LitModeHistScratch,
+    last: bool,
 ) {
     let mut prev_cnt = [0u32; 256];
     let mut cnt_o0 = [0u32; 256];
@@ -337,8 +339,6 @@ pub(super) fn update_prices_from_parse(
     let mut tot_eml: u32 = 0;
 
     hs.clear_counts();
-    // The emission of this parse takes the clusterings made here.
-    hs.kl_work.recording = true;
     let mut tot_p4raw = [0u32; 32];
 
     let mut rep = *init_rep;
@@ -432,20 +432,24 @@ pub(super) fn update_prices_from_parse(
     cands[ncands] = LitCand { est: b1, kind: LitKind::Order0Sub, high_prec: hp1 };
     ncands += 1;
 
+    // The prices take the first cut only. The emission compares the others too.
+    let mut topk_raw = LitCands::default();
     score_topk_splits(
         &hs.cnt256,
         &prev_cnt,
         &map64,
         &list64,
         k64,
-        &[63],
+        if last { &[63, 47, 31, 15] } else { &[63] },
         &hist.lit_ctx_pb,
         &hist.lit_ctx,
         false,
         allow_hp,
-        &mut cands,
-        &mut ncands,
+        &mut topk_raw.list,
+        &mut topk_raw.n,
     );
+    cands[ncands] = topk_raw.list[0];
+    ncands += 1;
     let (b_p4, loss_p4) =
         score_ctx_rows_loss::<10>(&hs.cnt_p4raw, &tot_p4raw, &hist.lit_ctx_pb, &hist.lit_ctx);
     let (est_p4, hp_p4) = select_hp_cand(32, b_p4, loss_p4, allow_hp, &hist.lit_ctx_pb, |_| {
@@ -581,6 +585,7 @@ pub(super) fn update_prices_from_parse(
         .map(|c| c.est)
         .fold(f64::INFINITY, f64::min);
     let mut cnt256_is_sub = false;
+    let mut topk_sub = LitCands::default();
     if b1 <= b0 + nl_f * 0.15 {
         fill_cnt256_from_parse::<true>(src, blk_start, seqs, last_ll, init_rep, &prev_cnt, hs);
         cnt256_is_sub = true;
@@ -590,14 +595,16 @@ pub(super) fn update_prices_from_parse(
             &map32,
             &list64,
             k32,
-            &[31],
+            if last { &[31, 15] } else { &[31] },
             &hist.lit_ctx_pb,
             &hist.lit_ctx,
             true,
             allow_hp,
-            &mut cands,
-            &mut ncands,
+            &mut topk_sub.list,
+            &mut topk_sub.n,
         );
+        cands[ncands] = topk_sub.list[0];
+        ncands += 1;
         if hist.lit_map_valid {
             let hn = usize::from(hist.lit_map_nctx);
             if (2..=32).contains(&hn) {
@@ -738,9 +745,12 @@ pub(super) fn update_prices_from_parse(
         );
         cnt256_is_o2 = true;
     }
-    hs.kl_work.recording = false;
 
     debug_assert!(ncands <= cands.len());
+    if last {
+        let lits = LitCands { list: cands, n: ncands };
+        hs.costs = ParseCosts { lits, topk_raw, topk_sub, toks: None };
+    }
     let mut best_idx = 0usize;
     for idx in 1..ncands {
         if cands[idx].est < cands[best_idx].est {
@@ -1013,6 +1023,9 @@ pub(super) fn update_prices_from_parse(
     } else {
         TokPlan::Order0
     };
+    if last && tot_tok >= 512 {
+        hs.costs.toks = Some((pm.lit_mode != 4, tok_plan.clone()));
+    }
     match tok_plan {
         TokPlan::Pos4(_) => {
             pm.tok_ctx_mode = 1;

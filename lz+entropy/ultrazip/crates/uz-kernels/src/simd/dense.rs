@@ -660,7 +660,8 @@ pub mod raw {
     ///
     /// # Safety
     ///
-    /// Same as the AVX2 form.
+    /// `a` must be valid for reads of `g` `f32`s, `w` for reads of `g * 64` `f32`s, and `y` for
+    /// writes of 64 `f32`s without overlapping the inputs.
     #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma")))]
     pub unsafe fn axpy_cols64(y: *mut f32, a: *const f32, w: *const f32, g: usize) {
         // SAFETY: the caller upholds the `# Safety` contract.
@@ -675,7 +676,8 @@ pub mod raw {
     ///
     /// # Safety
     ///
-    /// Same as the AVX2 form.
+    /// `a` must be valid for reads of `4 * g` `f32`s (`4` consecutive steps of stride `g`), `w` for
+    /// reads of `g * 64` `f32`s, and `y` for writes of `4 * 64` `f32`s without overlapping inputs.
     #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma")))]
     pub unsafe fn axpy_cols64_x4(y: *mut f32, a: *const f32, w: *const f32, g: usize) {
         // SAFETY: the caller upholds the `# Safety` contract.

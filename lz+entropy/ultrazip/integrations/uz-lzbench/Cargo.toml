@@ -1,0 +1,26 @@
+[package]
+name = "uz-lzbench"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "In-memory C ABI of UltraZip Turbo, Balanced and High for the lzbench benchmark"
+publish = false
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+uz-kernels = { path = "../../crates/uz-kernels" }
+uz-container = { path = "../../crates/uz-container", default-features = false, features = ["cl", "cb", "cc"] }
+
+# The rules of `uz-kernels`, which says why.
+[lints.clippy]
+undocumented_unsafe_blocks = "warn"
+missing_safety_doc = "warn"
+unwrap_used = "warn"
+expect_used = "warn"
+iter_over_hash_type = "warn"
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"

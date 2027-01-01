@@ -23,7 +23,7 @@ krapfli-ffi = { path = "../../lz+entropy/krapfli/crates/krapfli-ffi", optional =
 mbrotli-ffi = { path = "../../lz+entropy/mbrotli/mbrotli-ffi", optional = true }
 mzstd-ffi = { path = "../../lz+entropy/mzstd/mzstd-ffi", optional = true }
 pulsar = { path = "../../bwt/pulsar", optional = true }
-ultrazip-ffi = { path = "../../lz+entropy/ultrazip/crates/ultrazip-ffi", optional = true }
+uz-lzbench = { path = "../../lz+entropy/ultrazip/integrations/uz-lzbench", optional = true }
 zmash-ffi = { path = "../../lz+entropy/zmash/zmash-ffi", optional = true }
 
 [features]
@@ -32,11 +32,11 @@ krapfli = ["dep:krapfli-ffi"]
 mbrotli = ["dep:mbrotli-ffi"]
 mzstd = ["dep:mzstd-ffi"]
 pulsar = ["dep:pulsar"]
-ultrazip = ["dep:ultrazip-ffi"]
+ultrazip = ["dep:uz-lzbench"]
 zmash = ["dep:zmash-ffi"]
 
 # Carried over from density's own manifest, which is ignored now that it is a
-# dependency. krapfli-ffi, mbrotli-ffi, mzstd-ffi, pulsar, ultrazip-ffi and zmash-ffi catch panics
+# dependency. krapfli-ffi, mbrotli-ffi, mzstd-ffi, pulsar, uz-lzbench and zmash-ffi catch panics
 # at the C boundary, so keep unwinding.
 [profile.release]
 opt-level = 3

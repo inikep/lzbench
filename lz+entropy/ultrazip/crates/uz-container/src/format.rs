@@ -3,21 +3,27 @@
 //! Layout of a `UZv2` archive:
 //! 1. Fixed 28-byte archive header (`UZ2\0`, version, flags, memory ceiling, default segment size,
 //!    optional original size hint).
-//! 1b. When [`ARCHIVE_FLAG_SHARED_DICT`] is set, exactly one shared dictionary record: tag `0x02`, a
+//! 2. When [`ARCHIVE_FLAG_SHARED_DICT`] is set, exactly one shared dictionary record: tag `0x02`, a
 //!    17-byte [`SharedDictHeader`] and `stored_len` dictionary bytes (coded at the header's tier and
 //!    level, or verbatim with [`SHARED_DICT_FLAG_RAW`]). Segments flagged
 //!    [`SEG_FLAG_SHARED_WRT_DICT`] decode their `pred_wrt` layer against it.
-//! 2. Zero or more segment records, each prefixed by tag `0x01`, followed by a 20-byte fixed
+//! 3. Zero or more segment records, each prefixed by tag `0x01`, followed by a 24-byte fixed
 //!    segment header, a compactly serialized [`StreamDescriptor`], and `stored_len` payload bytes.
-//! 3. End-of-stream marker tag `0x00` followed by a 16-byte [`EndTrailer`] (`total_orig_bytes`,
+//!    No segment is empty.
+//! 4. End-of-stream marker tag `0x00` followed by a 16-byte [`EndTrailer`] (`total_orig_bytes`,
 //!    `segment_count`, `global_crc32`).
-//! 4. When [`ARCHIVE_FLAG_HAS_INDEX`] is set, a seekable `UZ2I` footer index block protected by
+//! 5. When [`ARCHIVE_FLAG_HAS_INDEX`] is set, a seekable `UZ2I` footer index block protected by
 //!    CRC-32, followed by a 16-byte EOF pointer (`index_offset: u64`, `index_len: u32`, `b"UZ2I"`).
+//!    The catalog of a `UZ2D` directory archive (see [`crate::catalog`]) may follow it.
+//!
+//! Every reader refuses any other byte between these parts or after them.
 
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, Write};
 
 use uz_kernels::crc32::crc32;
 use uz_kernels::{Error, PositionedEvent, Result, StreamDescriptor, StreamEvent, StreamKind, Tier};
+
+use crate::reader::{ArchiveReader, SeekReadAdapter};
 
 /// 4-byte magic identifying a `UZv2` container archive.
 pub const CONTAINER_MAGIC: [u8; 4] = *b"UZ2\x00";
@@ -99,12 +105,23 @@ const EVENT_TAG_RECORD_STRIDE: u8 = 3;
 pub(crate) const MAX_DESC_BYTES: usize = 64 << 20;
 pub(crate) const MAX_INDEX_BYTES: usize = 128 << 20;
 
+/// Most events in one descriptor. The transforms stop at 2^22 document resets (`MAX_DOC_EVENTS` in
+/// `uz_transforms::dag`) and add ten column switches at most, so no archive they write is refused.
+const MAX_DESC_EVENTS: usize = (1 << 22) + 1024;
+/// Memory of that many events, 64 MiB. An event takes 3 bytes in a descriptor and 16 decoded, so a
+/// descriptor of [`MAX_DESC_BYTES`] could ask for 341 MiB.
+const MAX_EVENT_BYTES: usize = MAX_DESC_EVENTS * size_of::<PositionedEvent>();
+
+/// The first level High codes at. The models under it gave larger archives than Balanced level 9 and
+/// decoded slower.
+const FIRST_HIGH_LEVEL: i32 = 3;
+
 /// Compression options for creating a `UZv2` archive.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArchiveOptions {
     /// Target speed/ratio tier (`Tier::Turbo` through `Tier::Hutter1T`).
     pub tier: Tier,
-    /// Compression effort level (`1..=9`).
+    /// Compression effort level (`1..=9`). High levels 1 and 2 are level 3.
     pub level: i32,
     /// Hard total memory ceiling in bytes across all active workers.
     pub max_mem_bytes: usize,
@@ -159,6 +176,13 @@ impl ArchiveOptions {
             )));
         }
         Ok(())
+    }
+
+    /// These options with the level they are coded at. Less memory than it needs still takes the
+    /// models of the lower ones.
+    pub(crate) fn resolved(&self) -> Self {
+        let first = if self.tier == Tier::High { FIRST_HIGH_LEVEL } else { 1 };
+        Self { level: self.level.max(first), ..self.clone() }
     }
 }
 
@@ -280,6 +304,25 @@ pub(crate) fn try_alloc_vec(len: usize, context: &str) -> Result<Vec<u8>> {
     Ok(v)
 }
 
+/// Reuses `reuse` when available, growing only if its capacity is below `len` and skipping
+/// zero-fill on bytes already initialized.
+pub(crate) fn try_reuse_vec(reuse: Option<Vec<u8>>, len: usize, context: &str) -> Result<Vec<u8>> {
+    let Some(mut v) = reuse else {
+        return try_alloc_vec(len, context);
+    };
+    if v.capacity() < len {
+        let extra = len - v.len();
+        v.try_reserve_exact(extra)
+            .map_err(|_| Error::CorruptStream(format!("allocation failed while reading {context}")))?;
+    }
+    if v.len() >= len {
+        v.truncate(len);
+    } else {
+        v.resize(len, 0);
+    }
+    Ok(v)
+}
+
 /// Reads exactly `buf.len()` bytes, turning `UnexpectedEof` into [`Error::CorruptStream`].
 pub(crate) fn read_exact_checked<R: Read>(
     reader: &mut R,
@@ -346,12 +389,16 @@ fn read_u16_le_slice(src: &[u8], pos: &mut usize, context: &str) -> Result<u16> 
 ///
 /// # Errors
 ///
-/// Returns [`Error::InvalidInput`] if `desc.events` is not sorted by ascending offset.
+/// Returns [`Error::InvalidInput`] if `desc.events` is not sorted by ascending offset, or is longer
+/// than [`decode_stream_descriptor`] accepts.
 pub fn encode_stream_descriptor(desc: &StreamDescriptor) -> Result<Vec<u8>> {
     if !desc.events.is_sorted_by_key(|e| e.offset) {
         return Err(Error::InvalidInput(
             "stream descriptor events must be sorted by offset".into(),
         ));
+    }
+    if desc.events.len() > MAX_DESC_EVENTS {
+        return Err(Error::InvalidInput("too many stream descriptor events".into()));
     }
 
     let mut opt_flags = 0u8;
@@ -423,11 +470,27 @@ pub fn encode_stream_descriptor(desc: &StreamDescriptor) -> Result<Vec<u8>> {
 
 /// Deserializes a [`StreamDescriptor`] previously written by [`encode_stream_descriptor`].
 ///
+/// Accepts as many events as the encoder does, which take 64 MiB in memory.
+/// [`decode_stream_descriptor_bounded`] takes a lower limit.
+///
 /// # Errors
 ///
-/// Returns [`Error::CorruptStream`] on truncated/malformed input or [`Error::Unsupported`] for
-/// unknown descriptor flags.
+/// As [`decode_stream_descriptor_bounded`].
 pub fn decode_stream_descriptor(bytes: &[u8]) -> Result<StreamDescriptor> {
+    decode_stream_descriptor_bounded(bytes, MAX_EVENT_BYTES)
+}
+
+/// [`decode_stream_descriptor`] for a caller that has `max_event_bytes` of memory left for the decoded
+/// events. The limit is checked before anything is allocated for them.
+///
+/// A limit as low as the segment itself refuses some valid archives: each `<title>`, 7 bytes, may come
+/// with an event of 16.
+///
+/// # Errors
+///
+/// Returns [`Error::CorruptStream`] on truncated/malformed input, [`Error::Unsupported`] for unknown
+/// descriptor flags or [`Error::InvalidInput`] if the events take more than `max_event_bytes`.
+pub fn decode_stream_descriptor_bounded(bytes: &[u8], max_event_bytes: usize) -> Result<StreamDescriptor> {
     let mut pos = 0usize;
     let kind = stream_kind_from_u8(read_u8_slice(bytes, &mut pos, "stream descriptor kind")?)?;
     let repr_id = read_u8_slice(bytes, &mut pos, "stream descriptor repr_id")?;
@@ -471,6 +534,9 @@ pub fn decode_stream_descriptor(bytes: &[u8]) -> Result<StreamDescriptor> {
             return Err(Error::CorruptStream(
                 "stream descriptor event count exceeds buffer size".into(),
             ));
+        }
+        if count.checked_mul(size_of::<PositionedEvent>()).is_none_or(|bytes| bytes > max_event_bytes) {
+            return Err(Error::InvalidInput("stream descriptor events exceed the memory limit".into()));
         }
         let mut events = Vec::new();
         events
@@ -1160,204 +1226,116 @@ pub(crate) fn read_footer_index_stream<R: Read>(
     Ok((index, total_index_bytes))
 }
 
-/// Reads the shared dictionary record framing right after the archive header and returns the
-/// archive offset where the record ends. The dictionary bytes are skipped, not decoded.
-fn inspect_shared_dict_record<R: Read + Seek>(reader: &mut R, file_len: u64) -> Result<u64> {
-    reader.seek(SeekFrom::Start(ARCHIVE_HEADER_LEN as u64))?;
-    let mut tag = [0u8; 1];
-    read_exact_checked(reader, &mut tag, "shared dictionary record tag")?;
-    if tag[0] != RECORD_SHARED_DICT {
-        return Err(Error::CorruptStream(
-            "archive flags a shared dictionary but its record is missing".into(),
-        ));
-    }
-    let dict = read_shared_dict_header(reader)?;
-    let end = ARCHIVE_HEADER_LEN as u64 + dict.record_len();
-    if end > file_len {
-        return Err(Error::CorruptStream("truncated shared dictionary record".into()));
-    }
-    Ok(end)
-}
-
-/// Inspects a seekable `UZv2` archive without decompressing any segment payloads.
+/// Inspects a seekable `UZv2` archive without decompressing any segment payload.
 ///
-/// Uses the `UZ2I` footer index in O(index) time when present, or scans segment headers by
-/// seeking past each payload when the archive was written with `write_index = false`.
+/// Refuses what [`ArchiveReader`] and [`decompress_stream`](crate::decompress_stream) refuse, except for
+/// what only decoding shows: a damaged payload or shared dictionary, or a segment that needs more memory
+/// than the reader has. So it reads the start of every segment record, also when the `UZ2I` footer index
+/// lists them.
 ///
 /// # Errors
 ///
 /// Returns [`Error::CorruptStream`], [`Error::Unsupported`], or [`Error::Io`] if the archive is
 /// malformed, unsupported, or unreadable.
 pub fn inspect_archive<R: Read + Seek>(reader: &mut R) -> Result<ArchiveInfo> {
-    reader.seek(SeekFrom::Start(0))?;
-    let header = read_archive_header(reader)?;
-    let has_index = (header.flags & ARCHIVE_FLAG_HAS_INDEX) != 0;
-    let file_len = reader.seek(SeekFrom::End(0))?;
-    // A UZ2D directory archive appends its catalog after an indexed UZv2 stream: inspect only
-    // the stream part. Unindexed archives never carry a catalog.
-    let file_len = if has_index {
-        crate::catalog::stream_len_before_catalog(reader, file_len)?
-    } else {
-        file_len
-    };
+    inspect_archive_with_catalog_budget(reader, crate::catalog::DEFAULT_CATALOG_DECODE_BYTES)
+}
 
-    if has_index {
-        let min_indexed_len =
-            (ARCHIVE_HEADER_LEN + 1 + END_TRAILER_LEN + INDEX_HEADER_LEN + 4 + INDEX_EOF_LEN) as u64;
-        if file_len < min_indexed_len {
-            return Err(Error::CorruptStream("truncated indexed UZv2 archive".into()));
-        }
-        reader.seek(SeekFrom::Start(file_len - INDEX_EOF_LEN as u64))?;
-        let mut eof = [0u8; INDEX_EOF_LEN];
-        read_exact_checked(reader, &mut eof, "UZ2I EOF pointer")?;
-        let (index_offset, index_len) = parse_index_eof_pointer(&eof)?;
-        let min_index_off = (ARCHIVE_HEADER_LEN + 1 + END_TRAILER_LEN) as u64;
-        let expected_end = index_offset
-            .checked_add(u64::from(index_len))
-            .and_then(|v| v.checked_add(INDEX_EOF_LEN as u64));
-        if index_offset < min_index_off || expected_end != Some(file_len) {
-            return Err(Error::CorruptStream(
-                "UZ2I EOF pointer points outside archive bounds".into(),
-            ));
-        }
-        if index_len as usize > MAX_INDEX_BYTES {
-            return Err(Error::CorruptStream(
-                "UZ2I footer index exceeds safety limit".into(),
-            ));
-        }
-        reader.seek(SeekFrom::Start(index_offset))?;
-        let mut body = try_alloc_vec(index_len as usize, "UZ2I footer index")?;
-        read_exact_checked(reader, &mut body, "UZ2I footer index")?;
-        let index = decode_footer_index_body(&body)?;
-        if index.total_comp_bytes != file_len {
-            return Err(Error::CorruptStream(
-                "UZ2I footer index total_comp_bytes does not match archive length".into(),
-            ));
-        }
-        if (header.flags & ARCHIVE_FLAG_SHARED_DICT) != 0 {
-            // The shared dictionary record sits between the header and the first segment.
-            let dict_end = inspect_shared_dict_record(reader, file_len)?;
-            if index.segments.first().is_some_and(|s| s.comp_offset != dict_end) {
-                return Err(Error::CorruptStream(
-                    "first segment does not follow the shared dictionary record".into(),
-                ));
-            }
-            if dict_end
-                .checked_add(1 + END_TRAILER_LEN as u64)
-                .is_none_or(|min_idx| index_offset < min_idx)
-            {
-                return Err(Error::CorruptStream(
-                    "UZ2I EOF pointer overlaps shared dictionary or trailer".into(),
-                ));
-            }
-        } else if index
-            .segments
-            .first()
-            .is_some_and(|s| s.comp_offset != ARCHIVE_HEADER_LEN as u64)
-        {
-            return Err(Error::CorruptStream(
-                "first segment does not follow the archive header".into(),
-            ));
-        }
-        if let Some(last) = index.segments.last() {
-            let min_index_off = last
-                .comp_offset
-                .checked_add(MIN_SEGMENT_RECORD_HEAD)
-                .and_then(|v| v.checked_add(u64::from(last.stored_len)))
-                .and_then(|v| v.checked_add(1 + END_TRAILER_LEN as u64));
-            if min_index_off.is_none_or(|min_idx| index_offset < min_idx) {
-                return Err(Error::CorruptStream(
-                    "UZ2I footer index segment comp_offset overlaps trailer or index".into(),
-                ));
-            }
-        }
-        return Ok(ArchiveInfo {
-            version: header.version,
-            flags: header.flags,
-            max_mem_bytes: header.max_mem_bytes,
-            default_seg_bytes: header.default_seg_bytes,
-            total_orig_bytes: index.total_orig_bytes,
-            total_comp_bytes: index.total_comp_bytes,
-            global_crc32: index.global_crc32,
-            has_index: true,
-            segments: index.segments,
-        });
+/// Inspects a seekable `UZv2` archive with an explicit `UZ2D` catalog decode memory budget.
+pub fn inspect_archive_with_catalog_budget<R: Read + Seek>(
+    reader: &mut R,
+    catalog_decode_bytes: usize,
+) -> Result<ArchiveInfo> {
+    let archive = ArchiveReader::open_with_cache_and_catalog_budget(
+        SeekReadAdapter::new(reader)?,
+        0,
+        catalog_decode_bytes,
+    )?;
+    archive.check_segment_heads()?;
+    Ok(archive.info().clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const EVENT_BYTES: usize = size_of::<PositionedEvent>();
+
+    /// A descriptor with `count` events of 3 bytes each, the shortest there are.
+    fn crafted(count: usize) -> Vec<u8> {
+        let mut bytes = vec![StreamKind::Generic as u8, 0, DESC_FLAG_EVENTS];
+        put_varint_u64(&mut bytes, count as u64);
+        bytes.extend([0, EVENT_TAG_COL_SWITCH, 7].repeat(count));
+        bytes
     }
 
-    // Unindexed archive: seek forward past segment payloads while reading each segment header.
-    let mut pos = if (header.flags & ARCHIVE_FLAG_SHARED_DICT) != 0 {
-        inspect_shared_dict_record(reader, file_len)?
-    } else {
-        ARCHIVE_HEADER_LEN as u64
-    };
-    reader.seek(SeekFrom::Start(pos))?;
-    let mut orig_offset = 0u64;
-    let mut segments = Vec::new();
-
-    loop {
-        let mut tag = [0u8; 1];
-        read_exact_checked(reader, &mut tag, "segment record tag")?;
-        match tag[0] {
-            RECORD_SEGMENT => {
-                let comp_offset = pos;
-                let (seg_hdr, hdr_bytes) = read_segment_header(reader, MAX_DESC_BYTES)?;
-                let payload_start = comp_offset
-                    .checked_add(1)
-                    .and_then(|v| v.checked_add(hdr_bytes))
-                    .ok_or_else(|| Error::CorruptStream("archive offset overflow".into()))?;
-                let payload_end = payload_start
-                    .checked_add(u64::from(seg_hdr.stored_len))
-                    .ok_or_else(|| Error::CorruptStream("archive offset overflow".into()))?;
-                if payload_end > file_len {
-                    return Err(Error::CorruptStream("truncated segment payload".into()));
-                }
-                reader.seek(SeekFrom::Current(i64::from(seg_hdr.stored_len)))?;
-                segments.push(SegmentSummary {
-                    orig_offset,
-                    comp_offset,
-                    orig_len: seg_hdr.orig_len,
-                    stored_len: seg_hdr.stored_len,
-                    tier: seg_hdr.tier,
-                    kind: seg_hdr.desc.kind,
-                    flags: seg_hdr.flags,
-                });
-                orig_offset = orig_offset
-                    .checked_add(u64::from(seg_hdr.orig_len))
-                    .ok_or_else(|| Error::CorruptStream("total original size overflow".into()))?;
-                pos = payload_end;
-            }
-            RECORD_END => {
-                let trailer = read_end_trailer(reader)?;
-                if trailer.total_orig_bytes != orig_offset {
-                    return Err(Error::CorruptStream(
-                        "archive trailer total_orig_bytes mismatch".into(),
-                    ));
-                }
-                if trailer.segment_count as usize != segments.len() {
-                    return Err(Error::CorruptStream(
-                        "archive trailer segment_count mismatch".into(),
-                    ));
-                }
-                let total_comp_bytes = pos
-                    .checked_add(1 + END_TRAILER_LEN as u64)
-                    .ok_or_else(|| Error::CorruptStream("archive size overflow".into()))?;
-                return Ok(ArchiveInfo {
-                    version: header.version,
-                    flags: header.flags,
-                    max_mem_bytes: header.max_mem_bytes,
-                    default_seg_bytes: header.default_seg_bytes,
-                    total_orig_bytes: trailer.total_orig_bytes,
-                    total_comp_bytes,
-                    global_crc32: trailer.global_crc32,
-                    has_index: false,
-                    segments,
-                });
-            }
-            other => {
-                return Err(Error::CorruptStream(format!(
-                    "unexpected archive record tag 0x{other:02x}"
-                )));
-            }
+    #[test]
+    fn decoded_events_fill_the_limit_exactly_or_are_refused() {
+        let mut desc = StreamDescriptor::generic(StreamKind::Markup);
+        desc.record_stride = Some(24);
+        desc.push_event(0, StreamEvent::RecordStride { stride_bytes: 24 });
+        desc.push_event(9, StreamEvent::DocReset { doc_id: 1 });
+        desc.push_event(1 << 22, StreamEvent::ColSwitch { col_id: 255 });
+        let bytes = encode_stream_descriptor(&desc).unwrap();
+        for limit in [3 * EVENT_BYTES, usize::MAX] {
+            assert_eq!(decode_stream_descriptor_bounded(&bytes, limit).unwrap(), desc);
         }
+        for limit in [3 * EVENT_BYTES - 1, 0] {
+            let refused = decode_stream_descriptor_bounded(&bytes, limit);
+            assert!(matches!(refused, Err(Error::InvalidInput(_))), "limit {limit}: {refused:?}");
+        }
+        // Without events there is nothing to charge.
+        let bare = StreamDescriptor::generic(StreamKind::Text);
+        let bytes = encode_stream_descriptor(&bare).unwrap();
+        assert_eq!(decode_stream_descriptor_bounded(&bytes, 0).unwrap(), bare);
+    }
+
+    #[test]
+    fn default_limit_is_the_same_to_encode_and_to_decode() {
+        let mut desc = decode_stream_descriptor(&crafted(MAX_DESC_EVENTS)).unwrap();
+        assert_eq!(desc.events.len(), MAX_DESC_EVENTS);
+        // Not `assert_eq!`, which would print millions of events.
+        assert!(encode_stream_descriptor(&desc).unwrap() == crafted(MAX_DESC_EVENTS));
+
+        desc.events.push(desc.events[0]);
+        assert!(matches!(encode_stream_descriptor(&desc), Err(Error::InvalidInput(_))));
+        let refused = decode_stream_descriptor(&crafted(MAX_DESC_EVENTS + 1));
+        assert!(matches!(refused, Err(Error::InvalidInput(_))));
+    }
+
+    /// The longest descriptor a segment may have, full of events, would take 341 MiB. Its events
+    /// are not valid, so another error would mean that they were read, and allocated, first.
+    #[test]
+    fn amplified_descriptors_are_refused_before_they_are_read() {
+        let mut segment = vec![0u8; SEGMENT_HEADER_LEN];
+        segment[16..18].copy_from_slice(&[Tier::Turbo as u8, 1]);
+        segment[20..24].copy_from_slice(&(MAX_DESC_BYTES as u32).to_le_bytes());
+        segment.extend([StreamKind::Generic as u8, 0, DESC_FLAG_EVENTS]);
+        put_varint_u64(&mut segment, (MAX_DESC_BYTES as u64 - 8) / 3);
+        segment.resize(SEGMENT_HEADER_LEN + MAX_DESC_BYTES, 0);
+        let refused = read_segment_header(&mut &segment[..], usize::MAX);
+        assert!(matches!(refused, Err(Error::InvalidInput(_))), "{refused:?}");
+
+        // A count beyond the bytes that follow, or beyond any memory, stays a corrupt stream.
+        for count in [2, u64::MAX / 16 + 1, u64::MAX] {
+            let mut short = vec![StreamKind::Generic as u8, 0, DESC_FLAG_EVENTS];
+            put_varint_u64(&mut short, count);
+            short.extend([0, EVENT_TAG_COL_SWITCH, 7]);
+            assert!(matches!(decode_stream_descriptor(&short), Err(Error::CorruptStream(_))));
+        }
+    }
+
+    /// The transforms stop at 2^22 document resets. Were that raised, this would fail before an
+    /// archive is written that cannot be read.
+    #[test]
+    fn default_limit_holds_every_event_of_the_transforms() {
+        let titles = b"<title>".repeat((1 << 22) + 2048);
+        // Only the `cm` tiers have events, and most representations leave them out: `ExecCode` tries none.
+        let (_, desc) =
+            uz_transforms::dag::apply_owned_mt_level(titles, Tier::UltraCm, StreamKind::ExecCode, 1, 4);
+        assert_eq!(desc.events.len(), 1 << 22);
+        let bytes = encode_stream_descriptor(&desc).unwrap();
+        assert!(bytes.len() <= MAX_DESC_BYTES);
+        assert!(decode_stream_descriptor(&bytes).unwrap() == desc);
     }
 }
