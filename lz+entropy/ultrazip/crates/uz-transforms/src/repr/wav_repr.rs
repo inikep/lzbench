@@ -316,9 +316,14 @@ pub fn encode_with_mode(p: &[u8], out: &mut Vec<u8>, mode: Mode) -> bool {
 }
 
 pub fn decode(p: &[u8], out: &mut Vec<u8>) -> bool {
+    decode_bounded(p, out, usize::MAX)
+}
+
+/// [`decode`] for at most `max_out` bytes: a stream that gives more is refused.
+pub fn decode_bounded(p: &[u8], out: &mut Vec<u8>, max_out: usize) -> bool {
     let n = p.len();
     if n >= 1 && p[0] == v2::FORMAT {
-        return v2::decode(p, out);
+        return v2::decode(p, out, max_out);
     }
     if n < 6 || p[0] != FORMAT {
         return false;
@@ -334,6 +339,9 @@ pub fn decode(p: &[u8], out: &mut Vec<u8>) -> bool {
     }
     let body = &p[6 + count * RECORD_SIZE..];
     let body_size = body.len();
+    if body_size > max_out {
+        return false;
+    }
 
     // Validate all clip metadata before allocating `restored`.
     let mut clips = Vec::with_capacity(count);
@@ -454,7 +462,8 @@ pub mod v2 {
     use super::{get_u32, put_u32, tar_chksum_ok, tar_parse_size};
 
     pub const FORMAT: u8 = 2;
-    /// First-order + NLMS mixer (8 own + 2 cross taps) + sign-sign LMS 256 + 16.
+/// First-order + NLMS mixer (8 own + 2 cross taps; Widrow & Hoff 1960) + sign-sign LMS 256 + 16.
+/// Wasted-bit shifting and L/S, R/S stereo concepts inspired by FLAC (Josh Coalson) and WavPack (David Bryant).
     pub const PROFILE_CASCADE: u8 = 3;
     /// Same without the 256-tap filter (`Mode::CascadeFast`; also used for the stereo trial).
     pub const PROFILE_FAST: u8 = 4;
@@ -915,9 +924,9 @@ pub mod v2 {
         }
     }
 
-    /// Sign-sign LMS filter on 16-bit saturated history (clean-room design in the style of
-    /// Monkey's Audio NN filters): weights move by +-delta with the sign of the output,
-    /// delta magnitude from |input| against a running mean, halved as it ages.
+    /// Sign-sign LMS filter adapted from Monkey's Audio `CNNFilter` (`NNFilter.cpp`) by
+    /// Matthew T. Ashland (3-Clause BSD; see `NOTICE`): weights move by +-delta with the sign of
+    /// the output, delta magnitude from |input| against a running mean, halved as it ages.
     struct Nn {
         order: usize,
         shift: u32,
@@ -1098,6 +1107,7 @@ pub mod v2 {
                 [self.s1_now[0], self.s1_prev[0]]
             };
             let st = &mut self.ch[c];
+            // Leaky 31/32 predictor adapted from Monkey's Audio by Matthew T. Ashland (3-Clause BSD).
             let p0 = (st.last * 31) >> 5;
             let pm = st.mix.predict(cross);
             let mut pn = [0i64; 2];
@@ -1183,7 +1193,9 @@ pub mod v2 {
 
     /// Codes `frames` frames of `src`, writing planes into `dst` when given, and returns the
     /// sum of residual bit lengths (the trial cost used to choose the stereo mode).
-    fn encode_clip(src: &[u8], c: &Clip, profile: u8, frames: usize, mut dst: Option<&mut [u8]>) -> u64 {
+    fn encode_clip(src: &[u8], c: &Clip, profile: u8, frames: usize, dst: Option<&mut [u8]>) -> u64 {
+        #[cfg(all(target_arch = "x86_64", feature = "encode"))]
+        let mut dst = dst;
         #[cfg(all(target_arch = "x86_64", feature = "encode"))]
         if let Some(cost) = fused::encode(src, c, profile, frames, dst.as_deref_mut()) {
             return cost;
@@ -1197,6 +1209,14 @@ pub mod v2 {
             return;
         }
         decode_clip_ref(res, c, profile, dst)
+    }
+
+    fn decodes_to_clip(res: &[u8], c: &Clip, profile: u8, want: &[u8]) -> bool {
+        #[cfg(all(target_arch = "x86_64", feature = "encode"))]
+        if let Some(ok) = fused::decodes_to(res, c, profile, want) {
+            return ok;
+        }
+        decodes_to_clip_ref(res, c, profile, want)
     }
 
     /// [`encode_clip`] through [`Engine`] (every format; the reference of the fused kernel).
@@ -1226,8 +1246,15 @@ pub mod v2 {
         cost
     }
 
-    /// [`decode_clip`] through [`Engine`] (every format; the reference of the fused kernel).
-    fn decode_clip_ref(res: &[u8], c: &Clip, profile: u8, dst: &mut [u8]) {
+    /// Shared frame-decoding loop through [`Engine`] (every format; the reference of the fused
+    /// kernel). `on_frame` receives each decoded frame and returns `false` to stop early.
+    #[inline(always)]
+    fn decode_clip_ref_with(
+        res: &[u8],
+        c: &Clip,
+        profile: u8,
+        mut on_frame: impl FnMut(usize, &[i64; MAX_CHANNELS]) -> bool,
+    ) -> bool {
         let nch = c.channels;
         let w = c.weff();
         let planes = c.planes();
@@ -1247,8 +1274,43 @@ pub mod v2 {
                 eng.update(k, x, &pr);
                 *slot = x;
             }
-            store_frame(dst, c, i, &v);
+            if !on_frame(i, &v) {
+                return false;
+            }
         }
+        true
+    }
+
+    /// [`decode_clip`] through [`Engine`] (every format; the reference of the fused kernel).
+    fn decode_clip_ref(res: &[u8], c: &Clip, profile: u8, dst: &mut [u8]) {
+        decode_clip_ref_with(res, c, profile, |i, v| {
+            store_frame(dst, c, i, v);
+            true
+        });
+    }
+
+    /// [`decodes_to_clip`] through [`Engine`]: verifies in fixed stack chunks (at most 8 KiB),
+    /// short-circuiting on the first mismatched chunk.
+    fn decodes_to_clip_ref(res: &[u8], c: &Clip, profile: u8, want: &[u8]) -> bool {
+        const CHUNK: usize = 256;
+        let frame_bytes = c.channels * c.bps();
+        let frames = c.frames();
+        let mut buf = [0u8; CHUNK * MAX_CHANNELS * 4];
+        let mut chunk_start = 0usize;
+        decode_clip_ref_with(res, c, profile, |i, v| {
+            let j = i - chunk_start;
+            store_frame(&mut buf, c, j, v);
+            let next = j + 1;
+            if next == CHUNK || i + 1 == frames {
+                let byte_off = chunk_start * frame_bytes;
+                let byte_len = next * frame_bytes;
+                if buf[..byte_len] != want[byte_off..byte_off + byte_len] {
+                    return false;
+                }
+                chunk_start = i + 1;
+            }
+            true
+        })
     }
 
     /// The cascade of [`Engine`] in one fused AVX2 pass per sample, for 16- and 24-bit signed
@@ -1397,6 +1459,7 @@ pub mod v2 {
             #[inline(always)]
             unsafe fn predict<const FULL: bool>(&self, cross: [i64; 2], nsh: u32) -> Pred {
                 unsafe {
+                    // Leaky 31/32 predictor adapted from Monkey's Audio by Matthew T. Ashland (3-Clause BSD).
                     let p0 = (self.last * 31) >> 5;
                     let s = _mm256_add_epi64(_mm256_mul_epi32(self.we, self.he), _mm256_mul_epi32(self.wo, self.ho));
                     let s = hsum64(s) + self.cw[0] * cross[0] + self.cw[1] * cross[1];
@@ -1533,24 +1596,37 @@ pub mod v2 {
             (c.sfmt == 2 || c.sfmt == 3) && (1..=2).contains(&c.channels) && avx2()
         }
 
-        /// [`super::decode_clip`]; false (nothing written) when the clip is not covered.
-        pub(super) fn decode(res: &[u8], c: &Clip, profile: u8, dst: &mut [u8]) -> bool {
+        enum DecOut<'a> {
+            Write(&'a mut [u8]),
+            Check(&'a [u8]),
+        }
+
+        fn run_dec(res: &[u8], c: &Clip, profile: u8, out: DecOut<'_>) -> Option<bool> {
             if profile != PROFILE_CASCADE || !covers(c) {
-                return false;
+                return None;
             }
             // SAFETY: covers() checked AVX2 support.
-            unsafe {
+            Some(unsafe {
                 match (c.channels, c.bps(), c.planes()) {
-                    (1, 2, 2) => dec::<1, 2, 2>(res, c, dst),
-                    (2, 2, 2) => dec::<2, 2, 2>(res, c, dst),
-                    (1, 3, 3) => dec::<1, 3, 3>(res, c, dst),
-                    (2, 3, 3) => dec::<2, 3, 3>(res, c, dst),
-                    (1, 3, 2) => dec::<1, 3, 2>(res, c, dst),
-                    (2, 3, 2) => dec::<2, 3, 2>(res, c, dst),
-                    _ => return false,
+                    (1, 2, 2) => dec::<1, 2, 2>(res, c, out),
+                    (2, 2, 2) => dec::<2, 2, 2>(res, c, out),
+                    (1, 3, 3) => dec::<1, 3, 3>(res, c, out),
+                    (2, 3, 3) => dec::<2, 3, 3>(res, c, out),
+                    (1, 3, 2) => dec::<1, 3, 2>(res, c, out),
+                    (2, 3, 2) => dec::<2, 3, 2>(res, c, out),
+                    _ => return None,
                 }
-            }
-            true
+            })
+        }
+
+        /// [`super::decode_clip`]; false (nothing written) when the clip is not covered.
+        pub(super) fn decode(res: &[u8], c: &Clip, profile: u8, dst: &mut [u8]) -> bool {
+            run_dec(res, c, profile, DecOut::Write(dst)).is_some()
+        }
+
+        /// [`super::decodes_to_clip`]; `None` when the clip is not covered.
+        pub(super) fn decodes_to(res: &[u8], c: &Clip, profile: u8, want: &[u8]) -> Option<bool> {
+            run_dec(res, c, profile, DecOut::Check(want))
         }
 
         /// [`super::encode_clip`]; None (nothing written) when the clip is not covered. The fast
@@ -1578,66 +1654,95 @@ pub mod v2 {
         }
 
         #[target_feature(enable = "avx2")]
-        fn dec<const NCH: usize, const B: usize, const PL: usize>(res: &[u8], c: &Clip, dst: &mut [u8]) {
+        fn dec<const NCH: usize, const B: usize, const PL: usize>(res: &[u8], c: &Clip, mut out: DecOut<'_>) -> bool {
+            const CHUNK: usize = 1024;
+            const { assert!(NCH * B <= 6) };
             let w = c.weff();
             let frames = c.frames();
             let total = frames * NCH;
-            assert!(res.len() >= total * PL && dst.len() >= total * B && (9..=24).contains(&w));
+            let out_len = match &out {
+                DecOut::Write(d) => d.len(),
+                DecOut::Check(want) => want.len(),
+            };
+            assert!(res.len() >= total * PL && out_len >= total * B && (9..=24).contains(&w));
             let nsh = w.saturating_sub(16);
             let lo = -(1i64 << (w - 1));
             let hi = (1i64 << (w - 1)) - 1;
             let mut ch = new_chans::<NCH>();
             let r = res.as_ptr();
-            let o = dst.as_mut_ptr();
             let sh = c.shift;
             let mut prev = [0i64; 2];
-            for i in 0..frames {
-                let mut v = [0i64; 2];
-                let mut now0 = 0;
-                for k in 0..NCH {
-                    let cross = cross::<NCH>(k, now0, prev);
-                    let st = &mut ch[k];
-                    // SAFETY: AVX2 is enabled in this function; s < total, and the reads at
-                    // pl * total + s < PL * total <= res.len() (asserted above).
-                    unsafe {
-                        let pr = st.predict::<true>(cross, nsh);
-                        let p = (pr.0 + pr.1 + pr.2 + pr.3).clamp(lo, hi);
-                        let s = k * frames + i;
-                        let mut u = 0u64;
-                        for pl in 0..PL {
-                            u |= (*r.add(pl * total + s) as u64) << (8 * pl);
-                        }
-                        let x = sext(unzz(u) + p, w);
-                        let s1 = st.update::<true>(x, cross, pr, nsh);
-                        if k == 0 {
-                            now0 = s1;
-                        } else {
-                            prev[1] = s1;
-                        }
-                        v[k] = x;
+            let mut scratch = [0u8; CHUNK * 6];
+            let mut base = 0usize;
+            while base < frames {
+                let n = (frames - base).min(CHUNK);
+                let byte_off = base * NCH * B;
+                let byte_len = n * NCH * B;
+                let o = match &mut out {
+                    DecOut::Write(d) => {
+                        // SAFETY: byte_off + byte_len <= total * B <= d.len() (asserted above).
+                        unsafe { d.as_mut_ptr().add(byte_off) }
                     }
-                }
-                prev[0] = now0;
-                let mut s = v;
-                match c.stereo {
-                    ST_LS => s[1] = sext(v[1] + v[0], w),
-                    ST_RS => {
-                        s[1] = v[0];
-                        s[0] = sext(v[1] + v[0], w);
-                    }
-                    _ => {}
-                }
-                for (k, &x) in s.iter().enumerate().take(NCH) {
-                    let y = (x << sh) as u32;
-                    // SAFETY: (i * NCH + k) * B + b < total * B <= dst.len() (asserted above).
-                    unsafe {
-                        let at = o.add((i * NCH + k) * B);
-                        for b in 0..B {
-                            *at.add(b) = (y >> (8 * b)) as u8;
+                    DecOut::Check(_) => scratch.as_mut_ptr(),
+                };
+                for j in 0..n {
+                    let i = base + j;
+                    let mut v = [0i64; 2];
+                    let mut now0 = 0;
+                    for k in 0..NCH {
+                        let cross = cross::<NCH>(k, now0, prev);
+                        let st = &mut ch[k];
+                        // SAFETY: AVX2 is enabled in this function; s < total, and the reads at
+                        // pl * total + s < PL * total <= res.len() (asserted above).
+                        unsafe {
+                            let pr = st.predict::<true>(cross, nsh);
+                            let p = (pr.0 + pr.1 + pr.2 + pr.3).clamp(lo, hi);
+                            let s = k * frames + i;
+                            let mut u = 0u64;
+                            for pl in 0..PL {
+                                u |= (*r.add(pl * total + s) as u64) << (8 * pl);
+                            }
+                            let x = sext(unzz(u) + p, w);
+                            let s1 = st.update::<true>(x, cross, pr, nsh);
+                            if k == 0 {
+                                now0 = s1;
+                            } else {
+                                prev[1] = s1;
+                            }
+                            v[k] = x;
                         }
                     }
+                    prev[0] = now0;
+                    let mut s = v;
+                    match c.stereo {
+                        ST_LS => s[1] = sext(v[1] + v[0], w),
+                        ST_RS => {
+                            s[1] = v[0];
+                            s[0] = sext(v[1] + v[0], w);
+                        }
+                        _ => {}
+                    }
+                    for (k, &x) in s.iter().enumerate().take(NCH) {
+                        let y = (x << sh) as u32;
+                        // SAFETY: (j * NCH + k) * B + b < n * NCH * B == byte_len; for Write,
+                        // byte_off + byte_len <= total * B <= d.len(); for Check,
+                        // byte_len <= CHUNK * NCH * B <= CHUNK * 6 == scratch.len().
+                        unsafe {
+                            let at = o.add((j * NCH + k) * B);
+                            for b in 0..B {
+                                *at.add(b) = (y >> (8 * b)) as u8;
+                            }
+                        }
+                    }
                 }
+                if let DecOut::Check(want) = &out
+                    && scratch[..byte_len] != want[byte_off..byte_off + byte_len]
+                {
+                    return false;
+                }
+                base += n;
             }
+            true
         }
 
         #[target_feature(enable = "avx2")]
@@ -1839,8 +1944,11 @@ pub mod v2 {
         Some((profile, clips, body_at, out_len as usize))
     }
 
-    pub fn decode(p: &[u8], out: &mut Vec<u8>) -> bool {
+    pub fn decode(p: &[u8], out: &mut Vec<u8>, max_out: usize) -> bool {
         let Some((profile, clips, body_at, out_len)) = parse_header(p) else { return false };
+        if out_len > max_out {
+            return false;
+        }
         let body = &p[body_at..];
         let mut restored = Vec::with_capacity(out_len);
         let mut orig_end = 0usize;
@@ -1873,12 +1981,36 @@ pub mod v2 {
     }
 
     pub fn decodes_to(p: &[u8], want: &[u8]) -> bool {
-        match parse_header(p) {
-            Some((_, _, _, out_len)) if out_len == want.len() => {}
-            _ => return false,
+        let Some((profile, clips, body_at, out_len)) = parse_header(p) else { return false };
+        if out_len != want.len() {
+            return false;
         }
-        let mut out = Vec::new();
-        decode(p, &mut out) && out == want
+        let body = &p[body_at..];
+        let mut orig_end = 0usize;
+        let mut bp = 0usize;
+        for c in &clips {
+            let gap = c.offset - orig_end;
+            if body[bp..bp + gap] != want[orig_end..c.offset] {
+                return false;
+            }
+            bp += gap + c.residual_bytes();
+            orig_end = c.offset + c.bytes;
+        }
+        if body[bp..] != want[orig_end..] {
+            return false;
+        }
+        let mut orig_end = 0usize;
+        let mut bp = 0usize;
+        for c in &clips {
+            bp += c.offset - orig_end;
+            let res = c.residual_bytes();
+            if !decodes_to_clip(&body[bp..bp + res], c, profile, &want[c.offset..c.offset + c.bytes]) {
+                return false;
+            }
+            bp += res;
+            orig_end = c.offset + c.bytes;
+        }
+        true
     }
 
     #[cfg(all(test, target_arch = "x86_64", feature = "encode"))]
@@ -1970,6 +2102,13 @@ pub mod v2 {
                         decode_clip_ref(&r1, c, profile, &mut d1);
                         assert!(fused::decode(&r1, c, profile, &mut d2));
                         assert!(d1 == src && d2 == src, "inverse {c:?}");
+                        assert_eq!(fused::decodes_to(&r1, c, profile, src), Some(true), "decodes_to {c:?}");
+                        if !src.is_empty() {
+                            let mut flipped = src.to_vec();
+                            let last = flipped.len() - 1;
+                            flipped[last] ^= 1;
+                            assert_eq!(fused::decodes_to(&r1, c, profile, &flipped), Some(false), "decodes_to mismatch {c:?}");
+                        }
                     }
                 }
             }
@@ -1980,6 +2119,7 @@ pub mod v2 {
             decode_clip_ref(&junk, c, PROFILE_CASCADE, &mut d1);
             assert!(fused::decode(&junk, c, PROFILE_CASCADE, &mut d2));
             assert!(d1 == d2, "inverse of arbitrary residuals {c:?}");
+            assert_eq!(fused::decodes_to(&junk, c, PROFILE_CASCADE, &d1), Some(true), "decodes_to junk {c:?}");
         }
 
         #[test]
@@ -2053,6 +2193,7 @@ pub mod v2 {
                 let mut dst = vec![0u8; c.bytes];
                 let res = vec![0u8; c.residual_bytes()];
                 assert!(!fused::decode(&res, &c, PROFILE_CASCADE, &mut dst));
+                assert_eq!(fused::decodes_to(&res, &c, PROFILE_CASCADE, &src), None);
                 assert_eq!(fused::encode(&src, &c, PROFILE_CASCADE, c.frames(), None), None);
             }
             // 16-bit with 8 or more wasted bits: one plane, not covered
@@ -2502,6 +2643,170 @@ mod tests {
                     w.iter().zip(&d).map(|(&x, &y)| if neg { x.wrapping_sub(y) } else { x.wrapping_add(y) }).collect();
                 assert_eq!(got, want);
             }
+        }
+    }
+
+    fn assert_v2_decodes_to_equiv(enc: &[u8], want: &[u8], label: &str) {
+        let mut out = Vec::new();
+        let expected = v2::decode(enc, &mut out, want.len()) && out == want;
+        assert_eq!(v2::decodes_to(enc, want), expected, "{label}");
+    }
+
+    #[test]
+    fn v2_decodes_to_matches_decode_and_eq_across_cases() {
+        // 1. Single-clip streams covering fused AVX2 (16/24-bit mono/stereo Cascade) and
+        //    reference Engine (8-bit unsigned, 32-bit, float32, AIFF BE, 6ch, CascadeFast).
+        let cases: Vec<(&str, Vec<u8>, u8)> = vec![
+            ("pcm16_stereo_cascade", wav(1, 2, 16, &pack(&signal(2500, 2, 16, 101), 2, false, false), None), v2::PROFILE_CASCADE),
+            ("pcm16_stereo_fast", wav(1, 2, 16, &pack(&signal(2500, 2, 16, 102), 2, false, false), None), v2::PROFILE_FAST),
+            ("pcm24_stereo_cascade", wav(1, 2, 24, &pack(&signal(2200, 2, 24, 103), 3, false, false), None), v2::PROFILE_CASCADE),
+            ("pcm24_mono_shifted", {
+                let s: Vec<Vec<i64>> = signal(2100, 1, 16, 104).into_iter().map(|c| c.into_iter().map(|v| v << 8).collect()).collect();
+                wav(1, 1, 24, &pack(&s, 3, false, false), None)
+            }, v2::PROFILE_CASCADE),
+            ("pcm8_unsigned", wav(1, 2, 8, &pack(&signal(1500, 2, 8, 105), 1, true, false), None), v2::PROFILE_CASCADE),
+            ("pcm32_stereo", wav(1, 2, 32, &pack(&signal(1200, 2, 32, 106), 4, false, false), None), v2::PROFILE_CASCADE),
+            ("pcm16_6ch", wav(1, 6, 16, &pack(&signal(1000, 6, 16, 107), 2, false, false), None), v2::PROFILE_CASCADE),
+            ("aiff_be16", aiff(2, 16, 1500, &pack(&signal(1500, 2, 16, 108), 2, false, true), None), v2::PROFILE_CASCADE),
+        ];
+
+        for (name, input, profile) in cases {
+            let mut enc = Vec::new();
+            assert!(v2::encode(&input, &mut enc, profile), "{name}: encode failed");
+            assert_v2_decodes_to_equiv(&enc, &input, name);
+            assert!(v2::decodes_to(&enc, &input), "{name}: expected true");
+
+            let clip_off = get_u32(&enc[6..10]) as usize;
+            let clip_bytes = get_u32(&enc[10..14]) as usize;
+            let clip_end = clip_off + clip_bytes;
+
+            // Single-bit flips in want across leading gap, clip start/chunk-boundaries/middle/end, and tail.
+            let mut flip_positions = vec![
+                0,
+                clip_off / 2,
+                clip_off - 1,
+                clip_off,
+                clip_off + 1,
+                clip_off + clip_bytes / 2,
+                clip_end - 1,
+            ];
+            // Check around the 1024-frame chunk boundary inside fused::dec when large enough.
+            if clip_bytes > 4096 + 16 {
+                flip_positions.push(clip_off + 4095);
+                flip_positions.push(clip_off + 4096);
+                flip_positions.push(clip_off + 4097);
+            }
+            if clip_end < input.len() {
+                flip_positions.push(clip_end);
+                flip_positions.push(input.len() - 1);
+            }
+            for pos in flip_positions {
+                let mut flipped = input.clone();
+                flipped[pos] ^= 0x01;
+                assert_v2_decodes_to_equiv(&enc, &flipped, &format!("{name} want flip @{pos}"));
+                assert!(!v2::decodes_to(&enc, &flipped), "{name} want flip @{pos} must be false");
+            }
+
+            // Wrong want lengths.
+            assert_v2_decodes_to_equiv(&enc, &input[..input.len() - 1], &format!("{name} short want"));
+            let mut long = input.clone();
+            long.push(0);
+            assert_v2_decodes_to_equiv(&enc, &long, &format!("{name} long want"));
+            assert_v2_decodes_to_equiv(&enc, &[], &format!("{name} empty want"));
+
+            // Truncated encoded streams.
+            for cut in [0, 1, 5, 6, 19, 20, enc.len() / 2, enc.len() - 1] {
+                if cut < enc.len() {
+                    assert_v2_decodes_to_equiv(&enc[..cut], &input, &format!("{name} trunc @{cut}"));
+                }
+            }
+
+            // Single-bit flips in encoded stream: header, clip record, leading gap, residuals, tail.
+            for pos in [0, 1, 2, 6, 10, 14, 18, 20, enc.len() / 2, enc.len() - 1] {
+                if pos < enc.len() {
+                    let mut bad = enc.clone();
+                    bad[pos] ^= 0x01;
+                    assert_v2_decodes_to_equiv(&bad, &input, &format!("{name} enc flip @{pos}"));
+                }
+            }
+        }
+
+        // 2. Multi-clip TAR stream with gaps (before, between, after) + trailing literal bytes.
+        let w1 = wav(1, 2, 16, &pack(&signal(2500, 2, 16, 201), 2, false, false), None);
+        let w2 = wav(1, 1, 24, &pack(&signal(2500, 1, 24, 202), 3, false, false), None);
+        let mut tar = tar_member("lead.txt", b"leading non-audio member\n");
+        tar.extend(tar_member("c1.wav", &w1));
+        tar.extend(tar_member("mid.txt", b"gap between two clips\n"));
+        tar.extend(tar_member("c2.wav", &w2));
+        tar.extend(tar_member("tail.txt", b"trailing non-audio member\n"));
+        tar.extend(vec![0u8; 1024]);
+        let mut enc = Vec::new();
+        assert!(v2::encode(&tar, &mut enc, v2::PROFILE_CASCADE));
+        assert_eq!(get_u32(&enc[2..6]), 2);
+        assert_v2_decodes_to_equiv(&enc, &tar, "multi-clip tar");
+        assert!(v2::decodes_to(&enc, &tar));
+
+        let c0_off = get_u32(&enc[6..10]) as usize;
+        let c0_len = get_u32(&enc[10..14]) as usize;
+        let c1_off = get_u32(&enc[20..24]) as usize;
+        let c1_len = get_u32(&enc[24..28]) as usize;
+        for (tag, pos) in [
+            ("tar_head_gap", 10),
+            ("tar_c0_start", c0_off),
+            ("tar_c0_mid", c0_off + c0_len / 2),
+            ("tar_c0_end", c0_off + c0_len - 1),
+            ("tar_mid_gap", c0_off + c0_len + 100),
+            ("tar_c1_start", c1_off),
+            ("tar_c1_mid", c1_off + c1_len / 2),
+            ("tar_c1_end", c1_off + c1_len - 1),
+            ("tar_tail_start", c1_off + c1_len),
+            ("tar_tail_end", tar.len() - 1),
+        ] {
+            let mut flipped = tar.clone();
+            flipped[pos] ^= 0x80;
+            assert_v2_decodes_to_equiv(&enc, &flipped, tag);
+            assert!(!v2::decodes_to(&enc, &flipped), "{tag} must be false");
+        }
+
+        // 3. Trailing partial-frame bytes via encode_raw with non-zero phase + tail.
+        let raw_pcm = pack(&signal(2300, 2, 24, 303), 3, false, false);
+        let mut seg = vec![0xAA, 0xBB, 0xCC];
+        seg.extend_from_slice(&raw_pcm);
+        seg.extend_from_slice(&[0x11, 0x22, 0x33, 0x44]); // partial 6-byte frame tail
+        let mut enc_raw = Vec::new();
+        assert!(v2::encode_raw(&seg, &mut enc_raw, v2::PROFILE_CASCADE, 2, 3, 3));
+        assert_v2_decodes_to_equiv(&enc_raw, &seg, "encode_raw");
+        for pos in [0, 2, 3, seg.len() / 2, seg.len() - 5, seg.len() - 4, seg.len() - 1] {
+            let mut flipped = seg.clone();
+            flipped[pos] ^= 1;
+            assert_v2_decodes_to_equiv(&enc_raw, &flipped, &format!("encode_raw flip @{pos}"));
+            assert!(!v2::decodes_to(&enc_raw, &flipped));
+        }
+
+        // 4. Large clip spanning many 1024-frame chunks (> 2 MiB PCM) + tail.
+        let large_frames = 550_000; // 2.2 MiB stereo 16-bit PCM (> 537 chunks of 1024 frames)
+        let mut large_pcm = vec![0u8; large_frames * 4];
+        let mut rng = 0x9e37_79b9_7f4a_7c15u64;
+        for (i, frame) in large_pcm.chunks_exact_mut(4).enumerate() {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let l = (((i as i32).wrapping_mul(17) & 0x3fff) - 0x2000 + ((rng >> 56) as i32)) as i16;
+            let r = l.wrapping_add(((rng >> 48) as i8) as i16);
+            frame[0..2].copy_from_slice(&l.to_le_bytes());
+            frame[2..4].copy_from_slice(&r.to_le_bytes());
+        }
+        let mut large_wav = wav(1, 2, 16, &large_pcm, None);
+        large_wav.extend_from_slice(b"TAIL_BYTES");
+        let mut enc_large = Vec::new();
+        assert!(v2::encode(&large_wav, &mut enc_large, v2::PROFILE_CASCADE));
+        assert_v2_decodes_to_equiv(&enc_large, &large_wav, "large clip");
+        assert!(v2::decodes_to(&enc_large, &large_wav));
+        let off = get_u32(&enc_large[6..10]) as usize;
+        let len = get_u32(&enc_large[10..14]) as usize;
+        for pos in [0, off, off + 4096, off + len / 2, off + len - 1, large_wav.len() - 1] {
+            let mut flipped = large_wav.clone();
+            flipped[pos] ^= 1;
+            assert!(!v2::decodes_to(&enc_large, &flipped), "large flip @{pos}");
+            assert_v2_decodes_to_equiv(&enc_large, &flipped, &format!("large flip @{pos}"));
         }
     }
 }

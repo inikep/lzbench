@@ -53,8 +53,11 @@ const TOKENS: [(u8, &[u8]); 24] = [
     (0x1C, b"''"),
 ];
 
-const fn build_decode_table() -> [Option<&'static [u8]>; 256] {
-    let mut tab: [Option<&'static [u8]>; 256] = [None; 256];
+/// Entries of the lookup table: the token bytes end at `0x1C`, no byte above it is one.
+const TAB_LEN: usize = 0x1C + 1;
+
+const fn build_decode_table() -> [Option<&'static [u8]>; TAB_LEN] {
+    let mut tab: [Option<&'static [u8]>; TAB_LEN] = [None; TAB_LEN];
     let mut idx = 0usize;
     while idx < TOKENS.len() {
         let (tok, bytes) = TOKENS[idx];
@@ -67,7 +70,7 @@ const fn build_decode_table() -> [Option<&'static [u8]>; 256] {
     tab
 }
 
-static DECODE_TAB: [Option<&'static [u8]>; 256] = build_decode_table();
+static DECODE_TAB: [Option<&'static [u8]>; TAB_LEN] = build_decode_table();
 
 /// Returns true iff `b` must be escaped when appearing as a literal input byte.
 #[inline(always)]
@@ -78,13 +81,13 @@ const fn needs_escape(b: u8) -> bool {
 /// Returns true iff `b` is one of the 24 single-byte `wiki_pack` tokens.
 #[inline(always)]
 pub fn is_token(b: u8) -> bool {
-    DECODE_TAB[b as usize].is_some()
+    token_bytes(b).is_some()
 }
 
 /// Looks up the literal byte expansion of a `wiki_pack` token byte.
 #[inline(always)]
 pub fn token_bytes(b: u8) -> Option<&'static [u8]> {
-    DECODE_TAB[b as usize]
+    DECODE_TAB.get(b as usize).copied().flatten()
 }
 
 trait Sink {
@@ -92,15 +95,27 @@ trait Sink {
     fn push_slice(&mut self, s: &[u8]) -> bool;
 }
 
-impl Sink for Vec<u8> {
+/// Appends to `out` up to `max` bytes in total, then stops the decoder.
+struct VecSink<'a> {
+    out: &'a mut Vec<u8>,
+    max: usize,
+}
+
+impl Sink for VecSink<'_> {
     #[inline(always)]
     fn push(&mut self, b: u8) -> bool {
-        self.push(b);
+        if self.out.len() >= self.max {
+            return false;
+        }
+        self.out.push(b);
         true
     }
     #[inline(always)]
     fn push_slice(&mut self, s: &[u8]) -> bool {
-        self.extend_from_slice(s);
+        if s.len() > self.max - self.out.len() {
+            return false;
+        }
+        self.out.extend_from_slice(s);
         true
     }
 }
@@ -294,7 +309,7 @@ fn decode_step<S: Sink>(inp: &[u8], i: usize, out: &mut S) -> Option<usize> {
             return None;
         }
         Some(i + 2)
-    } else if let Some(tok) = DECODE_TAB[c as usize] {
+    } else if let Some(tok) = token_bytes(c) {
         out.push_slice(tok).then_some(i + 1)
     } else {
         out.push(c).then_some(i + 1)
@@ -451,9 +466,14 @@ mod avx2 {
 
 /// Decodes a `wiki_pack` stream back into original bytes.
 pub fn decode(inp: &[u8], out: &mut Vec<u8>) -> bool {
+    decode_bounded(inp, out, usize::MAX)
+}
+
+/// [`decode`] for at most `max_out` bytes: a stream that gives more is refused.
+pub fn decode_bounded(inp: &[u8], out: &mut Vec<u8>, max_out: usize) -> bool {
     out.clear();
-    out.reserve(inp.len() + inp.len() / 8);
-    decode_sink(inp, out)
+    out.reserve((inp.len() + inp.len() / 8).min(max_out));
+    decode_sink(inp, &mut VecSink { out, max: max_out })
 }
 
 /// Verifies in-place that `inp` decodes byte-identically to `want`.
@@ -466,6 +486,18 @@ pub fn decodes_to(inp: &[u8], want: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The sink of the reference loops below.
+    impl Sink for Vec<u8> {
+        fn push(&mut self, b: u8) -> bool {
+            self.push(b);
+            true
+        }
+        fn push_slice(&mut self, s: &[u8]) -> bool {
+            self.extend_from_slice(s);
+            true
+        }
+    }
 
     #[test]
     fn wiki_pack_roundtrips_real_markup_and_all_control_bytes() {
@@ -700,6 +732,49 @@ mod tests {
                     );
                     assert_eq!(ok && decodes_to(&packed, &want.1), ok);
                 }
+            }
+        }
+    }
+
+    /// The token of every byte, written out so that the lookup table is checked against values
+    /// of its own, not against `TOKENS`.
+    #[test]
+    fn token_lookup_is_exact_for_every_byte() {
+        for b in 0u8..=255 {
+            let want: Option<&[u8]> = match b {
+                0x02 => Some(b"  <page>\n    <title>"),
+                0x03 => Some(b"</title>\n    <id>"),
+                0x04 => Some(b"</id>\n    <revision>\n      <id>"),
+                0x05 => Some(b"</id>\n      <timestamp>"),
+                0x06 => Some(b"</timestamp>\n      <contributor>\n        <username>"),
+                0x07 => Some(b"</username>\n        <id>"),
+                0x08 => Some(b"</id>\n      </contributor>\n      "),
+                0x0B => Some(b"[[Category:"),
+                0x0C => Some(b"http://"),
+                0x0E => Some(b"<minor />\n      "),
+                0x0F => Some(b"<comment>"),
+                0x10 => Some(b"</comment>\n      "),
+                0x11 => Some(b"<text xml:space=\"preserve\">"),
+                0x12 => Some(b"</text>\n    </revision>\n  </page>\n"),
+                0x13 => Some(b"&quot;"),
+                0x14 => Some(b"&amp;"),
+                0x15 => Some(b"&lt;"),
+                0x16 => Some(b"&gt;"),
+                0x17 => Some(b"[["),
+                0x18 => Some(b"]]"),
+                0x19 => Some(b"{{"),
+                0x1A => Some(b"}}"),
+                0x1B => Some(b"'''"),
+                0x1C => Some(b"''"),
+                _ => None,
+            };
+            assert_eq!(token_bytes(b), want, "byte {b:#04x}");
+            assert_eq!(is_token(b), want.is_some(), "byte {b:#04x}");
+            // A lone byte decodes to its token, to itself, or is refused as a cut escape.
+            let mut dec = Vec::new();
+            assert_eq!(decode(&[b], &mut dec), b != ESC, "byte {b:#04x}");
+            if b != ESC {
+                assert_eq!(dec, want.map_or_else(|| vec![b], <[u8]>::to_vec), "byte {b:#04x}");
             }
         }
     }

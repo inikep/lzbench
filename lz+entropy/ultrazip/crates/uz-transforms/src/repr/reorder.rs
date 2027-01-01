@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 use uz_kernels::coder::{Decoder, Encoder};
 
+use super::bounded::decode_to;
 use super::{find_byte, FastBuildHasher, FastMap};
 
 pub const MARK: &[u8] = b"  <page>\n";
@@ -28,6 +29,10 @@ const TS_OPEN: &[u8] = b"<timestamp>";
 const TS_CLOSE: &[u8] = b"</timestamp>";
 
 pub trait Sink {
+    /// Most bytes this sink still accepts. Decoders size their own tables from it.
+    fn limit(&self) -> usize {
+        usize::MAX
+    }
     fn reserve_hint(&mut self, cap: usize);
     fn push_byte(&mut self, b: u8);
     fn push_slice(&mut self, s: &[u8]);
@@ -99,6 +104,7 @@ pub fn at(d: &[u8], i: usize, s: &[u8]) -> bool {
     i + s.len() <= d.len() && &d[i..i + s.len()] == s
 }
 
+/// Two-anchor AVX2 substring scan inspired by Wojciech Muła (2016).
 /// AVX2 scan for `needle` using two anchor bytes at `a_off` / `b_off`. Returns
 /// `Break(pos)` on a match, or `Continue(i)` with the first candidate offset not yet
 /// scanned. Out-of-range offsets scan nothing (`Continue(0)`).
@@ -299,6 +305,26 @@ fn isqrt64_ceil(s: u64) -> u64 {
         x += 1;
     }
     x
+}
+
+/// Keeps the [`MAXFEAT`] heaviest features of a page, those with the lowest ids among equals.
+/// They are (weight, id) pairs by ascending id, and stay in that order.
+fn keep_heaviest(cand: &mut Vec<(u32, u32)>) {
+    if cand.len() <= MAXFEAT {
+        return;
+    }
+    // Only the weights are sorted: a sort of pairs would add 3 KB of code to the SFX stub.
+    let mut weights: Vec<u32> = cand.iter().map(|&(w, _)| w).collect();
+    weights.sort_unstable();
+    let kept = &weights[cand.len() - MAXFEAT..];
+    // Of the features as light as the lightest to keep, only the first ones fit.
+    let least = kept[0];
+    let mut room = kept.partition_point(|&w| w == least);
+    cand.retain(|&(w, _)| {
+        let fits = w == least && room > 0;
+        room -= usize::from(fits);
+        w > least || fits
+    });
 }
 
 #[derive(Clone, Copy)]
@@ -537,6 +563,123 @@ fn select_order_tfidf(
                 }
             }
         }
+    }
+    order
+}
+
+/// What the link-graph selection reads of the pages: their features and weights, none of them 0,
+/// where those of each page start, the norms, and the linked pages.
+struct LinkCsr<'a> {
+    pf: &'a [u32],
+    pw: &'a [u32],
+    poff: &'a [usize],
+    norm: &'a [u64],
+    adj: &'a [Vec<u32>],
+}
+
+/// Orders the pages one after another, from the first. After each page `cur` comes the closest of
+/// those left that share a feature with it or are linked to it, or the first one left if none is.
+///
+/// A page scores the products of the weights it shares with `cur` and with the [`RO_WIN`] pages
+/// before `cur`, plus 40 times the norm of `cur` if the two are linked. The closest page has the
+/// highest score for its norm, and among equals the lowest number.
+///
+/// `inv_data[inv_range[f][0]..inv_range[f][1]]` holds `(page << 12) | weight` for the pages with
+/// feature `f`. The squared weights of a page may not add up to more than 400 million: the products
+/// for the 8 pages of the window and the bonus of a link then stay below `u32::MAX`.
+///
+/// The lists of a page are read once, when it is `cur`. What they add to the scores is kept for as
+/// long as the page is in the window, then taken out again.
+fn select_order_linkgraph(
+    csr: &LinkCsr<'_>,
+    inv_range: &mut [[u32; 2]],
+    inv_data: &mut [u32],
+) -> Vec<u32> {
+    const DONE: u32 = u32::MAX;
+    let LinkCsr { pf, pw, poff, norm, adj } = *csr;
+    let na = norm.len();
+    let mut order = Vec::with_capacity(na);
+    if na == 0 {
+        return order;
+    }
+    // Products each page shares with `cur` while the lists are read, else 0. DONE once placed.
+    let mut score = vec![0u32; na];
+    // Products each page shares with all the pages of the window.
+    let mut win = vec![0u32; na];
+    // What each page of the window added to `win`, as (page, products).
+    let mut added: [Vec<[u32; 2]>; RO_WIN + 1] = std::array::from_fn(|_| Vec::new());
+    let mut cur = 0usize;
+    let mut next = 1usize;
+    score[0] = DONE;
+    order.push(0u32);
+    for k in 1..na {
+        // The page placed RO_WIN + 1 steps before `cur` leaves the window.
+        let step = &mut added[(k - 1) % (RO_WIN + 1)];
+        for &[j, s] in step.iter() {
+            win[j as usize] -= s;
+        }
+        step.clear();
+
+        for i in poff[cur]..poff[cur + 1] {
+            let wc = pw[i];
+            let range = &mut inv_range[pf[i] as usize];
+            let list = &mut inv_data[range[0] as usize..range[1] as usize];
+            let (mut idx, mut live) = (0usize, list.len());
+            while idx < live {
+                // SAFETY: idx < live <= list.len(), and each page q >> 12 is below na, the length
+                // of `score`.
+                unsafe {
+                    let q = *list.get_unchecked(idx);
+                    let sc = score.get_unchecked_mut((q >> 12) as usize);
+                    let s = *sc;
+                    if s == DONE {
+                        // The last page takes the place of a placed one. The order of a list does
+                        // not matter, and the others need no write.
+                        live -= 1;
+                        *list.get_unchecked_mut(idx) = *list.get_unchecked(live);
+                        continue;
+                    }
+                    idx += 1;
+                    if s == 0 {
+                        step.push([q >> 12, 0]);
+                    }
+                    *sc = s + wc * (q & 0xfff);
+                }
+            }
+            range[1] = range[0] + live as u32;
+        }
+
+        // The highest score for its norm wins, then the lowest page.
+        let (mut best, mut best_score, mut best_norm) = (na, 0u64, 1u64);
+        let mut offer = |j: usize, sc: u32| {
+            let (lhs, rhs) = (u64::from(sc) * best_norm, best_score * norm[j]);
+            if lhs > rhs || (lhs == rhs && j < best) {
+                (best, best_score, best_norm) = (j, u64::from(sc), norm[j]);
+            }
+        };
+        for [j, s] in step.iter_mut() {
+            let j = *j as usize;
+            *s = std::mem::take(&mut score[j]);
+            win[j] += *s;
+            offer(j, win[j]);
+        }
+        // A linked page that shares features was offered above, but scores higher with the bonus.
+        let bonus = (40 * norm[cur]) as u32;
+        for &nb in &adj[cur] {
+            let nb = nb as usize;
+            if score[nb] != DONE {
+                offer(nb, win[nb] + bonus);
+            }
+        }
+        if best == na {
+            while score[next] == DONE {
+                next += 1;
+            }
+            best = next;
+        }
+        score[best] = DONE;
+        order.push(best as u32);
+        cur = best;
     }
     order
 }
@@ -1033,10 +1176,7 @@ fn choose_order_linkgraph(d: &[u8], start: &[usize], end: usize, threads: usize)
                     i = j;
                 }
             }
-            cand.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-            if cand.len() > MAXFEAT {
-                cand.truncate(MAXFEAT);
-            }
+            keep_heaviest(&mut cand);
             let mut s = 0u64;
             for &(wt, f) in &cand {
                 if wt == 0 {
@@ -1255,10 +1395,7 @@ fn choose_order_linkgraph(d: &[u8], start: &[usize], end: usize, threads: usize)
                                 i = j;
                             }
                         }
-                        cand.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-                        if cand.len() > MAXFEAT {
-                            cand.truncate(MAXFEAT);
-                        }
+                        keep_heaviest(&mut cand);
                         let mut s = 0u64;
                         for &(wt, f) in &cand {
                             if wt == 0 {
@@ -1346,9 +1483,13 @@ fn choose_order_linkgraph(d: &[u8], start: &[usize], end: usize, threads: usize)
     let mut act_order: Vec<u32> = Vec::with_capacity(na);
 
     let fits_u32_scores = max_s <= 400_000_000 && max_norm <= 10_000_000;
-    let packed_ok = na > 0 && !has_zero_wt && na < (1 << 20) && max_wt < (1 << 12);
+    let packed_ok = na > 0
+        && !has_zero_wt
+        && na < (1 << 20)
+        && max_wt < (1 << 12)
+        && total_posts < u32::MAX as usize;
 
-    if packed_ok && fits_u32_scores && n_threads > 1 && na >= 1024 && total_posts < u32::MAX as usize {
+    if packed_ok && fits_u32_scores && n_threads > 1 && na >= 1024 {
         // Page-sharded parallel greedy NN: each shard owns disjoint pages [lo..hi) with
         // L1D-resident u32 score[] & win[] and an independent CSR slice -> 100% bit-exact.
         use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -1707,136 +1848,22 @@ fn choose_order_linkgraph(d: &[u8], start: &[usize], end: usize, threads: usize)
             cmd_ref.step_gen.store(u32::MAX, Ordering::Release);
         });
     } else if packed_ok && fits_u32_scores {
-        // Single-threaded 32-bit packed CSR + u32 score/win fast path (halves score+win cache footprint).
-        let mut inv_end = inv_off[..fw.len()].to_vec();
+        // One thread: packed 32-bit lists, u32 sums, and one pass over the lists for each page.
         drop(inv_cnt);
+        let mut inv_range: Vec<[u32; 2]> =
+            inv_off[..fw.len()].iter().map(|&o| [o as u32; 2]).collect();
+        drop(inv_off);
         let mut inv_data = vec![0u32; total_posts];
         for ai in 0..na {
             let p_hi = (ai as u32) << 12;
             for i in poff[ai]..poff[ai + 1] {
-                let f = pf[i] as usize;
-                let pos = inv_end[f];
-                inv_end[f] = pos + 1;
-                inv_data[pos] = p_hi | pw[i];
+                let end = &mut inv_range[pf[i] as usize][1];
+                inv_data[*end as usize] = p_hi | pw[i];
+                *end += 1;
             }
         }
-        const DONE32: u32 = u32::MAX;
-        let mut score = vec![0u32; na];
-        let mut touched: Vec<u32> = Vec::with_capacity(na.min(4096));
-        let mut win = vec![0u32; na];
-        let mut cur = 0usize;
-        let mut next = 1usize;
-        score[0] = DONE32;
-        act_order.push(0);
-
-        for k in 1..na {
-            if k >= 2 {
-                let pv = act_order[k - 2] as usize;
-                // SAFETY: pf[i] < fw.len(), inv_off[f] <= inv_end[f] <= total_posts, (q >> 12) < na.
-                unsafe {
-                    for i in *poff.get_unchecked(pv)..*poff.get_unchecked(pv + 1) {
-                        let f = *pf.get_unchecked(i) as usize;
-                        let wc = *pw.get_unchecked(i);
-                        let s0 = *inv_off.get_unchecked(f);
-                        let s1 = *inv_end.get_unchecked(f);
-                        for &q in inv_data.get_unchecked(s0..s1) {
-                            let w = win.get_unchecked_mut((q >> 12) as usize);
-                            *w = w.wrapping_add(wc.wrapping_mul(q & 0xfff));
-                        }
-                    }
-                }
-            }
-            if k >= 2 + RO_WIN {
-                let pv = act_order[k - 2 - RO_WIN] as usize;
-                // SAFETY: same CSR & page bounds invariants.
-                unsafe {
-                    for i in *poff.get_unchecked(pv)..*poff.get_unchecked(pv + 1) {
-                        let f = *pf.get_unchecked(i) as usize;
-                        let wc = *pw.get_unchecked(i);
-                        let s0 = *inv_off.get_unchecked(f);
-                        let s1 = *inv_end.get_unchecked(f);
-                        for &q in inv_data.get_unchecked(s0..s1) {
-                            let w = win.get_unchecked_mut((q >> 12) as usize);
-                            *w = w.wrapping_sub(wc.wrapping_mul(q & 0xfff));
-                        }
-                    }
-                }
-            }
-            touched.clear();
-            for i in poff[cur]..poff[cur + 1] {
-                let f = pf[i] as usize;
-                let wc = pw[i];
-                let start_f = inv_off[f];
-                let end_f = inv_end[f];
-                let mut live = start_f;
-                // SAFETY: start_f <= live <= idx < end_f <= total_posts and qp < na.
-                unsafe {
-                    for idx in start_f..end_f {
-                        let q = *inv_data.get_unchecked(idx);
-                        let qp = (q >> 12) as usize;
-                        let sc = score.get_unchecked_mut(qp);
-                        let cur_sc = *sc;
-                        if cur_sc == DONE32 {
-                            continue;
-                        }
-                        *inv_data.get_unchecked_mut(live) = q;
-                        live += 1;
-                        if cur_sc == 0 {
-                            touched.push(qp as u32);
-                        }
-                        *sc = cur_sc + wc * (q & 0xfff);
-                    }
-                }
-                inv_end[f] = live;
-            }
-            let bval = (40u64 * norm[cur]) as u32;
-            for &nb_u32 in &adj[cur] {
-                let nb = nb_u32 as usize;
-                let cur_sc = score[nb];
-                if cur_sc == DONE32 {
-                    continue;
-                }
-                if cur_sc == 0 {
-                    touched.push(nb_u32);
-                }
-                score[nb] = cur_sc + bval;
-            }
-            let mut best = na;
-            let mut best_score = 0u32;
-            let mut best_norm = 1u64;
-            // SAFETY: every j_u32 in touched is < na and not DONE32.
-            unsafe {
-                for &j_u32 in &touched {
-                    let j = j_u32 as usize;
-                    let sc_slot = score.get_unchecked_mut(j);
-                    let sc = *sc_slot + *win.get_unchecked(j);
-                    *sc_slot = 0;
-                    let nj = *norm.get_unchecked(j);
-                    if best == na {
-                        best = j;
-                        best_score = sc;
-                        best_norm = nj;
-                    } else {
-                        let lhs = (sc as u64) * best_norm;
-                        let rhs = (best_score as u64) * nj;
-                        if lhs > rhs || (lhs == rhs && j < best) {
-                            best = j;
-                            best_score = sc;
-                            best_norm = nj;
-                        }
-                    }
-                }
-            }
-            if best == na {
-                while score[next] == DONE32 {
-                    next += 1;
-                }
-                best = next;
-            }
-            score[best] = DONE32;
-            act_order.push(best as u32);
-            cur = best;
-        }
+        let csr = LinkCsr { pf: &pf, pw: &pw, poff: &poff, norm: &norm, adj: &adj };
+        act_order = select_order_linkgraph(&csr, &mut inv_range, &mut inv_data);
     } else if packed_ok {
         let mut inv_end = inv_off[..fw.len()].to_vec();
         drop(inv_cnt);
@@ -2156,6 +2183,7 @@ pub fn put_decimal<O: Sink>(o: &mut O, v: i64) {
     o.push_slice(&buf[pos..]);
 }
 
+/// Ported to Rust from Howard Hinnant's civil calendar algorithm (2013, Public Domain).
 fn days_from_civil(mut y: i64, m: u32, d: u32) -> i64 {
     if m <= 2 {
         y -= 1;
@@ -2706,6 +2734,11 @@ pub fn header_len(input: &[u8]) -> Option<usize> {
 pub fn decode_order(input: &[u8]) -> Option<(Vec<u32>, usize)> {
     let body = header_len(input)?;
     let n = get32(&input[0..4]) as usize;
+    // Each page starts with a mark, so a count the bytes cannot hold is refused before its tables.
+    let pages = input.len() - body - get32(&input[4..8]) as usize - get32(&input[8..12]) as usize;
+    if n > pages / MARKLEN {
+        return None;
+    }
     let fields = input[12] as u32;
     if (fields & F_PERM_COMPACT) != 0 {
         let perm_len = get32(&input[HDR..HDR + 4]) as usize;
@@ -2794,8 +2827,12 @@ pub fn decode_into<O: Sink>(input: &[u8], out: &mut O) -> bool {
 }
 
 pub fn decode(input: &[u8], out: &mut Vec<u8>) -> bool {
-    out.clear();
-    decode_into(input, out)
+    decode_bounded(input, out, usize::MAX)
+}
+
+/// [`decode`] for at most `max_out` bytes.
+pub fn decode_bounded(input: &[u8], out: &mut Vec<u8>, max_out: usize) -> bool {
+    decode_to(out, max_out, |out| decode_into(input, out))
 }
 
 pub fn decodes_to(input: &[u8], want: &[u8]) -> bool {
@@ -3224,5 +3261,300 @@ mod tests {
             feats.extend(cand.into_iter().map(|(_, f)| f));
         }
         check_select_matches_oracle(&page_feats, &fw, "end_to_end_xml_80");
+    }
+
+    /// The packed `u32` selection as it was, with three passes over the lists for each page,
+    /// retained as an exact oracle.
+    fn select_order_linkgraph_oracle(
+        csr: &LinkCsr<'_>,
+        inv_off: &[usize],
+        mut inv_data: Vec<u32>,
+    ) -> Vec<u32> {
+        let LinkCsr { pf, pw, poff, norm, adj } = *csr;
+        let na = norm.len();
+        let mut inv_end = inv_off[1..].to_vec();
+        let mut act_order: Vec<u32> = Vec::with_capacity(na);
+        const DONE32: u32 = u32::MAX;
+        let mut score = vec![0u32; na];
+        let mut touched: Vec<u32> = Vec::with_capacity(na.min(4096));
+        let mut win = vec![0u32; na];
+        let mut cur = 0usize;
+        let mut next = 1usize;
+        score[0] = DONE32;
+        act_order.push(0);
+
+        for k in 1..na {
+            if k >= 2 {
+                let pv = act_order[k - 2] as usize;
+                // SAFETY: pf[i] < fw.len(), inv_off[f] <= inv_end[f] <= total_posts, (q >> 12) < na.
+                unsafe {
+                    for i in *poff.get_unchecked(pv)..*poff.get_unchecked(pv + 1) {
+                        let f = *pf.get_unchecked(i) as usize;
+                        let wc = *pw.get_unchecked(i);
+                        let s0 = *inv_off.get_unchecked(f);
+                        let s1 = *inv_end.get_unchecked(f);
+                        for &q in inv_data.get_unchecked(s0..s1) {
+                            let w = win.get_unchecked_mut((q >> 12) as usize);
+                            *w = w.wrapping_add(wc.wrapping_mul(q & 0xfff));
+                        }
+                    }
+                }
+            }
+            if k >= 2 + RO_WIN {
+                let pv = act_order[k - 2 - RO_WIN] as usize;
+                // SAFETY: same CSR & page bounds invariants.
+                unsafe {
+                    for i in *poff.get_unchecked(pv)..*poff.get_unchecked(pv + 1) {
+                        let f = *pf.get_unchecked(i) as usize;
+                        let wc = *pw.get_unchecked(i);
+                        let s0 = *inv_off.get_unchecked(f);
+                        let s1 = *inv_end.get_unchecked(f);
+                        for &q in inv_data.get_unchecked(s0..s1) {
+                            let w = win.get_unchecked_mut((q >> 12) as usize);
+                            *w = w.wrapping_sub(wc.wrapping_mul(q & 0xfff));
+                        }
+                    }
+                }
+            }
+            touched.clear();
+            for i in poff[cur]..poff[cur + 1] {
+                let f = pf[i] as usize;
+                let wc = pw[i];
+                let start_f = inv_off[f];
+                let end_f = inv_end[f];
+                let mut live = start_f;
+                // SAFETY: start_f <= live <= idx < end_f <= total_posts and qp < na.
+                unsafe {
+                    for idx in start_f..end_f {
+                        let q = *inv_data.get_unchecked(idx);
+                        let qp = (q >> 12) as usize;
+                        let sc = score.get_unchecked_mut(qp);
+                        let cur_sc = *sc;
+                        if cur_sc == DONE32 {
+                            continue;
+                        }
+                        *inv_data.get_unchecked_mut(live) = q;
+                        live += 1;
+                        if cur_sc == 0 {
+                            touched.push(qp as u32);
+                        }
+                        *sc = cur_sc + wc * (q & 0xfff);
+                    }
+                }
+                inv_end[f] = live;
+            }
+            let bval = (40u64 * norm[cur]) as u32;
+            for &nb_u32 in &adj[cur] {
+                let nb = nb_u32 as usize;
+                let cur_sc = score[nb];
+                if cur_sc == DONE32 {
+                    continue;
+                }
+                if cur_sc == 0 {
+                    touched.push(nb_u32);
+                }
+                score[nb] = cur_sc + bval;
+            }
+            let mut best = na;
+            let mut best_score = 0u32;
+            let mut best_norm = 1u64;
+            // SAFETY: every j_u32 in touched is < na and not DONE32.
+            unsafe {
+                for &j_u32 in &touched {
+                    let j = j_u32 as usize;
+                    let sc_slot = score.get_unchecked_mut(j);
+                    let sc = *sc_slot + *win.get_unchecked(j);
+                    *sc_slot = 0;
+                    let nj = *norm.get_unchecked(j);
+                    if best == na {
+                        best = j;
+                        best_score = sc;
+                        best_norm = nj;
+                    } else {
+                        let lhs = (sc as u64) * best_norm;
+                        let rhs = (best_score as u64) * nj;
+                        if lhs > rhs || (lhs == rhs && j < best) {
+                            best = j;
+                            best_score = sc;
+                            best_norm = nj;
+                        }
+                    }
+                }
+            }
+            if best == na {
+                while score[next] == DONE32 {
+                    next += 1;
+                }
+                best = next;
+            }
+            score[best] = DONE32;
+            act_order.push(best as u32);
+            cur = best;
+        }
+        act_order
+    }
+
+    /// Checks that the selection orders `pages`, each a list of (feature, weight), as the oracle.
+    fn check_linkgraph_order(
+        pages: &[Vec<(u32, u32)>],
+        links: &[(u32, u32)],
+        nf: usize,
+        label: &str,
+    ) {
+        let (mut pf, mut pw) = (Vec::new(), Vec::new());
+        let (mut poff, mut norm) = (vec![0usize], Vec::new());
+        let mut lists: Vec<Vec<u32>> = vec![Vec::new(); nf];
+        for (p, feats) in pages.iter().enumerate() {
+            let mut s = 0u64;
+            for &(f, w) in feats {
+                pf.push(f);
+                pw.push(w);
+                lists[f as usize].push(((p as u32) << 12) | w);
+                s += u64::from(w) * u64::from(w);
+            }
+            assert!(s <= 400_000_000, "{label}: not a case of the u32 path");
+            poff.push(pf.len());
+            norm.push(isqrt64_ceil(s));
+        }
+        let mut adj: Vec<Vec<u32>> = vec![Vec::new(); pages.len()];
+        for &(a, b) in links {
+            adj[a as usize].push(b);
+            adj[b as usize].push(a);
+        }
+        for a in &mut adj {
+            a.sort_unstable();
+            a.dedup();
+        }
+        let mut inv_off = vec![0usize];
+        for l in &lists {
+            inv_off.push(inv_off[inv_off.len() - 1] + l.len());
+        }
+        let mut inv_data = lists.concat();
+        let csr = LinkCsr { pf: &pf, pw: &pw, poff: &poff, norm: &norm, adj: &adj };
+        let expected = select_order_linkgraph_oracle(&csr, &inv_off, inv_data.clone());
+        let mut inv_range: Vec<[u32; 2]> =
+            inv_off.windows(2).map(|o| [o[0] as u32, o[1] as u32]).collect();
+        let got = select_order_linkgraph(&csr, &mut inv_range, &mut inv_data);
+        assert_eq!(got, expected, "{label}");
+    }
+
+    #[test]
+    fn linkgraph_selection_gives_the_order_of_three_passes() {
+        let none = LinkCsr { pf: &[], pw: &[], poff: &[0], norm: &[], adj: &[] };
+        assert!(select_order_linkgraph(&none, &mut [], &mut []).is_empty());
+
+        // Sizes around the 8 steps after which a page leaves the window.
+        for na in [1usize, 2, 3, 7, 8, 9, 10, 11, 16, 17, 18, 25] {
+            let chain: Vec<(u32, u32)> = (1..na as u32).map(|p| (p - 1, p)).collect();
+            let same = vec![vec![(0, 120), (1, 80), (2, 40)]; na];
+            check_linkgraph_order(&same, &[], 3, "identical pages");
+            let apart: Vec<Vec<(u32, u32)>> = (0..na as u32).map(|p| vec![(p, 50)]).collect();
+            check_linkgraph_order(&apart, &[], na, "nothing shared");
+            check_linkgraph_order(&apart, &chain, na, "links only");
+            check_linkgraph_order(&vec![Vec::new(); na], &chain, 1, "empty pages");
+            // 23 * 4095^2 = 385.7 million: the sums of the window come close to their limit.
+            let full: Vec<(u32, u32)> = (0..23).map(|f| (f, 4095)).collect();
+            check_linkgraph_order(&vec![full; na], &chain, 23, "largest sums");
+        }
+
+        let mut rng = 0x517C_C1B7_2722_0A95u64;
+        let mut below = |n: u64| {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            (rng >> 11) % n
+        };
+        for trial in 0..400 {
+            let (na, nf) = (2 + below(59), 1 + below(60));
+            let density = [5, 15, 40, 80][below(4) as usize];
+            // Weights of 1 and 2 make ties.
+            let top = [1, 2, 5, 400, 4095][below(5) as usize];
+            let mut pages = vec![Vec::new(); na as usize];
+            for page in &mut pages {
+                let mut s = 0u64;
+                for f in 0..nf as u32 {
+                    let w = 1 + below(top);
+                    if below(100) < density && s + w * w <= 400_000_000 {
+                        s += w * w;
+                        page.push((f, w as u32));
+                    }
+                }
+            }
+            let mut links = Vec::new();
+            for _ in 0..below(2 * na) {
+                let (a, b) = (below(na) as u32, below(na) as u32);
+                if a != b {
+                    links.push((a, b));
+                }
+            }
+            check_linkgraph_order(&pages, &links, nf as usize, &format!("trial {trial}"));
+        }
+    }
+
+    #[test]
+    fn keep_heaviest_keeps_what_a_full_sort_kept() {
+        let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+        for len in [0, 1, MAXFEAT - 1, MAXFEAT, MAXFEAT + 1, 2 * MAXFEAT, 3 * MAXFEAT] {
+            // With few weights the cut falls among equal ones, with one all are equal.
+            for weights in [1, 2, 5, 4096] {
+                let mut cand = Vec::new();
+                for id in 0..len as u32 {
+                    rng ^= rng << 13;
+                    rng ^= rng >> 7;
+                    rng ^= rng << 17;
+                    cand.push(((rng >> 40) as u32 % weights, 3 * id));
+                }
+                let mut sorted = cand.clone();
+                sorted.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+                sorted.truncate(MAXFEAT);
+                sorted.sort_unstable_by_key(|&(_, id)| id);
+                keep_heaviest(&mut cand);
+                assert!(cand == sorted, "{len} features, {weights} weights");
+            }
+        }
+        // Half of them heavy: the cut falls just between two weights.
+        let mut cand: Vec<(u32, u32)> = (0..2 * MAXFEAT as u32).map(|id| (id % 2, id)).collect();
+        keep_heaviest(&mut cand);
+        assert!(cand.len() == MAXFEAT && cand.iter().all(|&(w, id)| w == 1 && id % 2 == 1));
+    }
+
+    #[test]
+    fn one_thread_orders_a_linked_dump_like_the_parallel_path() {
+        let mut rng = 0x2545_F491_4F6C_DD1Du64;
+        let mut below = |n: u64| {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            (rng >> 11) % n
+        };
+        // 1,300 articles, enough for the parallel selection (1,024), and 100 redirects. Some links
+        // lead to articles, some to redirects and some to pages that do not exist.
+        let (mut dump, mut start) = (Vec::new(), Vec::new());
+        for p in 0..1400 {
+            start.push(dump.len());
+            let mut body = String::new();
+            if p % 14 == 13 {
+                body = format!("#REDIRECT [[Topic {}]]", below(1500));
+            } else {
+                for _ in 0..30 {
+                    for _ in 0..6 {
+                        body.push(char::from(b'a' + below(4) as u8));
+                    }
+                    body.push_str(&format!(" [[Topic {}]] ", below(1500)));
+                }
+            }
+            let page = format!(
+                "  <page>\n    <title>Topic {p}</title>\n    <text>{body}</text>\n  </page>\n"
+            );
+            dump.extend_from_slice(page.as_bytes());
+        }
+        let end = dump.len();
+        let mut one = choose_order_linkgraph(&dump, &start, end, 1);
+        for threads in [2, 4, 8] {
+            let many = choose_order_linkgraph(&dump, &start, end, threads);
+            assert!(many == one, "{threads} threads");
+        }
+        one.sort_unstable();
+        assert!(one.into_iter().eq(0..start.len() as u32), "every page once");
     }
 }

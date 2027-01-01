@@ -115,10 +115,17 @@ impl WrtProfile {
 
     /// Restores the original bytes. Fails with a corrupt-stream error on malformed data.
     pub fn decode(self, data: &[u8]) -> Result<Vec<u8>> {
+        self.decode_bounded(data, usize::MAX)
+    }
+
+    /// [`WrtProfile::decode`] for at most `max_out` bytes: a stream that gives more is refused.
+    pub fn decode_bounded(self, data: &[u8], max_out: usize) -> Result<Vec<u8>> {
         let mut out = Vec::new();
         let ok = match self {
-            WrtProfile::CmAlpha => c_wrt::wrt_decode(data, &mut out),
-            WrtProfile::LzRevSuffix | WrtProfile::FastBwt => pred_wrt::decode(data, &mut out),
+            WrtProfile::CmAlpha => c_wrt::wrt_decode_bounded(data, &mut out, max_out),
+            WrtProfile::LzRevSuffix | WrtProfile::FastBwt => {
+                pred_wrt::decode_bounded(data, &mut out, max_out)
+            }
         };
         if ok {
             Ok(out)
@@ -131,6 +138,11 @@ impl WrtProfile {
     /// output exists.
     pub fn decode_owned(self, data: Vec<u8>) -> Result<Vec<u8>> {
         self.decode(&data)
+    }
+
+    /// Owned variant of [`WrtProfile::decode_bounded`].
+    pub fn decode_owned_bounded(self, data: Vec<u8>, max_out: usize) -> Result<Vec<u8>> {
+        self.decode_bounded(&data, max_out)
     }
 
     /// True when `input` survives an encode/decode round trip with this profile.

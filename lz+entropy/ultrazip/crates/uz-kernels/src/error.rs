@@ -2,8 +2,10 @@
 
 use std::fmt;
 
+/// `std::result::Result` with this crate's [`Error`].
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// What went wrong, in the four categories a caller treats differently.
 #[derive(Debug)]
 pub enum Error {
     /// Underlying I/O failure.
@@ -14,6 +16,20 @@ pub enum Error {
     CorruptStream(String),
     /// Stream uses a feature, version, or mode this build does not support.
     Unsupported(String),
+}
+
+impl Error {
+    /// A stream that is truncated, malformed or fails a check.
+    #[cold]
+    pub fn corrupt(msg: impl Into<String>) -> Self {
+        Self::CorruptStream(msg.into())
+    }
+
+    /// A parameter or an input the caller has to change.
+    #[cold]
+    pub fn invalid(msg: impl Into<String>) -> Self {
+        Self::InvalidInput(msg.into())
+    }
 }
 
 impl fmt::Display for Error {
@@ -75,5 +91,17 @@ mod tests {
         let io = Error::from(std::io::Error::other("disk"));
         assert!(std::error::Error::source(&io).is_some());
         assert!(io.to_string().contains("disk"));
+    }
+
+    #[test]
+    fn constructors_take_borrowed_and_owned_text() {
+        let corrupt = [Error::corrupt("block 3"), Error::corrupt(format!("block {}", 3))];
+        for e in corrupt {
+            assert!(matches!(e, Error::CorruptStream(m) if m == "block 3"));
+        }
+        let invalid = [Error::invalid("level 12"), Error::invalid(format!("level {}", 12))];
+        for e in invalid {
+            assert!(matches!(e, Error::InvalidInput(m) if m == "level 12"));
+        }
     }
 }

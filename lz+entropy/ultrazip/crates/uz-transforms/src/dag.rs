@@ -14,6 +14,7 @@
 //! Without the `encode` feature only [`undo_owned`] and the ids are compiled.
 
 use crate::bcj::{self, BcjKind};
+use crate::repr::bounded::stage_limit;
 use crate::repr::{self, rambot, wiki_pack};
 #[cfg(feature = "encode")]
 use crate::repr::{biject_v2, reorder, wiki_meta};
@@ -65,21 +66,25 @@ pub struct Prepared {
     pub carry: Vec<u8>,
 }
 
-/// Legacy codec id and level that a tier's representation search should assume.
+/// Legacy codec id and default level that a tier's representation search should assume.
 #[cfg(feature = "encode")]
 fn codec_for(tier: Tier) -> (u8, i32) {
     match tier {
-        Tier::Turbo => (repr::CODEC_LZ, 5),
+        Tier::Turbo => (repr::CODEC_LZ, 6),
         Tier::Balanced => (repr::CODEC_BWT, 5),
         Tier::High => (repr::CODEC_FCM, 6),
         Tier::UltraCm | Tier::Extreme | Tier::Hutter1T => (repr::CODEC_CM, 9),
     }
 }
 
+/// Codec id and level of the representation search for a requested `level`. Turbo searches at
+/// the level itself, whose fast end runs a reduced search ([`repr::fast_lz`]); the other tiers
+/// search at their default level or above.
 #[cfg(feature = "encode")]
 fn effective_codec_level(tier: Tier, level: Option<i32>) -> (u8, i32) {
     let (codec, default_level) = codec_for(tier);
     let eff_level = match level {
+        Some(lvl) if tier == Tier::Turbo => lvl.clamp(1, 9),
         Some(lvl) => default_level.max(lvl.clamp(1, 9)),
         None => default_level,
     };
@@ -103,8 +108,8 @@ pub fn apply_owned_mt(input: Vec<u8>, tier: Tier, kind: StreamKind, threads: usi
     apply_owned_cm_with_meta(input, tier, kind, threads, false)
 }
 
-/// Same as [`apply_owned_mt`], forwarding the actual compression `level` (`1..=9`, clamped to at
-/// least the tier's baseline search level) into representation selection.
+/// Same as [`apply_owned_mt`], forwarding the actual compression `level` (`1..=9`) into
+/// representation selection. Tiers other than Turbo search at their baseline level at least.
 #[cfg(feature = "encode")]
 pub fn apply_owned_mt_level(
     input: Vec<u8>,
@@ -116,7 +121,7 @@ pub fn apply_owned_mt_level(
     apply_owned_inner(input, tier, kind, threads, Some(level), false)
 }
 
-#[cfg(any(test, feature = "debug-trace"))]
+#[cfg(all(feature = "encode", any(test, feature = "debug-trace")))]
 fn uz_trace_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("UZ_TRACE").is_some_and(|v| v == "1"))
@@ -133,6 +138,25 @@ pub fn apply_owned_cm_with_meta(
     allow_wiki_meta: bool,
 ) -> (Vec<u8>, StreamDescriptor) {
     apply_owned_inner(input, tier, kind, threads, None, allow_wiki_meta)
+}
+
+/// True when `(data, desc)` is a non-BCJ `biject_v2` record/image/signal transform stream
+/// whose plain (`REPR_NONE`) counterpart may compress smaller.
+#[cfg(feature = "encode")]
+pub fn is_biject_record_or_image(data: &[u8], desc: &StreamDescriptor) -> bool {
+    desc.repr_id == repr::REPR_BIJECT
+        && biject_v2::stream_mode(data).is_some_and(biject_v2::Mode::is_record_or_image)
+}
+
+/// Builds the plain (`REPR_NONE`) [`StreamDescriptor`] for `plain` bytes, populating
+/// structural metadata/events when `is_cm` is true (matching [`apply_owned`]).
+#[cfg(feature = "encode")]
+pub fn plain_descriptor(plain: &[u8], kind: StreamKind, is_cm: bool) -> StreamDescriptor {
+    let mut desc = StreamDescriptor::generic(kind);
+    if is_cm {
+        fill_events(&mut desc, plain);
+    }
+    desc
 }
 
 /// True for stream transforms whose last layer is `pred_wrt` (a `PW` stream), the ones a shared
@@ -158,6 +182,8 @@ pub struct PwPending {
     desc: StreamDescriptor,
     /// The `WrtProfile` path (Balanced `FastBwt`) also sets `desc.wrt_applied`.
     marks_wrt: bool,
+    /// The segment goes to `cm`, the only codec that reads structural events.
+    is_cm: bool,
 }
 
 #[cfg(feature = "encode")]
@@ -188,6 +214,7 @@ impl PwPending {
             stage,
             mut desc,
             marks_wrt,
+            is_cm,
         } = self;
         let pw_id = stage.pw_repr_id();
         let (id, data) = stage.finish_local();
@@ -195,8 +222,21 @@ impl PwPending {
         if marks_wrt && id == pw_id {
             desc.wrt_applied = true;
         }
-        fill_events(&mut desc, &data);
+        if is_cm {
+            fill_events(&mut desc, &data);
+        }
         (data, desc)
+    }
+
+    /// The dictionary [`repr::pred_wrt::SharedPwDict::build`] chooses under `cfg` for the
+    /// inputs ([`Self::pre`]) of `segments` one after the other. It comes from the words the
+    /// segments kept of their local encode, or from the joined inputs when that is not enough.
+    pub fn build_shared_dict(
+        segments: &[&Self],
+        cfg: &repr::pred_wrt::Config,
+    ) -> Option<repr::pred_wrt::SharedPwDict> {
+        let stages: Vec<&repr::PwStage> = segments.iter().map(|p| &p.stage).collect();
+        repr::PwStage::build_shared_dict(&stages, cfg)
     }
 
     /// The segment coded against `dict` (a `PS` stream under the usual `pred_wrt` id), when
@@ -211,7 +251,9 @@ impl PwPending {
         if self.marks_wrt {
             desc.wrt_applied = true;
         }
-        fill_events(&mut desc, &data);
+        if self.is_cm {
+            fill_events(&mut desc, &data);
+        }
         Some((data, desc))
     }
 
@@ -262,29 +304,35 @@ fn stage_owned_inner(
     keep_tape: bool,
 ) -> (Staged, usize) {
     let mut desc = StreamDescriptor::generic(kind);
-    let (mut data, is_cm) = if kind == StreamKind::ExecCode {
-        if let Some(k) = bcj::auto_encode_inplace(&mut input) {
+    let (codec, eff_level) = effective_codec_level(tier, level);
+    let fast = repr::fast_lz(codec, eff_level);
+    let is_cm = codec == repr::CODEC_CM;
+    let mut data = if kind == StreamKind::ExecCode {
+        // Both filters pay from L1 where they win branch repeats. The fast levels score a sample.
+        let best = if fast { bcj::sample(&input).best() } else { bcj::detect(&input) };
+        if let Some(k) = best {
+            bcj::encode_inplace(k, &mut input);
             desc.repr_id = BCJ_ID_BASE + k.id();
         }
-        (input, false)
+        input
     } else {
-        let (codec, eff_level) = effective_codec_level(tier, level);
-        if codec == repr::CODEC_CM {
+        if is_cm {
             let (id, out) =
                 repr::auto_repr_encode_owned_cm(input, eff_level, threads.max(1), allow_wiki_meta);
             desc.repr_id = id;
-            (out, true)
+            out
         } else {
             match repr::auto_repr_encode_owned_staged(input, codec, eff_level, threads.max(1), keep_tape) {
                 repr::ReprStage::Done(id, out) => {
                     desc.repr_id = id;
-                    (out, false)
+                    out
                 }
                 repr::ReprStage::Pw(stage) => {
                     let pending = PwPending {
                         stage,
                         desc,
                         marks_wrt: false,
+                        is_cm,
                     };
                     return (Staged::Pw(pending), 0);
                 }
@@ -310,6 +358,7 @@ fn stage_owned_inner(
                 stage,
                 desc,
                 marks_wrt: true,
+                is_cm,
             };
             return (Staged::Pw(pending), after_repr_bytes);
         }
@@ -322,7 +371,11 @@ fn stage_owned_inner(
             Err(original) => original,
         };
     }
-    fill_events(&mut desc, &data);
+    // Only `cm` reads events. The archives of the other tiers would store them for nothing, one per
+    // page title or tar entry.
+    if is_cm {
+        fill_events(&mut desc, &data);
+    }
     (Staged::Done(data, desc), after_repr_bytes)
 }
 
@@ -436,10 +489,10 @@ fn apply_wiki_cm_wrt_for(data: Vec<u8>, desc: &mut StreamDescriptor, tier: Tier)
                 }
                 Err(wp_rej) => {
                     let mut body = Vec::new();
-                    let _ = wiki_pack::decode(&wp_rej, &mut body);
+                    assert!(wiki_pack::decode(&wp_rej, &mut body), "verified above");
                     drop(wp_rej);
                     if used_rb {
-                        body = rambot::decode(&body).unwrap_or(body);
+                        body = rambot::decode(&body).expect("verified above");
                     }
                     let mut restored = ro_hdr;
                     restored.extend_from_slice(&body);
@@ -449,7 +502,8 @@ fn apply_wiki_cm_wrt_for(data: Vec<u8>, desc: &mut StreamDescriptor, tier: Tier)
             }
         }
         let restored = if used_rb {
-            let rb = rambot::decode(&src_owned).unwrap_or_default();
+            // `rambot::encode` only returns what it could decode.
+            let rb = rambot::decode(&src_owned).expect("verified above");
             drop(src_owned);
             let mut r = ro_hdr;
             r.extend_from_slice(&rb);
@@ -462,34 +516,58 @@ fn apply_wiki_cm_wrt_for(data: Vec<u8>, desc: &mut StreamDescriptor, tier: Tier)
     apply_wiki_cm_wrt(data, desc)
 }
 
-/// Decodes a transformed segment back into original bytes.
-pub fn undo_owned(mut data: Vec<u8>, desc: &StreamDescriptor) -> Result<Vec<u8>> {
+/// Decodes a transformed segment back into original bytes, with no limit on their number. For a
+/// segment of an archive from elsewhere, use [`undo_owned_bounded`].
+pub fn undo_owned(data: Vec<u8>, desc: &StreamDescriptor) -> Result<Vec<u8>> {
+    undo_owned_bounded(data, desc, usize::MAX)
+}
+
+/// Refuses a segment stored with its own length when it is longer than `max_out`.
+fn checked_len(data: Vec<u8>, max_out: usize) -> Result<Vec<u8>> {
+    if data.len() > max_out {
+        return Err(Error::CorruptStream("segment longer than announced".into()));
+    }
+    Ok(data)
+}
+
+/// The branch filter that is all the transform `desc` tells of. [`bcj::decode_inplace`] undoes it
+/// where the bytes lie.
+pub fn branch_filter(desc: &StreamDescriptor) -> Option<BcjKind> {
+    desc.repr_id.checked_sub(BCJ_ID_BASE).and_then(BcjKind::from_id)
+}
+
+/// Decodes a transformed segment back into original bytes, at most `max_out` of them: the size
+/// the container announces for the segment. A stream that asks for more is refused before its
+/// output is built. The stages in between are held to [`stage_limit`].
+pub fn undo_owned_bounded(mut data: Vec<u8>, desc: &StreamDescriptor, max_out: usize) -> Result<Vec<u8>> {
+    let mid_max = stage_limit(max_out);
     match desc.repr_id {
-        repr::REPR_NONE => Ok(data),
+        repr::REPR_NONE => checked_len(data, max_out),
         id @ (REPR_BCJ_X86 | REPR_BCJ_ARM64) => {
-            let kind = BcjKind::from_id(id - BCJ_ID_BASE)
+            let kind = branch_filter(desc)
                 .ok_or_else(|| Error::CorruptStream(format!("unknown BCJ id {id}")))?;
+            data = checked_len(data, max_out)?;
             bcj::decode_inplace(kind, &mut data);
             Ok(data)
         }
         id @ REPR_WRT_CM_ALPHA..=REPR_WRT_FAST_BWT => WrtProfile::from_id(id - WRT_ID_BASE)
             .ok_or_else(|| Error::CorruptStream(format!("unknown WRT id {id}")))?
-            .decode_owned(data),
+            .decode_owned_bounded(data, max_out),
         REPR_REORDER_WRT_CM => {
-            let reordered = WrtProfile::CmAlpha.decode_owned(data)?;
-            repr::auto_repr_decode_owned(repr::REPR_REORDER, reordered)
+            let reordered = WrtProfile::CmAlpha.decode_owned_bounded(data, mid_max)?;
+            repr::auto_repr_decode_bounded(repr::REPR_REORDER, reordered, max_out)
         }
         REPR_WIKI_META_WRT_CM => {
-            let m3 = WrtProfile::CmAlpha.decode_owned(data)?;
-            repr::auto_repr_decode_owned(repr::REPR_WIKI_META, m3)
+            let m3 = WrtProfile::CmAlpha.decode_owned_bounded(data, mid_max)?;
+            repr::auto_repr_decode_bounded(repr::REPR_WIKI_META, m3, max_out)
         }
         id @ (REPR_REORDER_RB_WRT_CM | REPR_WIKI_META_RB_WRT_CM) => {
-            let rb = WrtProfile::CmAlpha.decode_owned(data)?;
-            let inner = rambot::decode(&rb)
+            let rb = WrtProfile::CmAlpha.decode_owned_bounded(data, mid_max)?;
+            let inner = rambot::decode_bounded(&rb, mid_max)
                 .ok_or_else(|| Error::CorruptStream("malformed rambot stream".into()))?;
             drop(rb);
             let base = if id == REPR_REORDER_RB_WRT_CM { repr::REPR_REORDER } else { repr::REPR_WIKI_META };
-            repr::auto_repr_decode_owned(base, inner)
+            repr::auto_repr_decode_bounded(base, inner, max_out)
         }
         id @ (REPR_REORDER_WP_WRT_CM | REPR_REORDER_RB_WP_WRT_CM) => {
             if data.len() < 4 {
@@ -502,25 +580,25 @@ pub fn undo_owned(mut data: Vec<u8>, desc: &StreamDescriptor) -> Result<Vec<u8>>
             let body_end = data.len() - 4 - hdr_len;
             let mut ro_full = data[body_end..data.len() - 4].to_vec();
             data.truncate(body_end);
-            let wp = WrtProfile::CmAlpha.decode_owned(data)?;
+            let wp = WrtProfile::CmAlpha.decode_owned_bounded(data, mid_max)?;
             let mut body = Vec::new();
-            if !wiki_pack::decode(&wp, &mut body) {
+            if !wiki_pack::decode_bounded(&wp, &mut body, mid_max) {
                 return Err(Error::CorruptStream("malformed wiki_pack stream".into()));
             }
             drop(wp);
             if id == REPR_REORDER_RB_WP_WRT_CM {
-                let rb = rambot::decode(&body)
+                let rb = rambot::decode_bounded(&body, mid_max)
                     .ok_or_else(|| Error::CorruptStream("malformed rambot stream".into()))?;
                 drop(body);
                 ro_full.extend_from_slice(&rb);
             } else {
                 ro_full.extend_from_slice(&body);
             }
-            repr::auto_repr_decode_owned(repr::REPR_REORDER, ro_full)
+            repr::auto_repr_decode_bounded(repr::REPR_REORDER, ro_full, max_out)
         }
-        repr::REPR_PDF => repr::auto_repr_decode_owned(repr::REPR_PDF, data),
-        repr::REPR_MP3 => repr::auto_repr_decode_owned(repr::REPR_MP3, data),
-        id if id <= repr::REPR_WAV => repr::auto_repr_decode_owned(id, data),
+        repr::REPR_PDF => repr::auto_repr_decode_bounded(repr::REPR_PDF, data, max_out),
+        repr::REPR_MP3 => repr::auto_repr_decode_bounded(repr::REPR_MP3, data, max_out),
+        id if id <= repr::REPR_WAV => repr::auto_repr_decode_bounded(id, data, max_out),
         id => Err(Error::Unsupported(format!("unknown stream transform id {id}"))),
     }
 }
@@ -534,8 +612,26 @@ pub fn undo_owned_shared(
     desc: &StreamDescriptor,
     dict: Option<&repr::pred_wrt::SharedPwDict>,
 ) -> Result<Vec<u8>> {
+    undo_owned_shared_bounded(data, desc, dict, usize::MAX)
+}
+
+/// Most bytes the `pred_wrt` layer of transform `id` may give for a segment of `max_out` bytes.
+fn pw_limit(id: u8, max_out: usize) -> usize {
+    match id {
+        repr::REPR_RO_PRED_WRT | repr::REPR_WIKI_META_PW => stage_limit(max_out),
+        _ => max_out,
+    }
+}
+
+/// [`undo_owned_shared`] for at most `max_out` bytes, as [`undo_owned_bounded`].
+pub fn undo_owned_shared_bounded(
+    data: Vec<u8>,
+    desc: &StreamDescriptor,
+    dict: Option<&repr::pred_wrt::SharedPwDict>,
+    max_out: usize,
+) -> Result<Vec<u8>> {
     let Some(dict) = dict else {
-        return undo_owned(data, desc);
+        return undo_owned_bounded(data, desc, max_out);
     };
     let id = desc.repr_id;
     if !is_pw_repr(id) {
@@ -544,14 +640,63 @@ pub fn undo_owned_shared(
         )));
     }
     let mut mid = Vec::new();
-    if !repr::pred_wrt::decode_with_shared_dict(&data, &mut mid, dict) {
+    if !repr::pred_wrt::decode_with_shared_dict_bounded(&data, &mut mid, dict, pw_limit(id, max_out)) {
         return Err(Error::CorruptStream("pred_wrt shared-dictionary decode failed".into()));
     }
     drop(data);
     match id {
-        repr::REPR_RO_PRED_WRT => repr::auto_repr_decode_owned(repr::REPR_REORDER, mid),
-        repr::REPR_WIKI_META_PW => repr::auto_repr_decode_owned(repr::REPR_WIKI_META, mid),
+        repr::REPR_RO_PRED_WRT => repr::auto_repr_decode_bounded(repr::REPR_REORDER, mid, max_out),
+        repr::REPR_WIKI_META_PW => repr::auto_repr_decode_bounded(repr::REPR_WIKI_META, mid, max_out),
         _ => Ok(mid),
+    }
+}
+
+/// [`undo_owned_shared`] reusing `out_buf` and returning `(decoded, spare_buf)` so callers
+/// can recycle both segment buffers across segments without page-faulting fresh allocations.
+pub fn undo_owned_shared_into(
+    data: Vec<u8>,
+    desc: &StreamDescriptor,
+    dict: Option<&repr::pred_wrt::SharedPwDict>,
+    out_buf: Vec<u8>,
+) -> Result<(Vec<u8>, Vec<u8>)> {
+    undo_owned_shared_into_bounded(data, desc, dict, out_buf, usize::MAX)
+}
+
+/// [`undo_owned_shared_into`] for at most `max_out` bytes, as [`undo_owned_bounded`].
+pub fn undo_owned_shared_into_bounded(
+    data: Vec<u8>,
+    desc: &StreamDescriptor,
+    dict: Option<&repr::pred_wrt::SharedPwDict>,
+    mut out_buf: Vec<u8>,
+    max_out: usize,
+) -> Result<(Vec<u8>, Vec<u8>)> {
+    if let Some(dict) = dict {
+        let id = desc.repr_id;
+        if !is_pw_repr(id) {
+            return Err(Error::CorruptStream(format!(
+                "shared word dictionary flagged on stream transform {id}, which has no pred_wrt layer"
+            )));
+        }
+        out_buf.clear();
+        if !repr::pred_wrt::decode_with_shared_dict_bounded(&data, &mut out_buf, dict, pw_limit(id, max_out)) {
+            return Err(Error::CorruptStream("pred_wrt shared-dictionary decode failed".into()));
+        }
+        let decoded = match id {
+            repr::REPR_RO_PRED_WRT => repr::auto_repr_decode_bounded(repr::REPR_REORDER, out_buf, max_out)?,
+            repr::REPR_WIKI_META_PW => repr::auto_repr_decode_bounded(repr::REPR_WIKI_META, out_buf, max_out)?,
+            _ => out_buf,
+        };
+        return Ok((decoded, data));
+    }
+    match desc.repr_id {
+        repr::REPR_PRED_WRT => {
+            out_buf.clear();
+            if !repr::pred_wrt::decode_bounded(&data, &mut out_buf, max_out) {
+                return Err(Error::CorruptStream("pred_wrt decode failed".into()));
+            }
+            Ok((out_buf, data))
+        }
+        _ => Ok((undo_owned_bounded(data, desc, max_out)?, out_buf)),
     }
 }
 
@@ -867,7 +1012,7 @@ mod undo_tests {
 #[cfg(all(test, feature = "encode"))]
 mod tests {
     use super::*;
-    use crate::bcj::test_data::{fake_arm64, fake_x86};
+    use crate::bcj::test_data::{fake_arm64, fake_x86, unlinked_x86};
     use crate::repr::tar_repr;
     use crate::scanner::scan_segment;
     use crate::scanner::test_data::{binary_records, csv, random_bytes, tar_bytes, xml_pages};
@@ -932,6 +1077,38 @@ mod tests {
     }
 
     #[test]
+    fn only_the_cm_tiers_get_structural_events() {
+        let mut inputs = samples();
+        // Long enough for the wiki transforms.
+        inputs.push(("wiki", xml_pages(3600)));
+        for (name, input) in inputs {
+            let kind = scan_segment(&input).kind;
+            for (tier, levels) in [(Tier::Turbo, [4, 9]), (Tier::Balanced, [5, 9]), (Tier::High, [6, 9])] {
+                for level in levels {
+                    let (data, desc) = apply_owned_mt_level(input.clone(), tier, kind, 1, level);
+                    let case = format!("{name} {tier:?} L{level} transform {}", desc.repr_id);
+                    let plain = StreamDescriptor {
+                        repr_id: desc.repr_id,
+                        wrt_applied: desc.wrt_applied,
+                        ..StreamDescriptor::generic(kind)
+                    };
+                    assert_eq!(desc, plain, "{case}");
+                    let (staged, staged_desc) = match apply_owned_staged(input.clone(), tier, kind, 1, level) {
+                        Staged::Done(data, desc) => (data, desc),
+                        Staged::Pw(pending) => pending.finish_local(),
+                    };
+                    assert!(staged == data && staged_desc == desc, "{case}, staged");
+                }
+            }
+        }
+        // `cm` gets them for every kind of data.
+        for (kind, pages) in [(StreamKind::Markup, 3600), (StreamKind::ExecCode, 60)] {
+            let (_, desc) = apply_owned(xml_pages(pages), Tier::UltraCm, kind);
+            assert_eq!(desc.events.len(), pages, "{kind:?}");
+        }
+    }
+
+    #[test]
     fn untouched_buffers_keep_their_allocation() {
         let raw = random_bytes(20_000, 9);
         let ptr = raw.as_ptr();
@@ -951,6 +1128,26 @@ mod tests {
         let (data, desc) = apply_owned(zeros, Tier::Turbo, StreamKind::Generic);
         if desc.repr_id == repr::REPR_NONE {
             assert_eq!(data.as_ptr(), ptr, "nothing applied means no copy");
+        }
+    }
+
+    #[test]
+    fn relocatable_code_and_late_code_get_the_right_filter() {
+        let object = unlinked_x86(300_000);
+        assert_eq!(scan_segment(&object).kind, StreamKind::ExecCode);
+        let mut late = b"\x7fELF".to_vec();
+        late.resize(700_000, 0);
+        late.extend(fake_x86(300_000));
+        assert_eq!(scan_segment(&late).kind, StreamKind::ExecCode);
+        for tier in [Tier::Turbo, Tier::Balanced, Tier::High] {
+            for level in [1, 3, 6] {
+                let (data, desc) = apply_owned_mt_level(object.clone(), tier, StreamKind::ExecCode, 1, level);
+                assert_eq!(desc.repr_id, repr::REPR_NONE, "{tier:?} L{level}");
+                assert!(data == object, "{tier:?} L{level}");
+                let (data, desc) = apply_owned_mt_level(late.clone(), tier, StreamKind::ExecCode, 1, level);
+                assert_eq!(desc.repr_id, REPR_BCJ_X86, "{tier:?} L{level}");
+                assert!(undo_owned(data, &desc).unwrap() == late, "{tier:?} L{level}");
+            }
         }
     }
 
@@ -1149,6 +1346,31 @@ is {d:.1}/km&amp;sup2; ({:.1}/mi&amp;sup2;).  There are {} housing units at an a
     }
 
     #[test]
+    fn biject_record_or_image_and_plain_descriptor_helpers() {
+        let mut desc = StreamDescriptor::generic(StreamKind::Generic);
+        desc.repr_id = repr::REPR_BIJECT;
+        assert!(is_biject_record_or_image(b"BJ\x04payload", &desc));
+        assert!(is_biject_record_or_image(b"BJ\x05payload", &desc));
+        assert!(!is_biject_record_or_image(b"BJ\x00payload", &desc));
+        assert!(!is_biject_record_or_image(b"BJ\x08payload", &desc));
+        assert!(!is_biject_record_or_image(b"BJ\x09payload", &desc));
+        desc.repr_id = repr::REPR_NONE;
+        assert!(!is_biject_record_or_image(b"BJ\x04payload", &desc));
+        desc.repr_id = REPR_BCJ_X86;
+        assert!(!is_biject_record_or_image(b"BJ\x04payload", &desc));
+
+        let xml = xml_pages(10);
+        let non_cm = plain_descriptor(&xml, StreamKind::Markup, false);
+        assert_eq!(non_cm, StreamDescriptor::generic(StreamKind::Markup));
+        let cm = plain_descriptor(&xml, StreamKind::Markup, true);
+        assert_eq!(cm.repr_id, repr::REPR_NONE);
+        assert!(!cm.wrt_applied && !cm.derived_doc_events);
+        assert_eq!(cm.image_width, None);
+        assert_eq!(cm.image_bpp, None);
+        assert_eq!(cm.events.len(), 10);
+    }
+
+    #[test]
     fn m3_columns_become_col_switches() {
         // A real M3 stream needs a full article set; the layout parser has its own test, so here
         // only check that plain data never yields column events.
@@ -1306,16 +1528,17 @@ is {d:.1}/km&amp;sup2; ({:.1}/mi&amp;sup2;).  There are {} housing units at an a
     }
 
     #[test]
-    fn effective_codec_level_clamps_to_baseline_minimum() {
+    fn effective_codec_level_is_exact_on_turbo_and_clamped_to_a_minimum_elsewhere() {
+        for level in 1..=9 {
+            assert_eq!(effective_codec_level(Tier::Turbo, Some(level)), (repr::CODEC_LZ, level));
+        }
+        for (level, want) in [(Some(-5), 1), (Some(0), 1), (Some(99), 9), (None, 6)] {
+            assert_eq!(effective_codec_level(Tier::Turbo, level), (repr::CODEC_LZ, want));
+        }
+
         for level in [-5, 0, 1, 2, 3, 4, 5] {
-            assert_eq!(effective_codec_level(Tier::Turbo, Some(level)), (repr::CODEC_LZ, 5));
             assert_eq!(effective_codec_level(Tier::Balanced, Some(level)), (repr::CODEC_BWT, 5));
         }
-        assert_eq!(effective_codec_level(Tier::Turbo, Some(6)), (repr::CODEC_LZ, 6));
-        assert_eq!(effective_codec_level(Tier::Turbo, Some(8)), (repr::CODEC_LZ, 8));
-        assert_eq!(effective_codec_level(Tier::Turbo, Some(9)), (repr::CODEC_LZ, 9));
-        assert_eq!(effective_codec_level(Tier::Turbo, Some(99)), (repr::CODEC_LZ, 9));
-
         assert_eq!(effective_codec_level(Tier::Balanced, Some(8)), (repr::CODEC_BWT, 8));
         assert_eq!(effective_codec_level(Tier::Balanced, Some(9)), (repr::CODEC_BWT, 9));
 
@@ -1338,7 +1561,13 @@ is {d:.1}/km&amp;sup2; ({:.1}/mi&amp;sup2;).  There are {} housing units at an a
 
         let (base_turbo, base_turbo_desc) =
             apply_owned_mt(xml.clone(), Tier::Turbo, StreamKind::Markup, 1);
-        for level in [1, 3, 5] {
+        for level in [4, 5] {
+            let (out, desc) =
+                apply_owned_mt_level(xml.clone(), Tier::Turbo, StreamKind::Markup, 1, level);
+            assert_eq!(desc.repr_id, repr::REPR_NONE, "Turbo L{level} skips slow markup transforms");
+            assert_eq!(undo_owned(out, &desc).unwrap(), xml);
+        }
+        for level in [6, 7] {
             let (out, desc) =
                 apply_owned_mt_level(xml.clone(), Tier::Turbo, StreamKind::Markup, 1, level);
             assert_eq!(desc, base_turbo_desc, "Turbo L{level} must match baseline");
@@ -1375,6 +1604,42 @@ is {d:.1}/km&amp;sup2; ({:.1}/mi&amp;sup2;).  There are {} housing units at an a
         ));
         assert!(bal9_desc.wrt_applied);
         assert_eq!(undo_owned(bal9_out, &bal9_desc).unwrap(), xml);
+    }
+
+    /// Turbo L1 to L3 leave everything but executables and numeric data alone; L4 and L5 skip
+    /// `pred_wrt` and `xml_shred` for fast optimal-block decoding, while L6+ runs the full search.
+    #[test]
+    fn turbo_fast_levels_keep_to_cheap_transforms() {
+        for (name, data) in samples() {
+            for kind in [scan_segment(&data).kind, StreamKind::ExecCode] {
+                let run = |level| apply_owned_mt_level(data.clone(), Tier::Turbo, kind, 1, level);
+                for level in 1..=3 {
+                    let (out, desc) = run(level);
+                    if kind == StreamKind::ExecCode && matches!(name, "x86" | "arm64") {
+                        let id = if name == "x86" { REPR_BCJ_X86 } else { REPR_BCJ_ARM64 };
+                        assert_eq!(desc.repr_id, id, "L{level}");
+                        assert_ne!(out, data, "L{level}");
+                    } else {
+                        assert_eq!(desc, StreamDescriptor::generic(kind), "{name} {kind:?} L{level}");
+                        assert!(out == data, "{name} {kind:?} L{level}");
+                    }
+                    assert!(undo_owned(out, &desc).unwrap() == data, "{name} {kind:?} L{level}");
+                }
+                let l4 = run(4);
+                let l5 = run(5);
+                assert!(l4 == l5, "{name} {kind:?} L4 vs L5");
+                assert!(undo_owned(l4.0, &l4.1).unwrap() == data, "{name} {kind:?} L4");
+                assert!(undo_owned(l5.0, &l5.1).unwrap() == data, "{name} {kind:?} L5");
+                let l6 = run(6);
+                assert!(l6 == apply_owned_mt(data.clone(), Tier::Turbo, kind, 1), "{name} {kind:?}");
+            }
+        }
+
+        // Without a `pred_wrt` layer there is nothing to share a dictionary with.
+        for level in 1..=6 {
+            let staged = apply_owned_staged(english(300_000), Tier::Turbo, StreamKind::Text, 1, level);
+            assert_eq!(matches!(staged, Staged::Pw(_)), level == 6, "L{level}");
+        }
     }
 
     fn finish_staged(s: Staged) -> (Vec<u8>, StreamDescriptor) {
@@ -1425,6 +1690,44 @@ is {d:.1}/km&amp;sup2; ({:.1}/mi&amp;sup2;).  There are {} housing units at an a
             // Without the dictionary the stream is rejected, never misdecoded.
             assert!(undo_owned(shared.clone(), &desc).is_err(), "{name}");
             assert!(undo_owned_shared(shared, &desc, None).is_err(), "{name}");
+        }
+    }
+
+    #[test]
+    fn shared_dictionary_of_segments_is_the_one_of_their_joined_inputs() {
+        // Cut inside words, with and without a dictionary to find.
+        let prose = english(900_000);
+        let cuts: [&[usize]; 3] = [&[300_001], &[200_003, 500_002, 700_001], &[450_000, 450_001 + 9000]];
+        for (tier, level) in [(Tier::Turbo, 6), (Tier::Balanced, 1), (Tier::Balanced, 9)] {
+            for cuts in cuts {
+                let mut from = 0;
+                let mut segments = Vec::new();
+                for &to in cuts.iter().chain([&prose.len()]) {
+                    let part = prose[from..to].to_vec();
+                    from = to;
+                    match apply_owned_staged(part, tier, StreamKind::Text, 1, level) {
+                        Staged::Pw(p) => segments.push(p),
+                        Staged::Done(..) => panic!("{tier:?} L{level} {cuts:?}: no pred_wrt layer"),
+                    }
+                }
+                let all: Vec<&PwPending> = segments.iter().collect();
+                let cfg = all[0].config();
+                let joined: Vec<u8> = all.iter().flat_map(|p| p.pre()).copied().collect();
+                let want = repr::pred_wrt::SharedPwDict::build(&joined, cfg).expect("dictionary");
+                let name = format!("{tier:?} L{level} {cuts:?}");
+                // The tapes are still there for the second build and for the candidates.
+                for _ in 0..2 {
+                    let got = PwPending::build_shared_dict(&all, cfg).expect("dictionary");
+                    assert!(got.as_bytes() == want.as_bytes(), "{name}");
+                }
+                for p in &all {
+                    let first = p.shared_candidate(&want);
+                    // The first candidate consumes the tape; without it, the same bytes.
+                    assert!(first == p.shared_candidate(&want), "{name}");
+                }
+                let got = PwPending::build_shared_dict(&all, cfg).expect("dictionary");
+                assert!(got.as_bytes() == want.as_bytes(), "{name}: without tapes");
+            }
         }
     }
 

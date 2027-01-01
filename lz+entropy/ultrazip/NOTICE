@@ -1,19 +1,73 @@
 UltraZip v2 (uz-v2)
-Copyright (c) 2026 the uz-v2 authors
+Copyright (c) 2026 Caerus IT (Mistayan)
 
 Licensed under the Apache License, Version 2.0 (see LICENSE).
 
 The Rust workspace is the successor of the authors' own C++ project `ultra-zip`: several modules are
 ports of its sources, as their file headers say.
 
-Third-party code used by this workspace:
+Third-party code, constants, and interoperability ABIs used by this workspace:
 
   libsais-rs (optional, feature `cb` of `uz-models`), a Rust port of libsais by Ilya Grebnov:
     Copyright (c) 2021-2026 Ilya Grebnov
     https://github.com/IlyaGrebnov/libsais
     Licensed under the Apache License, Version 2.0 with LLVM Exceptions
     (SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception).
-    Its LICENSE and NOTICE travel with that crate; it is a sibling checkout at `../libs/libsais-rs`.
+    Its LICENSE and NOTICE travel with that crate (https://gitlab.com/ultrazip/libsais-rs).
 
-Names of other compressors (cmix, paq8, lpaq and so on) appear in the documentation as points of
-comparison.
+  libbsc-rs (workspace dev-dependency of `uz-models`, benchmark oracle only), a Rust port of libbsc:
+    Copyright (c) 2009-2026 Ilya Grebnov <ilya.grebnov@gmail.com>
+    https://github.com/IlyaGrebnov/libbsc
+    Licensed under the Apache License, Version 2.0.
+    Its LICENSE and NOTICE travel with that crate (https://gitlab.com/ultrazip/libbsc-rs).
+
+  Monkey's Audio NNFilter (`CNNFilter` / `NNFilter.cpp`) adaptation in
+  `crates/uz-transforms/src/repr/wav_repr.rs` (Format 2 `v2::Nn` and leaky 31/32 stage-0 predictor):
+    Copyright 2000-2027 by Matthew T. Ashland. All rights reserved.
+    https://www.monkeysaudio.com/
+    Licensed under the 3-Clause BSD License:
+
+    Redistribution and use in source and binary forms, with or without modification, are permitted
+    provided that the following conditions are met:
+
+    1. Redistributions of source code must retain the above copyright notice, this list of
+       conditions and the following disclaimer.
+    2. Redistributions in binary form must reproduce the above copyright notice, this list of
+       conditions and the following disclaimer in the documentation and/or other materials
+       provided with the distribution.
+    3. Neither the name of the copyright holder nor the names of its contributors may be used to
+       endorse or promote products derived from this software without specific prior written
+       permission.
+
+    THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR
+    IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND
+    FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR
+    CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+    CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+    SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+    THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR
+    OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+    POSSIBILITY OF SUCH DAMAGE.
+
+  zlib `crc32_combine` (`gf2_matrix_times` / `gf2_matrix_square`) in `crates/uz-kernels/src/crc32.rs`:
+    Copyright (C) 1995-2024 Jean-loup Gailly and Mark Adler
+    https://github.com/madler/zlib
+    Licensed under the zlib License (altered Rust port of `crc32_combine`).
+
+  Cephes `expf` / `sse_mathfun.h` minimax constants in `crates/uz-kernels/src/fixed_math.rs`,
+  `crates/uz-kernels/src/simd/math.rs`, and `crates/uz-models/src/cm/uz_{t2,t3}.rs`:
+    Stephen L. Moshier (Cephes Math Library) / Julien Pommier (`sse_mathfun.h`, Zlib License).
+
+  rustc-hash (`FxHasher`) in `crates/uz-transforms/src/repr/mod.rs`:
+    Nicholas Nethercote / Mozilla (MIT OR Apache-2.0).
+
+  Interoperability ABIs (clean-room Rust transcriptions, no upstream implementation code copied):
+    - `integrations/uz-7z-plugin`: 7-Zip / LZMA SDK COM plugin ABI (`CPP/7zip/*.h`, Igor Pavlov;
+      LZMA SDK Public Domain headers / 7-Zip GNU LGPL-2.1+).
+    - `integrations/uz-winfsp`: WinFsp C ABI (`inc/winfsp/fsctl.h`, Bill Zissimopoulos;
+      GNU GPLv3 with FLOSS License Exception permitting Apache-2.0 combination, loaded dynamically
+      via `LoadLibraryW` against a user-installed `winfsp-*.dll`).
+
+Comparative references in documentation and benchmarks are separate from the algorithmic
+inspirations listed above; see `CREDITS.md` for the complete inventory of ports, inspirations,
+research papers, and standards.

@@ -225,7 +225,7 @@ pub fn find_streams(p: &[u8]) -> Vec<Span> {
     let mut spans = Vec::new();
     let mut floor = 0usize; // end of the previous payload
     let mut i = 0usize;
-    while let Some(k) = find_sub(&p[i..], b"stream") {
+    while let Some(k) = find_stream(&p[i..]) {
         let at = i + k;
         i = at + 6;
         if at >= 3 && &p[at - 3..at] == b"end" {
@@ -256,7 +256,7 @@ pub fn find_streams(p: &[u8]) -> Vec<Span> {
         let end = match by_length {
             Some(e) => e,
             None => {
-                let Some(k) = find_sub(&p[s..], b"endstream") else {
+                let Some(k) = find_endstream(&p[s..]) else {
                     break; // unterminated (segment cut): the rest stays syntax
                 };
                 let mut e = s + k;
@@ -460,7 +460,8 @@ const CHUNK_MAX: usize = 1024;
 /// matches a codec does find; single-use Flate and JPEG data stays near 0.
 const DUP_SHARE: usize = 256;
 
-/// SplitMix64 table for the gear rolling hash of [`lane_is_opaque`].
+/// FastCDC / Gear chunking (Xia et al., USENIX ATC 2016) with SplitMix64 table
+/// (Steele, Lea & Flood 2014 / Sebastiano Vigna, CC0) for [`lane_is_opaque`].
 const GEAR: [u64; 256] = {
     let mut t = [0u64; 256];
     let mut s: u64 = 0;
@@ -479,7 +480,7 @@ const GEAR: [u64; 256] = {
 /// True when `lane` looks incompressible to a context-mixing codec: high order-0 entropy and
 /// almost no repeated content. Two linear passes; the chunk set holds about 1/96 of the lane's
 /// length in entries.
-fn lane_is_opaque(lane: &[u8]) -> bool {
+pub(crate) fn lane_is_opaque(lane: &[u8]) -> bool {
     if lane.is_empty() {
         return true;
     }
@@ -535,11 +536,19 @@ pub fn opaque_tail_offset(encoded: &[u8]) -> Option<usize> {
 
 /// Decodes `p` into `out` (cleared first). Returns `false` on malformed input.
 pub fn decode(p: &[u8], out: &mut Vec<u8>) -> bool {
+    decode_bounded(p, out, usize::MAX)
+}
+
+/// [`decode`] for at most `max_out` bytes: a stream that gives more is refused.
+pub fn decode_bounded(p: &[u8], out: &mut Vec<u8>, max_out: usize) -> bool {
     out.clear();
-    out.reserve(p.len());
+    out.reserve(p.len().min(max_out));
     replay(p, |chunk| {
-        out.extend_from_slice(chunk);
-        true
+        let fits = chunk.len() <= max_out - out.len();
+        if fits {
+            out.extend_from_slice(chunk);
+        }
+        fits
     })
 }
 
@@ -551,6 +560,130 @@ pub fn decodes_to(p: &[u8], want: &[u8]) -> bool {
         at += chunk.len();
         ok
     }) && at == want.len()
+}
+
+// The stream keyword scan is encoder-only and sits below the decoder: decode-only binaries keep
+// the line numbers of their panic locations and do not compile the vector code.
+
+/// The keyword that opens a payload; `endstream` ends with it.
+#[cfg(feature = "encode")]
+const KEYWORD: &[u8; 6] = b"stream";
+
+/// First occurrence of `stream` in `hay`. An `s` at `i` with an `m` at `i + 5` prefilters the
+/// positions (32 at once with AVX2, else 8 in a `u64`) and only a hit compares the keyword. A
+/// scan for the first byte alone stops at every `s`, which text is full of.
+#[cfg(feature = "encode")]
+#[inline]
+fn find_stream(hay: &[u8]) -> Option<usize> {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    // SAFETY: only compiled when AVX2 is statically enabled for the whole crate, so the
+    // executing CPU supports it.
+    let from = match unsafe { find_stream_avx2(hay) } {
+        std::ops::ControlFlow::Break(at) => return Some(at),
+        std::ops::ControlFlow::Continue(next) => next,
+    };
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+    let from = 0;
+    find_stream_swar(hay, from)
+}
+
+/// The full 32-position blocks of [`find_stream`]: `Break` at the first keyword, else
+/// `Continue` with the first position not scanned.
+#[cfg(feature = "encode")]
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[target_feature(enable = "avx2")]
+#[inline]
+fn find_stream_avx2(hay: &[u8]) -> std::ops::ControlFlow<usize, usize> {
+    use std::arch::x86_64::{
+        _mm256_and_si256, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8, _mm256_set1_epi8,
+    };
+    use std::ops::ControlFlow;
+    let s = _mm256_set1_epi8(b's' as i8);
+    let m = _mm256_set1_epi8(b'm' as i8);
+    let mut i = 0usize;
+    // 32 positions and the 5 bytes the last of them looks ahead.
+    while let Some(block) = hay.get(i..i + 37) {
+        // SAFETY: `block` is 37 bytes, so both unaligned 32-byte loads, at 0 and at 5, are in
+        // bounds.
+        let (first, sixth) = unsafe {
+            (_mm256_loadu_si256(block.as_ptr().cast()), _mm256_loadu_si256(block.as_ptr().add(5).cast()))
+        };
+        let eq = _mm256_and_si256(_mm256_cmpeq_epi8(first, s), _mm256_cmpeq_epi8(sixth, m));
+        let mut mask = _mm256_movemask_epi8(eq) as u32;
+        while mask != 0 {
+            let k = mask.trailing_zeros() as usize;
+            if block[k..k + 6] == *KEYWORD {
+                return ControlFlow::Break(i + k);
+            }
+            mask &= mask - 1;
+        }
+        i += 32;
+    }
+    ControlFlow::Continue(i)
+}
+
+/// [`find_stream`] from position `from` without vector instructions, also the tail of the AVX2
+/// scan.
+#[cfg(feature = "encode")]
+#[inline]
+fn find_stream_swar(hay: &[u8], from: usize) -> Option<usize> {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    let mut i = from;
+    while let Some(block) = hay.get(i..).and_then(<[u8]>::first_chunk::<13>) {
+        // Written out so that each word compiles to one load.
+        let word = |at: usize| {
+            u64::from_le_bytes([
+                block[at],
+                block[at + 1],
+                block[at + 2],
+                block[at + 3],
+                block[at + 4],
+                block[at + 5],
+                block[at + 6],
+                block[at + 7],
+            ])
+        };
+        // A zero byte of `x` is a position where both bytes match. The zero-byte test may also
+        // flag bytes above a zero one; the keyword compare drops them.
+        let x = (word(0) ^ (LO * u64::from(b's'))) | (word(5) ^ (LO * u64::from(b'm')));
+        let mut mask = x.wrapping_sub(LO) & !x & HI;
+        while mask != 0 {
+            let k = mask.trailing_zeros() as usize >> 3;
+            if block[k..k + 6] == *KEYWORD {
+                return Some(i + k);
+            }
+            mask &= mask - 1;
+        }
+        i += 8;
+    }
+    let k = hay.get(i..)?.windows(KEYWORD.len()).position(|w| w == KEYWORD)?;
+    Some(i + k)
+}
+
+/// First occurrence of `endstream` in `hay`: the first [`find_stream`] hit that follows `end`.
+#[cfg(feature = "encode")]
+fn find_endstream(hay: &[u8]) -> Option<usize> {
+    let mut from = 3;
+    while from < hay.len() {
+        let at = from + find_stream(&hay[from..])?;
+        if &hay[at - 3..at] == b"end" {
+            return Some(at - 3);
+        }
+        from = at + KEYWORD.len();
+    }
+    None
+}
+
+// Decode-only builds drop the unused encoder; the plain scan keeps their code as it was.
+#[cfg(not(feature = "encode"))]
+fn find_stream(hay: &[u8]) -> Option<usize> {
+    find_sub(hay, b"stream")
+}
+
+#[cfg(not(feature = "encode"))]
+fn find_endstream(hay: &[u8]) -> Option<usize> {
+    find_sub(hay, b"endstream")
 }
 
 #[cfg(test)]
@@ -607,6 +740,114 @@ mod tests {
         for s in &spans {
             assert!(endstream_at(&p, s.start + s.len));
         }
+    }
+
+    #[test]
+    fn keyword_hits_that_are_not_streams_are_skipped() {
+        // `s....m` near misses, `endstream` outside a stream, a keyword without `>>` or EOL, then
+        // one real stream whose indirect length is closed by the first `endstream`.
+        let mut p = b"%PDF-1.4\nsystem sXXXXm sstrea endstream\n<< >> streams\nstream\n1 0 obj\n<< /Length 2 0 R >>\nstream\n".to_vec();
+        let s = p.len();
+        p.extend_from_slice(b"stream endstrea endsXXXXm");
+        let e = p.len();
+        p.extend_from_slice(b"\r\nendstream\nendobj\nstrea");
+        assert_eq!(find_streams(&p), [Span { start: s, len: e - s, lane: LANE_TEXT }]);
+    }
+
+    /// Checks the prefilter (dispatched and SWAR-only) and the `endstream` search against a
+    /// plain window scan and `find_sub`.
+    #[cfg(feature = "encode")]
+    fn assert_scan_parity(h: &[u8]) {
+        let want = h.windows(6).position(|w| w == b"stream");
+        assert_eq!(find_sub(h, b"stream"), want, "reference {h:?}");
+        assert_eq!(find_stream(h), want, "find_stream {h:?}");
+        assert_eq!(find_stream_swar(h, 0), want, "find_stream_swar {h:?}");
+        assert_eq!(find_endstream(h), find_sub(h, b"endstream"), "find_endstream {h:?}");
+    }
+
+    #[cfg(feature = "encode")]
+    #[test]
+    fn stream_scan_matches_scalar_at_every_position_length_and_alignment() {
+        // Lengths past two 32-byte blocks plus the 5-byte lookahead; every keyword position,
+        // the truncated ones at the end of the buffer included.
+        let needles: [&[u8]; 6] =
+            [b"stream", b"endstream", b"sXXXXm", b"ssssssmmmmmm", b"sstreamstream", b"s....mstream"];
+        let mut buf = [0u8; 8 + 140];
+        for off in 0..8 {
+            for len in 0..=140 {
+                for needle in needles {
+                    for at in 0..=len {
+                        buf.fill(b'.');
+                        let h = &mut buf[off..off + len];
+                        let k = needle.len().min(len - at);
+                        h[at..at + k].copy_from_slice(&needle[..k]);
+                        assert_scan_parity(h);
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "encode")]
+    #[test]
+    fn stream_scan_matches_scalar_on_dense_false_hits() {
+        for fill in [b's', b'm'] {
+            for len in 0..=100 {
+                assert_scan_parity(&vec![fill; len]);
+            }
+        }
+        // A small alphabet makes `s....m` pairs, partial keywords and real hits all frequent.
+        let alphabet = b"ssstrreaamm end>";
+        let h: Vec<u8> = lcg_bytes(1 << 16, 17).iter().map(|&b| alphabet[usize::from(b & 15)]).collect();
+        for start in 0..h.len() {
+            assert_scan_parity(&h[start..h.len().min(start + 1 + start % 131)]);
+        }
+        // Real keywords planted rarely in bytes that are dense in `s` and `m`.
+        let mut h: Vec<u8> =
+            lcg_bytes(1 << 14, 23).iter().map(|&b| if b & 1 == 0 { b's' } else { b'm' }).collect();
+        for at in (997..h.len() - 9).step_by(1009) {
+            h[at..at + 9].copy_from_slice(b"endstream");
+        }
+        for start in (0..h.len()).step_by(7) {
+            assert_scan_parity(&h[start..]);
+        }
+    }
+
+    #[cfg(feature = "encode")]
+    #[test]
+    fn stream_scan_matches_scalar_on_pdf_fragments() {
+        let p = sample_pdf();
+        for start in 0..p.len() {
+            assert_scan_parity(&p[start..p.len().min(start + 200)]);
+        }
+        for end in (0..=p.len()).step_by(3) {
+            assert_scan_parity(&p[..end]);
+        }
+    }
+
+    /// Run with `--release -- --ignored --nocapture` to print the scan speed.
+    #[test]
+    #[ignore = "throughput report, not a check"]
+    fn scan_throughput_on_non_pdf_text() {
+        // 4 MiB of words with the letter frequencies that make a first-byte scan stop often.
+        let words: [&[u8]; 8] =
+            [b"the ", b"is ", b"streets ", b"system ", b"of ", b"seasons ", b"a ", b"most\n"];
+        let picks = lcg_bytes(1 << 21, 5);
+        let mut p = Vec::with_capacity((4 << 20) + 8);
+        for &k in &picks {
+            if p.len() >= 4 << 20 {
+                break;
+            }
+            p.extend_from_slice(words[usize::from(k) % words.len()]);
+        }
+        p.truncate(4 << 20);
+        let mut best = std::time::Duration::MAX;
+        for _ in 0..200 {
+            let t = std::time::Instant::now();
+            assert!(find_streams(std::hint::black_box(&p)).is_empty());
+            best = best.min(t.elapsed());
+        }
+        println!("find_streams, {} bytes: {:.2} GB/s", p.len(), p.len() as f64 / best.as_secs_f64() / 1e9);
     }
 
     #[test]

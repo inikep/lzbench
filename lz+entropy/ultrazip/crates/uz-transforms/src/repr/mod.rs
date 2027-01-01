@@ -1,6 +1,7 @@
 //! Unified Codec-Aware Lossless Representation Engine (`src/repr/auto_repr.h`).
 
 pub mod biject_v2;
+pub mod bounded;
 pub mod mp3_repr;
 pub mod pdf_repr;
 pub mod pred_wrt;
@@ -36,6 +37,7 @@ pub const REPR_MP3: u8 = 13;
 pub const REPR_WAV: u8 = 11;
 
 /// Zero-dependency 64-bit FxHasher (multiply-xor with 0x517cc1b727220a95).
+/// Adapted from Nicholas Nethercote / Mozilla `rustc-hash` (`FxHasher`, MIT / Apache-2.0).
 /// Replaces cryptographic SipHash in internal `repr/` lookup tables.
 #[derive(Default)]
 pub struct FxHasher {
@@ -261,39 +263,49 @@ pub fn find_byte2(haystack: &[u8], b1: u8, b2: u8) -> Option<usize> {
 
 /// Decode a representation-transformed buffer back to exact original bytes.
 pub fn auto_repr_decode(repr_id: u8, data: &[u8]) -> uz_kernels::Result<Vec<u8>> {
+    decode_borrowed(repr_id, data, usize::MAX)
+}
+
+fn decode_borrowed(repr_id: u8, data: &[u8], max_out: usize) -> uz_kernels::Result<Vec<u8>> {
     let mut out = Vec::new();
     match repr_id {
-        REPR_NONE => Ok(data.to_vec()),
+        REPR_NONE => {
+            if data.len() <= max_out {
+                Ok(data.to_vec())
+            } else {
+                Err(uz_kernels::Error::CorruptStream("segment longer than announced".into()))
+            }
+        }
         REPR_STRUCT_TEXT => {
-            if struct_text::decode(data, &mut out) {
+            if struct_text::decode_bounded(data, &mut out, max_out) {
                 Ok(out)
             } else {
                 Err(uz_kernels::Error::CorruptStream("struct_text decode failed".into()))
             }
         }
         REPR_XML_SHRED => {
-            if xml_shred::decode(data, &mut out) {
+            if xml_shred::decode_bounded(data, &mut out, max_out) {
                 Ok(out)
             } else {
                 Err(uz_kernels::Error::CorruptStream("xml_shred decode failed".into()))
             }
         }
         REPR_BIJECT => {
-            if biject_v2::decode(data, &mut out) {
+            if biject_v2::decode_bounded(data, &mut out, max_out) {
                 Ok(out)
             } else {
                 Err(uz_kernels::Error::CorruptStream("biject_v2 decode failed".into()))
             }
         }
         REPR_REORDER => {
-            if reorder::decode(data, &mut out) {
+            if reorder::decode_bounded(data, &mut out, max_out) {
                 Ok(out)
             } else {
                 Err(uz_kernels::Error::CorruptStream("reorder decode failed".into()))
             }
         }
         REPR_PRED_WRT => {
-            if pred_wrt::decode(data, &mut out) {
+            if pred_wrt::decode_bounded(data, &mut out, max_out) {
                 Ok(out)
             } else {
                 Err(uz_kernels::Error::CorruptStream("pred_wrt decode failed".into()))
@@ -301,24 +313,24 @@ pub fn auto_repr_decode(repr_id: u8, data: &[u8]) -> uz_kernels::Result<Vec<u8>>
         }
         REPR_RO_PRED_WRT => {
             let mut mid = Vec::new();
-            if !pred_wrt::decode(data, &mut mid) {
+            if !pred_wrt::decode_bounded(data, &mut mid, bounded::stage_limit(max_out)) {
                 return Err(uz_kernels::Error::CorruptStream("ro_pred_wrt: pred_wrt decode failed".into()));
             }
-            if reorder::decode(&mid, &mut out) {
+            if reorder::decode_bounded(&mid, &mut out, max_out) {
                 Ok(out)
             } else {
                 Err(uz_kernels::Error::CorruptStream("ro_pred_wrt: reorder decode failed".into()))
             }
         }
         REPR_TAR => {
-            if tar_repr::decode(data, &mut out) {
+            if tar_repr::decode_bounded(data, &mut out, max_out) {
                 Ok(out)
             } else {
                 Err(uz_kernels::Error::CorruptStream("tar_repr decode failed".into()))
             }
         }
         REPR_WIKI_META => {
-            if wiki_meta::decode(data, &mut out) {
+            if wiki_meta::decode_bounded(data, &mut out, max_out) {
                 Ok(out)
             } else {
                 Err(uz_kernels::Error::CorruptStream("wiki_meta decode failed".into()))
@@ -326,31 +338,31 @@ pub fn auto_repr_decode(repr_id: u8, data: &[u8]) -> uz_kernels::Result<Vec<u8>>
         }
         REPR_WIKI_META_PW => {
             let mut mid = Vec::new();
-            if !pred_wrt::decode(data, &mut mid) {
+            if !pred_wrt::decode_bounded(data, &mut mid, bounded::stage_limit(max_out)) {
                 return Err(uz_kernels::Error::CorruptStream("wiki_meta_pw: pred_wrt decode failed".into()));
             }
-            if wiki_meta::decode(&mid, &mut out) {
+            if wiki_meta::decode_bounded(&mid, &mut out, max_out) {
                 Ok(out)
             } else {
                 Err(uz_kernels::Error::CorruptStream("wiki_meta_pw: wiki_meta decode failed".into()))
             }
         }
         REPR_WAV => {
-            if wav_repr::decode(data, &mut out) {
+            if wav_repr::decode_bounded(data, &mut out, max_out) {
                 Ok(out)
             } else {
                 Err(uz_kernels::Error::CorruptStream("wav_repr decode failed".into()))
             }
         }
         REPR_MP3 => {
-            if mp3_repr::decode(data, &mut out) {
+            if mp3_repr::decode_bounded(data, &mut out, max_out) {
                 Ok(out)
             } else {
                 Err(uz_kernels::Error::CorruptStream("mp3_repr decode failed".into()))
             }
         }
         REPR_PDF => {
-            if pdf_repr::decode(data, &mut out) {
+            if pdf_repr::decode_bounded(data, &mut out, max_out) {
                 Ok(out)
             } else {
                 Err(uz_kernels::Error::CorruptStream("pdf_repr decode failed".into()))
@@ -363,37 +375,66 @@ pub fn auto_repr_decode(repr_id: u8, data: &[u8]) -> uz_kernels::Result<Vec<u8>>
 /// Low-RSS owned decode: consumes `data` and drops each intermediate stage immediately
 /// after the next stage is built (slashing multi-stage enwik9 decode peak RSS by ~1.5-2 GB).
 pub fn auto_repr_decode_owned(repr_id: u8, data: Vec<u8>) -> uz_kernels::Result<Vec<u8>> {
+    auto_repr_decode_bounded(repr_id, data, usize::MAX)
+}
+
+/// [`auto_repr_decode_owned`] for at most `max_out` bytes: a stream that gives more is refused.
+/// The stages in between are held to [`bounded::stage_limit`].
+pub fn auto_repr_decode_bounded(repr_id: u8, data: Vec<u8>, max_out: usize) -> uz_kernels::Result<Vec<u8>> {
     match repr_id {
-        REPR_NONE => Ok(data),
+        // Longer data goes to the last arm, which refuses it.
+        REPR_NONE if data.len() <= max_out => Ok(data),
         REPR_RO_PRED_WRT => {
             let mut mid = Vec::new();
-            if !pred_wrt::decode(&data, &mut mid) {
+            if !pred_wrt::decode_bounded(&data, &mut mid, bounded::stage_limit(max_out)) {
                 return Err(uz_kernels::Error::CorruptStream("ro_pred_wrt: pred_wrt decode failed".into()));
             }
             drop(data);
             let mut out = Vec::new();
-            if reorder::decode(&mid, &mut out) {
+            if reorder::decode_bounded(&mid, &mut out, max_out) {
                 drop(mid);
                 Ok(out)
             } else {
                 Err(uz_kernels::Error::CorruptStream("ro_pred_wrt: reorder decode failed".into()))
             }
         }
-        REPR_WIKI_META => wiki_meta::decode_owned(data),
+        REPR_WIKI_META => wiki_meta::decode_owned_bounded(data, max_out),
         REPR_WIKI_META_PW => {
             let mut mid = Vec::new();
-            if !pred_wrt::decode(&data, &mut mid) {
+            if !pred_wrt::decode_bounded(&data, &mut mid, bounded::stage_limit(max_out)) {
                 return Err(uz_kernels::Error::CorruptStream("wiki_meta_pw: pred_wrt decode failed".into()));
             }
             drop(data);
-            wiki_meta::decode_owned(mid)
+            wiki_meta::decode_owned_bounded(mid, max_out)
         }
         _ => {
-            let res = auto_repr_decode(repr_id, &data);
+            let res = decode_borrowed(repr_id, &data, max_out);
             drop(data);
             res
         }
     }
+}
+
+/// The bytes of a stream made by the transform `repr_id` that the transform entropy-coded itself, if
+/// there are any. Another coder cannot shrink them, and they only blur its statistics of the others.
+///
+/// Any `data` is safe: a stream that does not parse has none.
+pub fn coded_span(repr_id: u8, data: &[u8]) -> Option<std::ops::Range<usize>> {
+    match repr_id {
+        REPR_MP3 => mp3_repr::coded_mag(data),
+        #[cfg(feature = "encode")]
+        REPR_TAR => tar_repr::opaque_compressed_span(data),
+        _ => None,
+    }
+}
+
+/// Turbo L4 and L5 (`mode 2` fast optimal blocks): keeps only fast-decoding transforms (`wav_repr`
+/// `Mode::Delta`, `pdf_repr`, `struct_text`, `tar_repr` without `pred_wrt`, and fixed
+/// `biject_v2` predictors `Pred2d16`/`Pred2d8`/`Rec*`/`Shuf*`), skipping `pred_wrt`,
+/// `xml_shred`, and adaptive 16-bit/audio LMS predictors.
+#[cfg(feature = "encode")]
+const fn fast_opt_lz(codec: u8, level: i32) -> bool {
+    codec == CODEC_LZ && matches!(level, 4 | 5)
 }
 
 /// Codecs that try [`mp3_repr`]: Balanced (BWT), High (FCM) and the CM tiers. Turbo (LZ) keeps
@@ -401,6 +442,208 @@ pub fn auto_repr_decode_owned(repr_id: u8, data: Vec<u8>) -> uz_kernels::Result<
 /// (experiment `audio-mp3-lossless-repack`).
 fn mp3_codec(codec: u8, level: i32) -> bool {
     codec != CODEC_LZ && level >= 2
+}
+
+/// Turbo L1 to L3: [`fast_lz_repr`] replaces the full search, which only starts at L4.
+///
+/// What it leaves out, on one core and with the self-check: `pred_wrt` codes prose at 105 MB/s
+/// and decodes it at 540 to 600, `xml_shred` codes at 135 to 193 MB/s, the adaptive image and
+/// audio predictors at 19 to 127. `pdf_repr` made two PDFs of nine 6 to 15 % larger at L1 and
+/// L2, and `tar_repr` saved less than 2 % (experiment `io-turbo-l13-fast-transforms`).
+#[cfg(feature = "encode")]
+pub(crate) fn fast_lz(codec: u8, level: i32) -> bool {
+    codec == CODEC_LZ && level <= 3
+}
+
+/// Representation search of the fast LZ levels. L1 keeps the input as it is. L2 adds a WAV and a
+/// byte-plane transform, each above 300 MB/s with its self-check, L3 the line formats
+/// [`shreds_fast`] accepts.
+#[cfg(feature = "encode")]
+fn fast_lz_repr(data: &[u8], level: i32) -> Option<(u8, Vec<u8>)> {
+    if level < 2 || data.len() < 4096 {
+        return None;
+    }
+    let mut out = Vec::new();
+
+    // PCM16 clips that lie in the segment with their WAV header.
+    if wav_repr::encode_with_mode(data, &mut out, wav_repr::Mode::Delta) && wav_repr::decodes_to(&out, data) {
+        return Some((REPR_WAV, out));
+    }
+
+    if level >= 3
+        && shreds_fast(data)
+        && struct_text::encode(data, &mut out, true)
+        && struct_text::decodes_to(&out, data)
+    {
+        return Some((REPR_STRUCT_TEXT, out));
+    }
+
+    let spec = fast_planes(data)?;
+    let mut body = Vec::new();
+    biject_v2::forward(data, &mut body, &spec);
+    out.clear();
+    out.reserve(body.len() + 64);
+    out.extend_from_slice(b"BJ");
+    spec.serialize(&mut out);
+    out.extend_from_slice(&body);
+    biject_v2::decodes_to(&out, data).then_some((REPR_BIJECT, out))
+}
+
+/// True when the head of `data` is JSONL (`struct_text` formats 2 and 4) or a log with a fixed
+/// prefix (5). Those code at 224 to 462 MB/s before the self-check and save 11 to 58 % at L3.
+/// CSV (1) decodes below 450 MB/s, HTTP logs (3) save 4 to 16 % for half the encode speed, and
+/// key-value lines (6) code at 123 to 191 MB/s.
+#[cfg(feature = "encode")]
+fn shreds_fast(data: &[u8]) -> bool {
+    let mut head = Vec::new();
+    struct_text::encode(&data[..data.len().min(64 << 10)], &mut head, true) && matches!(head[2], 2 | 4 | 5)
+}
+
+/// Byte-plane split of fixed-width numeric data (PCM, 16-bit images, record arrays), with or
+/// without a difference to the previous element.
+///
+/// Stands in for [`biject_v2::auto_select`], which takes 4 to 38 ms per 4 MiB segment, applied
+/// or not, and does not see the LZ matches a split breaks (up to +27 % on fonts at L3). Here a
+/// stride scan (0.2 ms) picks the candidates and a trial parse of two windows (2.5 ms) must
+/// find 10 %.
+#[cfg(feature = "encode")]
+fn fast_planes(p: &[u8]) -> Option<biject_v2::Spec> {
+    use biject_v2::{Mode, Spec};
+    const WINDOW: usize = 128 << 10;
+
+    if p.len() < WINDOW || biject_v2::looks_like_text(p) {
+        return None;
+    }
+    let k = byte_stride(p)?;
+    let specs = [Mode::Shuf, Mode::ShufDelta].map(|mode| Spec {
+        mode,
+        stride: k as u8,
+        ..Default::default()
+    });
+    let mut raw = LzCost::new(16);
+    let mut split = [LzCost::new(k), LzCost::new(k)];
+    let mut planes = Vec::new();
+    for quarter in [1, 3] {
+        let start = (p.len() - WINDOW) / 4 * quarter / k * k;
+        let window = &p[start..start + WINDOW];
+        raw.add(window, |_, prev| usize::from(prev >> 4));
+        for (cost, spec) in split.iter_mut().zip(&specs) {
+            biject_v2::forward(window, &mut planes, spec);
+            cost.add(&planes, |i, _| i * k / WINDOW);
+        }
+    }
+    let raw = raw.bytes();
+    let [plain, delta] = split.map(|cost| cost.bytes());
+    if plain.min(delta) >= 0.9 * raw {
+        return None;
+    }
+    let [plain_spec, delta_spec] = specs;
+    Some(if plain <= delta { plain_spec } else { delta_spec })
+}
+
+/// Whether samples of both price `predicted`, the bytes after a prediction, below so many
+/// `twentieths` of `plain`. Coding `plain` as well would then only confirm that the prediction makes
+/// it smaller. The prices are those of a fast LZ coder: one that models more finds more in `plain`,
+/// and has to ask for a larger gain.
+///
+/// Never below 2 MiB, where coding both takes little time. The windows are many and short: a
+/// prediction often puts its columns one behind the other, and each has a price of its own.
+#[cfg(feature = "encode")]
+pub fn clear_prediction_gain(plain: &[u8], predicted: &[u8], twentieths: u8) -> bool {
+    const WINDOW: usize = 8 << 10;
+    const WINDOWS: usize = 64;
+    if plain.len().min(predicted.len()) < 4 * WINDOWS * WINDOW {
+        return false;
+    }
+    let price = |bytes: &[u8]| {
+        let mut cost = LzCost::new(8);
+        for i in 0..WINDOWS {
+            let at = (bytes.len() - WINDOW) / (2 * WINDOWS) * (2 * i + 1);
+            cost.add(&bytes[at..at + WINDOW], |_, prev| usize::from(prev >> 5));
+        }
+        cost.bytes()
+    };
+    price(predicted) * 20.0 < price(plain) * f64::from(twentieths)
+}
+
+/// Element size of numeric data: the smallest distance, 2 to 128, at which bytes differ clearly
+/// less than at the median distance. Smooth 8-bit data has distance 1 and nothing to split.
+#[cfg(feature = "encode")]
+fn byte_stride(p: &[u8]) -> Option<usize> {
+    const WINDOW: usize = 16 << 10;
+    const MAX_STRIDE: usize = 128;
+
+    let start = p.len() / 8;
+    let w = p.get(start..start + WINDOW)?;
+    let sad: Vec<u32> = (1..=MAX_STRIDE)
+        .map(|k| {
+            let earlier = &w[MAX_STRIDE - k..];
+            w[MAX_STRIDE..].iter().zip(earlier).map(|(&a, &b)| u32::from(a.abs_diff(b))).sum()
+        })
+        .collect();
+    let mut sorted = sad.clone();
+    sorted.sort_unstable();
+    let (least, median) = (u64::from(sorted[0]), u64::from(sorted[MAX_STRIDE / 2]));
+    if least * 100 >= median * 85 {
+        return None;
+    }
+    let k = 1 + sad.iter().position(|&s| u64::from(s) * 100 <= least * 105)?;
+    (k > 1).then_some(k)
+}
+
+/// Rough size of data after a fast LZ coder: a greedy parse with one probe per position, 2.5
+/// bytes per match, and the other bytes at their entropy within a few contexts.
+#[cfg(feature = "encode")]
+struct LzCost {
+    heads: Vec<u32>,
+    literals: Vec<[u32; 256]>,
+    matches: u32,
+}
+
+#[cfg(feature = "encode")]
+impl LzCost {
+    const HASH_BITS: u32 = 15;
+
+    fn new(contexts: usize) -> Self {
+        Self {
+            heads: vec![0; 1 << Self::HASH_BITS],
+            literals: vec![[0; 256]; contexts],
+            matches: 0,
+        }
+    }
+
+    /// Parses `p` on its own. `context` maps a literal's position and previous byte to its context.
+    fn add(&mut self, p: &[u8], context: impl Fn(usize, u8) -> usize) {
+        self.heads.fill(0);
+        let word = |i: usize| u32::from_le_bytes([p[i], p[i + 1], p[i + 2], p[i + 3]]);
+        let (mut i, mut prev) = (0usize, 0u8);
+        while i + 4 <= p.len() {
+            let here = word(i);
+            let slot = (here.wrapping_mul(0x9E37_79B1) >> (32 - Self::HASH_BITS)) as usize;
+            let earlier = std::mem::replace(&mut self.heads[slot], i as u32) as usize;
+            if earlier < i && word(earlier) == here {
+                self.matches += 1;
+                let same = p[i + 4..].iter().zip(&p[earlier + 4..]).take_while(|(a, b)| a == b);
+                i += 4 + same.count();
+                prev = p[i - 1];
+            } else {
+                self.literals[context(i, prev)][usize::from(p[i])] += 1;
+                prev = p[i];
+                i += 1;
+            }
+        }
+    }
+
+    fn bytes(&self) -> f64 {
+        let mut bits = 0.0f64;
+        for row in &self.literals {
+            let total: u32 = row.iter().sum();
+            for &n in row.iter().filter(|&&n| n > 0) {
+                bits += f64::from(n) * f64::from(uz_kernels::fixed_math::log2_f32_det(total as f32 / n as f32));
+            }
+        }
+        bits / 8.0 + 2.5 * f64::from(self.matches)
+    }
 }
 
 /// Automatically select, apply, and self-verify the highest-impact lossless representation transform.
@@ -412,7 +655,7 @@ fn mp3_codec(codec: u8, level: i32) -> bool {
 #[cfg(feature = "encode")]
 fn pdf_codec(codec: u8, level: i32) -> bool {
     match codec {
-        CODEC_LZ => level >= 2,
+        CODEC_LZ => !fast_lz(codec, level),
         _ => false,
     }
 }
@@ -430,6 +673,59 @@ fn pdf_keeps(codec: u8, enc: &[u8]) -> bool {
     codec == CODEC_LZ || pdf_repr::opaque_tail_offset(enc).is_some()
 }
 
+/// Applies `tar_repr` when `codec` and `level` use it.
+///
+/// Balanced (`CODEC_BWT`) skips `tar_repr` on normal TARs (BWT already sorts contexts across the
+/// segment and loses ratio + time to TAR decomposition) and keeps it only when group 3 holds an
+/// eligible opaque pre-compressed span that `CbCodec` passes raw via `BLOCK_FLAG_RAW_SPAN`.
+#[cfg(feature = "encode")]
+fn try_tar_repr(data: &[u8], codec: u8, level: i32, out: &mut Vec<u8>) -> bool {
+    if !(codec == CODEC_CM || level >= 3) {
+        return false;
+    }
+    let bwt_cand = if codec == CODEC_BWT {
+        let cand = tar_repr::bwt_tar_candidate(data, level);
+        if cand == tar_repr::BwtTarCandidate::Skip {
+            return false;
+        }
+        Some(cand)
+    } else {
+        None
+    };
+    let text_mode = if codec == CODEC_LZ {
+        if fast_opt_lz(codec, level) { 0 } else { 1 }
+    } else if codec == CODEC_FCM {
+        3
+    } else {
+        0
+    };
+    let req_text = codec == CODEC_FCM || codec == CODEC_CM;
+    let allow_x86_bcj = codec == CODEC_CM;
+    if let Some(meta) = tar_repr::encode_with_meta(data, out, text_mode, 0, req_text, allow_x86_bcj) {
+        let keep = match bwt_cand {
+            None | Some(tar_repr::BwtTarCandidate::Keep) => true,
+            Some(tar_repr::BwtTarCandidate::Probe { check_opaque, check_lzp, check_arm64 }) => {
+                (check_opaque && tar_repr::opaque_compressed_span(out).is_some())
+                    || (check_lzp && tar_repr::lzp_ordering_wins(data, out))
+                    || (check_arm64
+                        && meta.applied_exec == tar_repr::APPLIED_EXEC_ARM64
+                        && tar_repr::arm64_gain_outweighs_overhead(
+                            meta.arm64_gain,
+                            meta.entries,
+                            data.len(),
+                            meta.g1_len,
+                        ))
+            }
+            Some(tar_repr::BwtTarCandidate::Skip) => false,
+        };
+        if keep && tar_repr::decodes_to(out, data) {
+            return true;
+        }
+        out.clear();
+    }
+    false
+}
+
 /// Returns `Some((repr_id, transformed_bytes))` when a representation applies, or `None` when
 /// no representation applies (avoiding a full-input clone).
 #[cfg(feature = "encode")]
@@ -438,7 +734,11 @@ pub fn auto_repr_encode_opt(data: &[u8], codec: u8, level: i32) -> Option<(u8, V
     if n < 4096 {
         return None;
     }
+    if fast_lz(codec, level) {
+        return fast_lz_repr(data, level);
+    }
 
+    let fast_opt = fast_opt_lz(codec, level);
     let mut out = Vec::new();
 
     // 0a. MPEG audio Layer III repack
@@ -450,11 +750,18 @@ pub fn auto_repr_encode_opt(data: &[u8], codec: u8, level: i32) -> Option<(u8, V
     }
 
     // 0. PCM16 WAV
-    if (codec == CODEC_CM || level >= 3) && wav_repr::encode(data, &mut out) {
-        if wav_repr::decodes_to(&out, data) {
-            return Some((REPR_WAV, out));
+    if codec == CODEC_CM || level >= 3 {
+        let wav_ok = if fast_opt {
+            wav_repr::encode_with_mode(data, &mut out, wav_repr::Mode::Delta)
+        } else {
+            wav_repr::encode(data, &mut out)
+        };
+        if wav_ok {
+            if wav_repr::decodes_to(&out, data) {
+                return Some((REPR_WAV, out));
+            }
+            out.clear();
         }
-        out.clear();
     }
 
     // 0b. PDF stream partitioning (a TAR holding PDFs is left to tar_repr)
@@ -474,7 +781,11 @@ pub fn auto_repr_encode_opt(data: &[u8], codec: u8, level: i32) -> Option<(u8, V
     }
 
     // 2. Generic XML Tag-Tree + Leaf & Attribute Columnar Shredder
-    if codec != CODEC_CM && level >= 3 && xml_shred::encode(data, &mut out, codec == CODEC_BWT) {
+    if codec != CODEC_CM
+        && level >= 3
+        && !fast_opt
+        && xml_shred::encode(data, &mut out, codec == CODEC_BWT)
+    {
         if xml_shred::decodes_to(&out, data) {
             return Some((REPR_XML_SHRED, out));
         }
@@ -482,28 +793,14 @@ pub fn auto_repr_encode_opt(data: &[u8], codec: u8, level: i32) -> Option<(u8, V
     }
 
     // 2b. Generic POSIX/USTAR TAR Structural Decomposition + Content-Type Grouping
-    if codec == CODEC_CM || level >= 3 {
-        let text_mode = if codec == CODEC_LZ {
-            if level >= 5 { 1 } else { 0 }
-        } else if codec == CODEC_FCM {
-            3
-        } else {
-            0
-        };
-        let req_text = codec == CODEC_FCM || codec == CODEC_CM;
-        let allow_x86_bcj = codec == CODEC_CM;
-        if tar_repr::encode(data, &mut out, text_mode, 0, req_text, allow_x86_bcj) {
-            if tar_repr::decodes_to(&out, data) {
-                return Some((REPR_TAR, out));
-            }
-            out.clear();
-        }
+    if try_tar_repr(data, codec, level, &mut out) {
+        return Some((REPR_TAR, out));
     }
 
     // 3. Universal Binary & Signal Bijections
     if codec == CODEC_CM || level >= 3 {
         let allow_bcj = codec == CODEC_CM;
-        if biject_v2::encode(data, &mut out, allow_bcj) {
+        if biject_v2::encode_with(data, &mut out, allow_bcj, !fast_opt) {
             if biject_v2::decodes_to(&out, data) {
                 return Some((REPR_BIJECT, out));
             }
@@ -600,8 +897,8 @@ pub fn auto_repr_encode_opt(data: &[u8], codec: u8, level: i32) -> Option<(u8, V
         return None;
     }
 
-    // 5. Predictive-Case + Sentence-Flip + Auto-Implicit-Space WRT for LZ (cl L5..L9)
-    if codec == CODEC_LZ && level >= 5 {
+    // 5. Predictive-Case + Sentence-Flip + Auto-Implicit-Space WRT for LZ (cl L6..L9)
+    if codec == CODEC_LZ && !fast_opt {
         let cfg = pred_wrt::Config {
             pred_case: true,
             sentence_flip: true,
@@ -730,12 +1027,10 @@ pub(crate) enum PwFallback {
 
 #[cfg(feature = "encode")]
 enum PwLocal {
-    /// Coded with its own dictionary and verified.
-    Coded(Vec<u8>),
+    /// Coded with its own dictionary, not yet verified with `pred_wrt::decodes_to`.
+    Unverified(Vec<u8>),
     /// `pred_wrt::encode` declined.
     NotApplied,
-    /// `pred_wrt::encode` produced a stream that does not decode back (never expected).
-    VerifyFailed,
 }
 
 /// Largest word tape a [`PwStage`] keeps for [`PwStage::shared_candidate`] (about 3.5 MB for
@@ -745,7 +1040,8 @@ enum PwLocal {
 #[cfg(feature = "encode")]
 const PW_KEEP_TAPE_BYTES: usize = 8 << 20;
 
-/// The input of the `pred_wrt` layer, with its locally coded stream already computed.
+/// The input of the `pred_wrt` layer, with its locally coded stream computed (and verified
+/// only if selected).
 #[cfg(feature = "encode")]
 pub struct PwStage {
     pre: Vec<u8>,
@@ -761,9 +1057,11 @@ pub struct PwStage {
 
 #[cfg(feature = "encode")]
 impl PwStage {
-    /// Codes `pre` with its own dictionary and checks the stream. With `keep_tape` (callers
-    /// that may try a shared dictionary next), the stage also keeps the word tape of `pre`
-    /// when it takes at most [`PW_KEEP_TAPE_BYTES`]; without it, nothing outlives the encode.
+    /// Codes `pre` with its own dictionary; the local self-check is deferred until
+    /// [`Self::finish_local`] so a stage that emits [`Self::shared_candidate`] verifies only
+    /// the shared stream. With `keep_tape` (callers that may try a shared dictionary next),
+    /// the stage also keeps the word tape of `pre` when it takes at most
+    /// [`PW_KEEP_TAPE_BYTES`]; without it, nothing outlives the encode.
     pub(crate) fn new(
         pre: Vec<u8>,
         pw_id: u8,
@@ -774,15 +1072,11 @@ impl PwStage {
         let mut out = Vec::new();
         let keep_max_bytes = if keep_tape { PW_KEEP_TAPE_BYTES } else { 0 };
         let (coded, tape) = pred_wrt::encode_keeping_tape(&pre, &mut out, &cfg, keep_max_bytes);
-        let local = if !coded {
-            PwLocal::NotApplied
-        } else if pred_wrt::decodes_to(&out, &pre) {
-            PwLocal::Coded(out)
+        let local = if coded {
+            PwLocal::Unverified(out)
         } else {
-            PwLocal::VerifyFailed
+            PwLocal::NotApplied
         };
-        // `shared_candidate` refuses a stage whose self-check failed.
-        let tape = tape.filter(|_| !matches!(local, PwLocal::VerifyFailed));
         Self {
             pre,
             pw_id,
@@ -795,7 +1089,7 @@ impl PwStage {
 
     /// True when the plain search selects the `pred_wrt` representation.
     pub fn selects_pw(&self) -> bool {
-        matches!(self.local, PwLocal::Coded(_))
+        matches!(self.local, PwLocal::Unverified(_))
     }
 
     /// The bytes `pred_wrt` codes.
@@ -816,45 +1110,73 @@ impl PwStage {
     /// Length of the locally coded stream, if `pred_wrt` applies with its own dictionary.
     pub fn local_len(&self) -> Option<usize> {
         match &self.local {
-            PwLocal::Coded(out) => Some(out.len()),
-            _ => None,
+            PwLocal::Unverified(out) => Some(out.len()),
+            PwLocal::NotApplied => None,
         }
     }
 
     /// The `PS` stream of [`Self::pre`] coded against `dict`, when that is allowed and looks
     /// better than the local result: `dict` was chosen under this layer's configuration, the
-    /// local self-check did not fail, the shared stream verifies, and it is shorter than the
-    /// local `PW` stream (whose word list it no longer carries).
+    /// shared stream is shorter than the local `PW` stream (whose word list it no longer
+    /// carries), and the shared stream verifies.
     pub fn shared_candidate(&self, dict: &pred_wrt::SharedPwDict) -> Option<Vec<u8>> {
-        if dict.config() != &self.cfg || matches!(self.local, PwLocal::VerifyFailed) {
+        if dict.config() != &self.cfg {
             return None;
         }
         let mut out = Vec::new();
         let tape = self.tape.take();
         let coded = pred_wrt::encode_with_shared_dict_tape(&self.pre, &mut out, dict, tape.as_ref());
         drop(tape);
-        if !coded || !pred_wrt::decodes_to_with_shared_dict(&out, dict, &self.pre) {
+        if !coded {
             return None;
         }
-        match self.local_len() {
-            Some(local) if out.len() >= local => None,
-            _ => Some(out),
+        if let Some(local) = self.local_len()
+            && out.len() >= local
+        {
+            return None;
+        }
+        if !pred_wrt::decodes_to_with_shared_dict(&out, dict, &self.pre) {
+            return None;
+        }
+        Some(out)
+    }
+
+    /// [`pred_wrt::SharedPwDict::build`] on the inputs of `stages` one after the other, from
+    /// the word tapes they kept. The tapes stay for [`Self::shared_candidate`], in the word
+    /// alphabet of the dictionary.
+    pub(crate) fn build_shared_dict(stages: &[&Self], cfg: &pred_wrt::Config) -> Option<pred_wrt::SharedPwDict> {
+        let mut parts: Vec<_> = stages.iter().map(|s| (s.pre(), s.tape.take())).collect();
+        let dict = pred_wrt::SharedPwDict::build_from_tapes(&mut parts, cfg);
+        for (stage, (_, tape)) in stages.iter().zip(parts) {
+            stage.tape.set(tape.filter(|t| t.heap_bytes() <= PW_KEEP_TAPE_BYTES));
+        }
+        dict
+    }
+
+    /// Verifies the locally coded stream if needed and returns what the plain search returns.
+    pub fn finish_local(self) -> (u8, Vec<u8>) {
+        match (self.local, self.fallback) {
+            (PwLocal::Unverified(out), fallback) => {
+                if pred_wrt::decodes_to(&out, &self.pre) {
+                    (self.pw_id, out)
+                } else {
+                    Self::fallback_verify_failed(self.pre, fallback)
+                }
+            }
+            (PwLocal::NotApplied, PwFallback::Keep(id)) => (id, self.pre),
+            (PwLocal::NotApplied, PwFallback::WikiMeta) => (REPR_WIKI_META, self.pre),
+            (PwLocal::NotApplied, PwFallback::Reorder) => (REPR_REORDER, self.pre),
         }
     }
 
-    /// Exactly what the plain search returns for this input.
-    pub fn finish_local(self) -> (u8, Vec<u8>) {
-        match (self.local, self.fallback) {
-            (PwLocal::Coded(out), _) => (self.pw_id, out),
-            (_, PwFallback::Keep(id)) => (id, self.pre),
-            (PwLocal::NotApplied, PwFallback::WikiMeta) => (REPR_WIKI_META, self.pre),
-            (PwLocal::NotApplied, PwFallback::Reorder) => (REPR_REORDER, self.pre),
-            (PwLocal::VerifyFailed, PwFallback::WikiMeta) => {
-                (REPR_NONE, wiki_meta::decode_owned(self.pre).unwrap_or_default())
-            }
-            (PwLocal::VerifyFailed, PwFallback::Reorder) => {
+    fn fallback_verify_failed(pre: Vec<u8>, fallback: PwFallback) -> (u8, Vec<u8>) {
+        match fallback {
+            PwFallback::Keep(id) => (id, pre),
+            // The search checked that `pre` decodes to the input before it made this stage.
+            PwFallback::WikiMeta => (REPR_NONE, wiki_meta::decode_owned(pre).expect("verified above")),
+            PwFallback::Reorder => {
                 let mut orig = Vec::new();
-                let _ = reorder::decode(&self.pre, &mut orig);
+                assert!(reorder::decode(&pre, &mut orig), "verified above");
                 (REPR_NONE, orig)
             }
         }
@@ -874,7 +1196,12 @@ fn auto_repr_stage_inner(
     if n < 4096 {
         return ReprStage::Done(REPR_NONE, data);
     }
+    if fast_lz(codec, level) {
+        let (id, out) = fast_lz_repr(&data, level).unwrap_or((REPR_NONE, data));
+        return ReprStage::Done(id, out);
+    }
 
+    let fast_opt = fast_opt_lz(codec, level);
     let mut out = Vec::new();
 
     // 0a. MPEG audio Layer III repack
@@ -887,12 +1214,19 @@ fn auto_repr_stage_inner(
     }
 
     // 0. PCM16 WAV
-    if (codec == CODEC_CM || level >= 3) && wav_repr::encode(&data, &mut out) {
-        if wav_repr::decodes_to(&out, &data) {
-            drop(data);
-            return ReprStage::Done(REPR_WAV, out);
+    if codec == CODEC_CM || level >= 3 {
+        let wav_ok = if fast_opt {
+            wav_repr::encode_with_mode(&data, &mut out, wav_repr::Mode::Delta)
+        } else {
+            wav_repr::encode(&data, &mut out)
+        };
+        if wav_ok {
+            if wav_repr::decodes_to(&out, &data) {
+                drop(data);
+                return ReprStage::Done(REPR_WAV, out);
+            }
+            out.clear();
         }
-        out.clear();
     }
 
     // 0b. PDF stream partitioning (a TAR holding PDFs is left to tar_repr)
@@ -905,8 +1239,7 @@ fn auto_repr_stage_inner(
     }
 
     // 1. Generic Structural Text Shredder (CSV/TSV, JSONL, Structured Logs, KV)
-    if (codec == CODEC_CM || level >= 2)
-        && struct_text::encode(&data, &mut out, codec == CODEC_LZ)
+    if (codec == CODEC_CM || level >= 2) && struct_text::encode(&data, &mut out, codec == CODEC_LZ)
     {
         if struct_text::decodes_to(&out, &data) {
             drop(data);
@@ -916,7 +1249,11 @@ fn auto_repr_stage_inner(
     }
 
     // 2. Generic XML Tag-Tree + Leaf & Attribute Columnar Shredder
-    if codec != CODEC_CM && level >= 3 && xml_shred::encode(&data, &mut out, codec == CODEC_BWT) {
+    if codec != CODEC_CM
+        && level >= 3
+        && !fast_opt
+        && xml_shred::encode(&data, &mut out, codec == CODEC_BWT)
+    {
         if xml_shred::decodes_to(&out, &data) {
             drop(data);
             return ReprStage::Done(REPR_XML_SHRED, out);
@@ -925,29 +1262,15 @@ fn auto_repr_stage_inner(
     }
 
     // 2b. Generic POSIX/USTAR TAR Structural Decomposition + Content-Type Grouping
-    if codec == CODEC_CM || level >= 3 {
-        let text_mode = if codec == CODEC_LZ {
-            if level >= 5 { 1 } else { 0 }
-        } else if codec == CODEC_FCM {
-            3
-        } else {
-            0
-        };
-        let req_text = codec == CODEC_FCM || codec == CODEC_CM;
-        let allow_x86_bcj = codec == CODEC_CM;
-        if tar_repr::encode(&data, &mut out, text_mode, 0, req_text, allow_x86_bcj) {
-            if tar_repr::decodes_to(&out, &data) {
-                drop(data);
-                return ReprStage::Done(REPR_TAR, out);
-            }
-            out.clear();
-        }
+    if try_tar_repr(&data, codec, level, &mut out) {
+        drop(data);
+        return ReprStage::Done(REPR_TAR, out);
     }
 
     // 3. Universal Binary & Signal Bijections
     if codec == CODEC_CM || level >= 3 {
         let allow_bcj = codec == CODEC_CM;
-        if biject_v2::encode(&data, &mut out, allow_bcj) {
+        if biject_v2::encode_with(&data, &mut out, allow_bcj, !fast_opt) {
             if biject_v2::decodes_to(&out, &data) {
                 drop(data);
                 return ReprStage::Done(REPR_BIJECT, out);
@@ -982,7 +1305,7 @@ fn auto_repr_stage_inner(
                                 return ReprStage::Done(REPR_REORDER, ro_out);
                             }
                             let mut orig = Vec::new();
-                            let _ = reorder::decode(&ro_out, &mut orig);
+                            assert!(reorder::decode(&ro_out, &mut orig), "verified above");
                             return ReprStage::Done(REPR_NONE, orig);
                         }
                         drop(ro_out);
@@ -993,7 +1316,7 @@ fn auto_repr_stage_inner(
                         if links {
                             if !wiki_meta::links_layout_gives(&wm_out, &m3) {
                                 drop(wm_out);
-                                let orig = wiki_meta::decode_owned(m3).unwrap_or_default();
+                                let orig = wiki_meta::decode_owned(m3).expect("verified above");
                                 return ReprStage::Done(REPR_NONE, orig);
                             }
                             drop(m3);
@@ -1032,8 +1355,8 @@ fn auto_repr_stage_inner(
         return ReprStage::Done(REPR_NONE, data);
     }
 
-    // 5. Predictive-Case + Sentence-Flip + Auto-Implicit-Space WRT for LZ (cl L5..L9)
-    if codec == CODEC_LZ && level >= 5 {
+    // 5. Predictive-Case + Sentence-Flip + Auto-Implicit-Space WRT for LZ (cl L6..L9)
+    if codec == CODEC_LZ && !fast_opt {
         return ReprStage::Pw(PwStage::new(
             data,
             REPR_PRED_WRT,
@@ -1044,6 +1367,15 @@ fn auto_repr_stage_inner(
     }
 
     ReprStage::Done(REPR_NONE, data)
+}
+
+/// Whether an input with this head may hold WAV clips: a RIFF/WAVE file or a TAR.
+#[cfg(feature = "encode")]
+fn wav_may_apply(prefix: &[u8], total_len: u64) -> bool {
+    total_len < 0xFFFF_FFF0
+        && (prefix.len() < 12
+            || (&prefix[0..4] == b"RIFF" && &prefix[8..12] == b"WAVE")
+            || ((total_len & 511) == 0 && (prefix.len() < 512 || tar_repr::tar_chksum_ok(prefix))))
 }
 
 /// Conservative streaming pre-probe: returns `false` only when no representation transform
@@ -1062,6 +1394,17 @@ pub fn auto_repr_may_apply_prefix(
     if codec != CODEC_CM && level <= 1 {
         return false;
     }
+    if fast_lz(codec, level) {
+        let strided = |part: &[u8]| byte_stride(part).is_some();
+        return (prefix.len() as u64) < total_len.min(64 << 10)
+            || wav_may_apply(prefix, total_len)
+            || (level >= 3 && shreds_fast(prefix))
+            || (!biject_v2::looks_like_text(prefix)
+                && (strided(prefix)
+                    || (total_len > prefix.len() as u64 && (mid.len() < 32 << 10 || strided(mid)))));
+    }
+
+    let fast_opt = fast_opt_lz(codec, level);
 
     // 0a. MPEG audio Layer III frames in the head
     if mp3_codec(codec, level) && mp3_repr::looks_like_mp3(prefix) {
@@ -1069,16 +1412,8 @@ pub fn auto_repr_may_apply_prefix(
     }
 
     // 0. PCM16 WAV (standalone RIFF/WAVE or WAV inside TAR)
-    if (codec == CODEC_CM || level >= 3) && total_len < 0xFFFF_FFF0 {
-        if prefix.len() < 12 {
-            return true;
-        }
-        if &prefix[0..4] == b"RIFF" && &prefix[8..12] == b"WAVE" {
-            return true;
-        }
-        if (total_len & 511) == 0 && (prefix.len() < 512 || tar_repr::tar_chksum_ok(prefix)) {
-            return true;
-        }
+    if (codec == CODEC_CM || level >= 3) && wav_may_apply(prefix, total_len) {
+        return true;
     }
 
     // 0b. PDF file (`%PDF-` header) or PDF fragment (stream keywords in the head or middle)
@@ -1102,6 +1437,7 @@ pub fn auto_repr_may_apply_prefix(
     // 2. Generic XML Shredder (256 KB head + optional 128 KB mid probe)
     if codec != CODEC_CM
         && level >= 3
+        && !fast_opt
         && xml_shred::prefix_might_match(prefix, mid, total_len, codec == CODEC_BWT)
     {
         return true;
@@ -1122,13 +1458,17 @@ pub fn auto_repr_may_apply_prefix(
         let known_text = prefix.len() >= text_lim && biject_v2::looks_like_text(prefix);
         if !known_text {
             let allow_bcj = codec == CODEC_CM;
-            if prefix.len() < 4096 || !biject_v2::auto_select(prefix, allow_bcj).is_identity() {
+            if prefix.len() < 4096
+                || !biject_v2::auto_select_with(prefix, allow_bcj, !fast_opt).is_identity()
+            {
                 return true;
             }
             if total_len > prefix.len() as u64
-                && (mid.len() < 4096 || !biject_v2::auto_select(mid, allow_bcj).is_identity()) {
-                    return true;
-                }
+                && (mid.len() < 4096
+                    || !biject_v2::auto_select_with(mid, allow_bcj, !fast_opt).is_identity())
+            {
+                return true;
+            }
         }
     }
 
@@ -1150,8 +1490,8 @@ pub fn auto_repr_may_apply_prefix(
         return false;
     }
 
-    // 5. Predictive WRT for LZ (L5..L9)
-    if codec == CODEC_LZ && level >= 5 && pred_wrt::prefix_might_match(prefix, mid, total_len) {
+    // 5. Predictive WRT for LZ (L6..L9)
+    if codec == CODEC_LZ && !fast_opt && pred_wrt::prefix_might_match(prefix, mid, total_len) {
         return true;
     }
 
@@ -1282,10 +1622,11 @@ mod tests {
             );
             csv.extend_from_slice(line.as_bytes());
         }
-        let (id, enc) = auto_repr_encode(CODEC_LZ, 5, &csv);
+        let (id, enc) = auto_repr_encode(CODEC_LZ, 6, &csv);
         assert_eq!(id, REPR_STRUCT_TEXT);
         let dec = auto_repr_decode(id, &enc).unwrap();
         assert_eq!(dec, csv);
+        assert_eq!(auto_repr_encode(CODEC_LZ, 5, &csv).0, REPR_STRUCT_TEXT);
 
         // JSONL
         let mut jsonl = Vec::new();
@@ -1298,6 +1639,7 @@ mod tests {
             );
             jsonl.extend_from_slice(line.as_bytes());
         }
+        assert_eq!(auto_repr_encode(CODEC_LZ, 5, &jsonl).0, REPR_STRUCT_TEXT);
         let (id2, enc2) = auto_repr_encode(CODEC_FCM, 5, &jsonl);
         assert_eq!(id2, REPR_STRUCT_TEXT);
         assert_eq!(auto_repr_decode(id2, &enc2).unwrap(), jsonl);
@@ -1429,10 +1771,11 @@ mod tests {
             return;
         }
         let data = std::fs::read(&path).expect("read xml");
-        let (id, enc) = auto_repr_encode(CODEC_LZ, 5, &data);
-        assert_eq!(id, REPR_XML_SHRED, "expected REPR_XML_SHRED on xml");
+        let (id, enc) = auto_repr_encode(CODEC_LZ, 6, &data);
+        assert_eq!(id, REPR_XML_SHRED, "expected REPR_XML_SHRED on xml at L6");
         let dec = auto_repr_decode(id, &enc).expect("decode xml");
         assert_eq!(dec, data, "xml roundtrip mismatch");
+        assert_eq!(auto_repr_encode(CODEC_LZ, 5, &data).0, REPR_NONE, "L5 skips xml_shred");
     }
 
     #[test]
@@ -1566,11 +1909,11 @@ mod tests {
 
         let t0 = Instant::now();
         let mut m3_back = Vec::new();
-        assert!(wiki_meta::m6_to_m3(&m6, &mut m3_back));
+        assert!(wiki_meta::m6_to_m3(&m6, &mut m3_back, usize::MAX));
         let t_m6_dec = t0.elapsed().as_secs_f64() * 1000.0;
         let t0 = Instant::now();
         let mut ro_back = Vec::new();
-        assert!(wiki_meta::decode_to_reordered_m3(&m3_back, &mut ro_back));
+        assert!(wiki_meta::decode_to_reordered_m3(&m3_back, &mut ro_back, usize::MAX));
         let t_m3_dec = t0.elapsed().as_secs_f64() * 1000.0;
         let t0 = Instant::now();
         let mut orig_back = Vec::new();
@@ -1638,7 +1981,7 @@ mod tests {
             let t_m5_enc = t0.elapsed().as_secs_f64() * 1000.0;
             let t0 = Instant::now();
             let mut m3_back = Vec::new();
-            assert!(wiki_meta::m5_to_m3(&m5, &mut m3_back));
+            assert!(wiki_meta::m5_to_m3(&m5, &mut m3_back, usize::MAX));
             let t_m5_dec = t0.elapsed().as_secs_f64() * 1000.0;
             assert_eq!(m3_back, m3);
             println!(
@@ -1755,15 +2098,20 @@ mod tests {
         assert!(!tar_repr::decode(&tr, &mut out));
     }
 
+    fn noise(len: usize) -> Vec<u8> {
+        let mut s = 0x517c_c1b7_2722_0a95u64;
+        (0..len)
+            .map(|_| {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (s >> 56) as u8
+            })
+            .collect()
+    }
+
     #[test]
     fn test_auto_repr_encode_owned_and_preprobe() {
         // Incompressible pseudo-random 2 MiB buffer: pre-probe must return false & owned returns REPR_NONE
-        let mut rnd = vec![0u8; 2 << 20];
-        let mut s = 0x517c_c1b7_2722_0a95u64;
-        for b in &mut rnd {
-            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-            *b = (s >> 56) as u8;
-        }
+        let rnd = noise(2 << 20);
         let mid_off = rnd.len() / 2;
         for &codec in &[CODEC_LZ, CODEC_BWT, CODEC_FCM] {
             for level in 1..=9 {
@@ -1791,7 +2139,7 @@ mod tests {
         assert!(!auto_repr_may_apply_prefix(&csv, &[], csv.len() as u64, CODEC_LZ, 1));
         assert!(!auto_repr_may_apply_prefix(&csv, &[], csv.len() as u64, CODEC_BWT, 1));
         assert!(!auto_repr_may_apply_prefix(&csv, &[], csv.len() as u64, CODEC_FCM, 1));
-        assert!(auto_repr_may_apply_prefix(&csv, &[], csv.len() as u64, CODEC_LZ, 2));
+        assert!(auto_repr_may_apply_prefix(&csv, &[], csv.len() as u64, CODEC_LZ, 4));
 
         // Corpus parity: owned (1T & 8T) == ref, and pre-probe never false-negatives
         for &(name, codec, level) in &[
@@ -1800,6 +2148,8 @@ mod tests {
             ("xml", CODEC_LZ, 5),
             ("mr", CODEC_LZ, 5),
             ("sao", CODEC_LZ, 5),
+            ("mr", CODEC_LZ, 2),
+            ("sao", CODEC_LZ, 3),
         ] {
             let path = corpus_path(name);
             if !path.exists() {
@@ -1827,6 +2177,421 @@ mod tests {
             assert_eq!(id_8t, id_ref, "owned 8T id mismatch on {name}");
             assert_eq!(enc_8t, enc_ref, "owned 8T bytes mismatch on {name}");
         }
+    }
+
+    /// Sound without a period, as little-endian 16-bit samples: small random steps that drift
+    /// back to zero.
+    fn pcm16(samples: usize) -> Vec<u8> {
+        let mut level = 0i32;
+        noise(samples)
+            .iter()
+            .flat_map(|&b| {
+                level += 4 * (i32::from(b) - 128) - level / 1024;
+                (level as i16).to_le_bytes()
+            })
+            .collect()
+    }
+
+    fn wav_file(pcm: &[u8]) -> Vec<u8> {
+        let mut wav = b"RIFF".to_vec();
+        wav.extend_from_slice(&(36 + pcm.len() as u32).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
+        wav.extend_from_slice(&44_100u32.to_le_bytes());
+        wav.extend_from_slice(&88_200u32.to_le_bytes());
+        wav.extend_from_slice(b"\x02\0\x10\0data");
+        wav.extend_from_slice(&(pcm.len() as u32).to_le_bytes());
+        wav.extend_from_slice(pcm);
+        wav
+    }
+
+    /// What L1, L2 and L3 of the LZ tier select per kind of data. L4 and L5 keep `struct_text`
+    /// and fixed transforms without `pred_wrt` or `xml_shred`, while L6 runs the full search.
+    #[test]
+    fn fast_lz_levels_select_only_cheap_transforms() {
+        let jsonl: Vec<u8> = (0..6000u32)
+            .flat_map(|i| {
+                let (user, ms) = (i % 5, 10 + i % 7);
+                format!("{{\"id\":{i},\"user\":\"user_{user}\",\"ms\":{ms}}}\n").into_bytes()
+            })
+            .collect();
+        let pcm = pcm16(150_000);
+        let none = [REPR_NONE; 3];
+        let cases = [
+            ("prose", crate::wrt::test_data::english(200_000), none),
+            ("xml", crate::scanner::test_data::xml_pages(600), none),
+            ("csv", crate::scanner::test_data::csv(6000), none),
+            ("random", noise(200_000), none),
+            ("jsonl", jsonl, [REPR_NONE, REPR_NONE, REPR_STRUCT_TEXT]),
+            ("wav", wav_file(&pcm), [REPR_NONE, REPR_WAV, REPR_WAV]),
+            ("pcm without a header", pcm, [REPR_NONE, REPR_BIJECT, REPR_BIJECT]),
+        ];
+        for (name, data, want) in &cases {
+            let probe = |level| auto_repr_may_apply_prefix(data, &[], data.len() as u64, CODEC_LZ, level);
+            for (level, &want) in (1..).zip(want) {
+                let (id, enc) = auto_repr_encode(CODEC_LZ, level, data);
+                assert_eq!(id, want, "{name} L{level}");
+                assert!(auto_repr_decode(id, &enc).unwrap() == *data, "{name} L{level}");
+                let owned = auto_repr_encode_owned(data.clone(), CODEC_LZ, level, 1);
+                assert!(owned == (id, enc), "{name} L{level} owned");
+                assert!(id == REPR_NONE || probe(level), "{name} L{level} pre-probe");
+            }
+            assert!(!probe(1), "{name}");
+            let want_fast_opt = if *name == "csv" { REPR_STRUCT_TEXT } else { want[2] };
+            for fast_opt_level in [4, 5] {
+                let (id, enc) = auto_repr_encode(CODEC_LZ, fast_opt_level, data);
+                assert_eq!(id, want_fast_opt, "{name} L{fast_opt_level}");
+                assert!(auto_repr_decode(id, &enc).unwrap() == *data, "{name} L{fast_opt_level}");
+                let owned = auto_repr_encode_owned(data.clone(), CODEC_LZ, fast_opt_level, 1);
+                assert!(owned == (id, enc), "{name} L{fast_opt_level} owned");
+                assert!(id == REPR_NONE || probe(fast_opt_level), "{name} L{fast_opt_level} pre-probe");
+            }
+            let l6 = auto_repr_encode(CODEC_LZ, 6, data);
+            assert!(l6 == auto_repr_encode_owned(data.clone(), CODEC_LZ, 6, 1), "{name} L6 owned");
+        }
+    }
+
+    /// Only where the prediction clearly wins is there no need to code the plain bytes as well.
+    #[test]
+    fn a_clear_prediction_gain_is_seen_from_samples() {
+        let sound = pcm16(3 << 19);
+        let spec = fast_planes(&sound).unwrap();
+        let planes = |data: &[u8]| {
+            let mut out = Vec::new();
+            biject_v2::forward(data, &mut out, &spec);
+            out
+        };
+        let predicted = planes(&sound);
+        let clear_prediction_gain = |plain: &[u8], predicted: &[u8]| clear_prediction_gain(plain, predicted, 18);
+        assert!(clear_prediction_gain(&sound, &predicted));
+        assert!(!clear_prediction_gain(&predicted, &sound), "a loss");
+        assert!(!clear_prediction_gain(&sound, &sound), "no gain");
+        let noise = noise(3 << 20);
+        assert!(!clear_prediction_gain(&noise, &noise), "noise");
+        // Half of the samples in noise: the gain is there, but not a clear one.
+        let mixed: Vec<u8> = sound.iter().zip(&noise).map(|(&s, &n)| if n < 200 { n } else { s }).collect();
+        assert!(!clear_prediction_gain(&mixed, &planes(&mixed)), "little gain");
+        // That of the sound is clear to those who ask for a tenth, not to those who ask for a third.
+        assert!(!super::clear_prediction_gain(&sound, &predicted, 13), "not enough");
+        let slope: Vec<u8> = (0..3u32 << 19)
+            .flat_map(|i| ((i * 37 + u32::from(noise[i as usize] & 7)) as u16).to_le_bytes())
+            .collect();
+        assert!(super::clear_prediction_gain(&slope, &planes(&slope), 13), "enough");
+        // Coding a short segment twice takes little time.
+        for len in [0, 1, 8 << 10, (2 << 20) - 2] {
+            assert!(!clear_prediction_gain(&sound[..len], &predicted[..len]), "{len} bytes");
+        }
+        assert!(clear_prediction_gain(&sound[..2 << 20], &planes(&sound[..2 << 20])));
+    }
+
+    #[test]
+    fn fast_planes_need_a_stride_and_a_gain() {
+        use biject_v2::Mode;
+        let noise = noise(300_000);
+
+        // Sound: each sample is close to the one before.
+        let spec = fast_planes(&pcm16(150_000)).unwrap();
+        assert_eq!((spec.mode, spec.stride), (Mode::ShufDelta, 2));
+        // Eight fields of noise, each within its own range: a difference would only add noise.
+        let fields: Vec<u8> = noise
+            .chunks_exact(8)
+            .flat_map(|b| {
+                let base = [0, 0, 0, 128, 0, 128, 128, 128];
+                std::array::from_fn::<u8, 8, _>(|i| base[i] + (b[i] >> 3))
+            })
+            .collect();
+        let spec = fast_planes(&fields).unwrap();
+        assert_eq!((spec.mode, spec.stride), (Mode::Shuf, 8));
+
+        // Records with a stride, but each one a copy of an earlier one: LZ matches them whole,
+        // and planes would break the matches.
+        let table: Vec<[u8; 24]> = noise
+            .chunks_exact(12)
+            .take(64)
+            .map(|b| std::array::from_fn(|i| if i < 12 { b[i] } else { i as u8 }))
+            .collect();
+        let copies: Vec<u8> = noise.iter().take(12_000).flat_map(|&b| table[usize::from(b & 63)]).collect();
+        assert_eq!(byte_stride(&copies), Some(24));
+        assert!(fast_planes(&copies).is_none());
+
+        assert!(fast_planes(&noise).is_none(), "no stride");
+        assert!(fast_planes(&pcm16(60_000)).is_none(), "shorter than a trial window");
+        assert!(fast_planes(&crate::wrt::test_data::english(300_000)).is_none(), "text");
+    }
+
+    #[test]
+    fn pw_stage_finish_local_rejects_corrupted_stream_and_falls_back() {
+        let prose = crate::wrt::test_data::english(200_000);
+        let mut stage = PwStage::new(
+            prose.clone(),
+            REPR_PRED_WRT,
+            PwFallback::Keep(REPR_NONE),
+            lz_pw_config(),
+            false,
+        );
+        assert!(stage.selects_pw());
+        let PwLocal::Unverified(ref mut out) = stage.local else {
+            panic!("expected unverified PW");
+        };
+        let mid = out.len() / 2;
+        out[mid] ^= 0xFF;
+        assert!(!pred_wrt::decodes_to(out, &prose));
+        assert_eq!(stage.finish_local(), (REPR_NONE, prose));
+
+        // Build a synthetic MediaWiki stream whose reordered payload accepts `pred_wrt`.
+        let body = String::from_utf8(crate::wrt::test_data::english(10_000)).unwrap();
+        let mut wiki = Vec::with_capacity(900_000);
+        for i in 0..80 {
+            let page = format!(
+                "  <page>\n    <title>Article {i}</title>\n    <ns>0</ns>\n    <id>{}</id>\n    <revision><id>{}</id><text xml:space=\"preserve\">{body}</text></revision>\n  </page>\n",
+                1000 + i,
+                2000 + i
+            );
+            wiki.extend_from_slice(page.as_bytes());
+        }
+        let mut ro = Vec::new();
+        assert!(reorder::encode(&wiki, &mut ro, true));
+        assert!(reorder::decodes_to(&ro, &wiki));
+        let mut stage_ro = PwStage::new(
+            ro,
+            REPR_RO_PRED_WRT,
+            PwFallback::Reorder,
+            lz_pw_config(),
+            false,
+        );
+        if let PwLocal::Unverified(ref mut out) = stage_ro.local {
+            let mid = out.len() / 2;
+            out[mid] ^= 0xFF;
+            assert!(!pred_wrt::decodes_to(out, &stage_ro.pre));
+            assert_eq!(stage_ro.finish_local(), (REPR_NONE, wiki));
+        } else {
+            panic!("expected unverified RO_PRED_WRT");
+        }
+    }
+
+    #[test]
+    fn pw_stage_shared_candidate_rejects_corrupted_ps_and_falls_back_to_verified_local() {
+        let prose_a = crate::wrt::test_data::english(200_000);
+        // Find the two most frequent space-delimited 6-byte lowercase words so both are
+        // guaranteed to be in `dict`, then swap one occurrence in `prose_b`.
+        let mut counts: FastMap<[u8; 6], usize> = FastMap::default();
+        for w in prose_a.windows(8) {
+            if w[0] == b' ' && w[7] == b' ' && w[1..7].iter().all(u8::is_ascii_lowercase) {
+                let mut key = [0u8; 6];
+                key.copy_from_slice(&w[1..7]);
+                *counts.entry(key).or_default() += 1;
+            }
+        }
+        let mut top: Vec<([u8; 6], usize)> = counts.into_iter().collect();
+        top.sort_by(|a, b| b.1.cmp(&a.1));
+        let (w1, w2) = (top[0].0, top[1].0);
+        let mut prose_b = prose_a.clone();
+        let pos = prose_b
+            .windows(8)
+            .position(|w| w[0] == b' ' && w[7] == b' ' && w[1..7] == w1)
+            .expect("top word occurrence");
+        prose_b[pos + 1..pos + 7].copy_from_slice(&w2);
+
+        let cfg = lz_pw_config();
+        let dict = pred_wrt::SharedPwDict::build(&prose_a, &cfg).expect("shared dict");
+        let stage = PwStage::new(
+            prose_a.clone(),
+            REPR_PRED_WRT,
+            PwFallback::Keep(REPR_NONE),
+            cfg.clone(),
+            false,
+        );
+        let local_len = stage.local_len().expect("local PW");
+
+        let mut clean_shared = Vec::new();
+        assert!(pred_wrt::encode_with_shared_dict(&prose_a, &mut clean_shared, &dict));
+        assert!(clean_shared.len() < local_len);
+
+        // Inject a valid-shaped tape from an equal-length, slightly altered text so
+        // `encode_with_shared_dict_tape` yields a shorter PS stream that fails verification.
+        let (ok_b, tape_b) =
+            pred_wrt::encode_keeping_tape(&prose_b, &mut Vec::new(), &cfg, PW_KEEP_TAPE_BYTES);
+        assert!(ok_b && tape_b.is_some());
+        stage.tape.set(tape_b);
+
+        assert!(stage.shared_candidate(&dict).is_none());
+        let (id, local) = stage.finish_local();
+        assert_eq!(id, REPR_PRED_WRT);
+        assert_eq!(local.len(), local_len);
+        assert_eq!(auto_repr_decode(id, &local).unwrap(), prose_a);
+    }
+
+    #[test]
+    fn pw_stage_shared_candidate_skips_when_not_shorter_than_local() {
+        let prose = crate::wrt::test_data::english(200_000);
+        let cfg = lz_pw_config();
+
+        // Build a shared dictionary dominated by synthetic words so `prose` still saves >5%
+        // against the shared dictionary, yet stays larger than its local PW stream.
+        let mut dict_text = Vec::with_capacity(400_000);
+        for i in 0..30_000u32 {
+            let w = format!("qqzz{:04} ", i % 260);
+            dict_text.extend_from_slice(w.as_bytes());
+        }
+        dict_text.extend_from_slice(&prose[..80_000]);
+        let dict = pred_wrt::SharedPwDict::build(&dict_text, &cfg).expect("shared dict");
+
+        let stage = PwStage::new(
+            prose.clone(),
+            REPR_PRED_WRT,
+            PwFallback::Keep(REPR_NONE),
+            cfg,
+            true,
+        );
+        let local_len = stage.local_len().expect("local PW");
+
+        let mut shared_out = Vec::new();
+        assert!(
+            pred_wrt::encode_with_shared_dict(&prose, &mut shared_out, &dict),
+            "shared encode must clear 5% gate to exercise the length check"
+        );
+        assert!(
+            shared_out.len() >= local_len,
+            "shared={} local={}",
+            shared_out.len(),
+            local_len
+        );
+
+        assert!(stage.shared_candidate(&dict).is_none());
+        let (id, local) = stage.finish_local();
+        assert_eq!(id, REPR_PRED_WRT);
+        assert_eq!(local.len(), local_len);
+        assert_eq!(auto_repr_decode(id, &local).unwrap(), prose);
+    }
+
+    #[test]
+    fn test_tar_repr_codec_gating_and_opaque_span() {
+        fn build_ustar(files: &[(&str, Vec<u8>)]) -> Vec<u8> {
+            let mut archive = Vec::new();
+            for (name, body) in files {
+                let mut hdr = [0u8; 512];
+                let nb = name.as_bytes();
+                hdr[..nb.len()].copy_from_slice(nb);
+                hdr[100..108].copy_from_slice(b"0000644\0");
+                hdr[108..116].copy_from_slice(b"0000000\0");
+                hdr[116..124].copy_from_slice(b"0000000\0");
+                hdr[124..136].copy_from_slice(format!("{:011o}\0", body.len()).as_bytes());
+                hdr[136..148].copy_from_slice(b"00000000000\0");
+                hdr[148..156].fill(b' ');
+                hdr[156] = b'0';
+                hdr[257..263].copy_from_slice(b"ustar\0");
+                hdr[263..265].copy_from_slice(b"00");
+                let cksum: u64 = hdr.iter().map(|&b| u64::from(b)).sum();
+                hdr[148..156].copy_from_slice(format!("{cksum:06o}\0 ").as_bytes());
+                archive.extend_from_slice(&hdr);
+                archive.extend_from_slice(body);
+                let pad = (512 - (body.len() & 511)) & 511;
+                archive.resize(archive.len() + pad, 0);
+            }
+            archive.resize(archive.len() + 1024, 0);
+            archive
+        }
+
+        fn prose(size: usize, tag: usize) -> Vec<u8> {
+            format!("File {tag:03}: sample source prose for balanced tar gating test.\n")
+                .into_bytes()
+                .into_iter()
+                .cycle()
+                .take(size)
+                .collect()
+        }
+
+        fn rand_png(size: usize, mut seed: u64) -> Vec<u8> {
+            let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+            out.extend((0..size.saturating_sub(8)).map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                (seed >> 24) as u8
+            }));
+            out
+        }
+
+        // 1. Normal text TAR: skipped on Balanced (CODEC_BWT), kept on Turbo/High/CM.
+        // High (CODEC_FCM) uses text_mode=3 which requires >= 2 MiB text, so check >= 2 MiB too.
+        let mut normal_files: Vec<(String, Vec<u8>)> = (0..18)
+            .map(|i| (format!("src/mod_{i:02}.rs"), prose(131_072, i)))
+            .collect();
+        normal_files.push(("doc/readme.md".into(), prose(131_072, 99)));
+        let normal_ref: Vec<(&str, Vec<u8>)> =
+            normal_files.iter().map(|(n, b)| (n.as_str(), b.clone())).collect();
+        let normal_tar = build_ustar(&normal_ref);
+
+        for level in [5, 6, 7, 8, 9] {
+            let (id_opt, _) = auto_repr_encode(CODEC_BWT, level, &normal_tar);
+            let (id_own, _) = auto_repr_encode_owned(normal_tar.clone(), CODEC_BWT, level, 1);
+            assert_eq!(id_opt, REPR_NONE, "normal TAR must skip tar_repr on BWT L{level}");
+            assert_eq!(id_own, REPR_NONE, "normal TAR owned must skip tar_repr on BWT L{level}");
+        }
+        for (codec, level) in [(CODEC_LZ, 6), (CODEC_FCM, 6), (CODEC_CM, 9)] {
+            let (id_opt, enc_opt) = auto_repr_encode(codec, level, &normal_tar);
+            let (id_own, enc_own) = auto_repr_encode_owned(normal_tar.clone(), codec, level, 1);
+            assert_eq!(id_opt, REPR_TAR, "codec {codec} L{level} must keep REPR_TAR");
+            assert_eq!(id_own, REPR_TAR, "codec {codec} L{level} owned must keep REPR_TAR");
+            assert_eq!(enc_opt, enc_own);
+            assert_eq!(auto_repr_decode(id_opt, &enc_opt).unwrap(), normal_tar);
+        }
+
+        // 2. Mixed TAR with >= 25% strictly opaque group-3 payloads: kept on Balanced and exposed
+        // through `coded_span(REPR_TAR, ...)`.
+        let mut opaque_files: Vec<(String, Vec<u8>)> = (0..12)
+            .map(|i| (format!("doc/note_{i:02}.txt"), prose(4096, i)))
+            .collect();
+        for i in 0..4 {
+            opaque_files.push((format!("img/p_{i:02}.png"), rand_png(24_576, 500 + i as u64)));
+        }
+        let opaque_ref: Vec<(&str, Vec<u8>)> =
+            opaque_files.iter().map(|(n, b)| (n.as_str(), b.clone())).collect();
+        let opaque_tar = build_ustar(&opaque_ref);
+        let (id_bwt, enc_bwt) = auto_repr_encode(CODEC_BWT, 5, &opaque_tar);
+        let (id_bwt_own, enc_bwt_own) = auto_repr_encode_owned(opaque_tar.clone(), CODEC_BWT, 5, 1);
+        assert_eq!(id_bwt, REPR_TAR);
+        assert_eq!(id_bwt_own, REPR_TAR);
+        assert_eq!(enc_bwt, enc_bwt_own);
+        let span = coded_span(REPR_TAR, &enc_bwt).expect("coded_span must expose opaque g3");
+        assert_eq!(span.len(), 4 * 24_576);
+        assert_eq!(auto_repr_decode(id_bwt, &enc_bwt).unwrap(), opaque_tar);
+
+        // 3. Adversarial duplicated-ZIP TAR: must skip tar_repr on Balanced (never bypass).
+        let mut dup_zip = b"PK\x03\x04\x14\x00\x00\x00\x08\x00".to_vec();
+        dup_zip.extend_from_slice(&noise(20_000));
+        let mut dup_files: Vec<(String, Vec<u8>)> = (0..12)
+            .map(|i| (format!("doc/note_{i:02}.txt"), prose(4096, i)))
+            .collect();
+        for i in 0..4 {
+            dup_files.push((format!("zips/dup_{i:02}.zip"), dup_zip.clone()));
+        }
+        let dup_ref: Vec<(&str, Vec<u8>)> =
+            dup_files.iter().map(|(n, b)| (n.as_str(), b.clone())).collect();
+        let dup_tar = build_ustar(&dup_ref);
+        assert_eq!(auto_repr_encode(CODEC_BWT, 5, &dup_tar).0, REPR_NONE);
+        assert_eq!(auto_repr_encode_owned(dup_tar, CODEC_BWT, 5, 1).0, REPR_NONE);
+
+        // 4. Adversarial compressible-PDF TAR: must skip tar_repr on Balanced (never bypass).
+        let mut pdf = b"%PDF-1.7\n".to_vec();
+        for k in 1..=20 {
+            let body = format!("BT /F1 12 Tf (Compressible PDF line {k}) Tj ET\n").repeat(16);
+            pdf.extend_from_slice(
+                format!("{k} 0 obj\n<< /Length {} >>\nstream\n{body}endstream\nendobj\n", body.len())
+                    .as_bytes(),
+            );
+        }
+        pdf.extend_from_slice(b"trailer\n<< /Size 21 >>\n%%EOF\n");
+        let mut pdf_files: Vec<(String, Vec<u8>)> = (0..12)
+            .map(|i| (format!("doc/note_{i:02}.txt"), prose(4096, i)))
+            .collect();
+        for i in 0..4 {
+            pdf_files.push((format!("pdf/doc_{i:02}.pdf"), pdf.clone()));
+        }
+        let pdf_ref: Vec<(&str, Vec<u8>)> =
+            pdf_files.iter().map(|(n, b)| (n.as_str(), b.clone())).collect();
+        let pdf_tar = build_ustar(&pdf_ref);
+        assert_eq!(auto_repr_encode(CODEC_BWT, 5, &pdf_tar).0, REPR_NONE);
+        assert_eq!(auto_repr_encode_owned(pdf_tar, CODEC_BWT, 5, 1).0, REPR_NONE);
     }
 
     #[test]

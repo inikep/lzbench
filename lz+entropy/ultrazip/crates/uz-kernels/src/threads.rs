@@ -123,6 +123,8 @@ impl SpareThreads {
     }
 
     /// How many times [`SpareThreads::try_take`] found a free thread.
+    ///
+    /// Only tests read it. Some are in other crates, so it cannot be `#[cfg(test)]`.
     pub fn helpers_started(&self) -> usize {
         self.helpers.load(Relaxed)
     }

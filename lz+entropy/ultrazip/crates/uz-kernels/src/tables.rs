@@ -1,4 +1,7 @@
-// Exact port of src/tables.h: fixed-point logistic helpers (integer-only, bit-exact).
+//! Fixed-point logistic helpers, integer-only and bit-exact.
+//!
+//! Logistic squash/stretch convention inspired by Matt Mahoney's ZPAQ (Public Domain);
+//! 129-knot SQ table independently computed.
 
 const SQ: [u16; 129] = [
     22, 25, 28, 32, 36, 41, 47, 53, 60, 68, 77, 87, 98, 111, 126, 143, 162, 184, 208, 236, 267,
@@ -49,27 +52,29 @@ const fn build_stretch(sq: &[u16; 4096]) -> [i16; 4096] {
 static SQUASH16_T: [u16; 4096] = build_squash16();
 static STRETCH_T: [i16; 4096] = build_stretch(&SQUASH16_T);
 
-#[inline(always)]
-pub fn init() {}
-
+/// The probability, out of 65536, whose logit `ln(p / (1 - p))` is `d / 256`. `d` is clamped to
+/// `-2047..=2047`.
 #[inline(always)]
 pub fn squash16(d: i32) -> i32 {
     // After the clamp the index is in 1..=4095, so the bounds check is elided.
     SQUASH16_T[(d.clamp(-2047, 2047) + 2048) as usize] as i32
 }
 
+/// [`squash16`] out of 4096.
 #[inline(always)]
 pub fn squash(d: i32) -> i32 {
     squash16(d) >> 4
 }
 
-#[inline(always)]
+/// Inverse of [`squash`]: the lowest `d` with `squash(d) >= p`, or 2047 when there is none.
 /// `p` is a 12-bit probability (`0..4096`); it is masked to 12 bits so the lookup
-/// is statically in bounds (previously an out-of-range `p` was undefined behaviour).
+/// is statically in bounds.
+#[inline(always)]
 pub fn stretch(p: i32) -> i32 {
     STRETCH_T[(p as usize) & 4095] as i32
 }
 
+/// Golden-ratio Fibonacci hash (Donald Knuth, TAOCP Vol. 3).
 #[inline(always)]
 pub fn hash64(x: u64, bits: i32) -> u32 {
     (x.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - bits)) as u32

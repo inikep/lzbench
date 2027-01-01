@@ -1,4 +1,4 @@
-// Ultra-LZ ("UL" v7) fast LZ77 + rANS lossless compressor/decompressor.
+// Ultra-LZ ("UL" v7) fast LZ77 + Huffman/FSE (mode 2) & rANS (mode 1) lossless compressor/decompressor.
 
 #[doc(hidden)]
 pub mod audit;
@@ -7,12 +7,16 @@ pub mod fast_lz;
 pub mod rans;
 
 mod emit;
+mod fast_block;
+mod fast_opt;
 mod lit_kl;
 mod opt_block;
 mod opt_dp;
 mod opt_search;
 mod price_update;
+mod row_score;
 
+use core::hint::select_unpredictable;
 use core::mem::MaybeUninit;
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::File;
@@ -21,6 +25,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
 
 use uz_kernels::{Error, Result, SpareThreads};
+use crate::util::prefetch_t0;
+use uz_transforms::bcj::{self, BcjKind};
 use uz_transforms::repr;
 use uz_kernels::crc32::{crc32, crc32_update};
 use bt_opt::{
@@ -28,10 +34,10 @@ use bt_opt::{
     PREV2_CLS4, PRICE_SCALE,
 };
 use rans::{
-    eg_bits, get_u32, get_u64, log2_u16, put_u32, put_u64, rans4_decode_prefix_with_hist,
-    rans4_decode_with_hist,
-    rans4_encode_with_hist, rans4q_class_counts, rans4q_class_decode, rans4q_class_encode,
-    Rans2CtxDecoder, Rans2CtxScratch, RansDecTable, TableHistory,
+    byte_counts, eg_bits, get_u32, get_u64, log2_q12, log2_u16, put_u32, put_u64,
+    rans4_decode_prefix_with_hist, rans4_decode_with_hist, rans4_encode_counted,
+    rans4_encode_with_hist, rans4q_class8_counts, rans4q_class_counts, rans4q_class_decode,
+    rans4q_class_encode, Rans2CtxDecoder, Rans2CtxScratch, RansDecTable, TableEffort, TableHistory,
 };
 #[cfg(test)]
 use rans::{rans4_decode, rans4_encode};
@@ -39,17 +45,18 @@ use rans::{rans4_decode, rans4_encode};
 // One flat namespace over several files: these see this module's items through
 // `use super::*`, and each other's `pub(super)` ones through the globs below.
 use emit::*;
+use fast_opt::FastOptState;
 use lit_kl::*;
 use opt_block::*;
 pub use opt_block::turbo_helper_bytes;
 use opt_dp::*;
 use opt_search::*;
 use price_update::*;
+use row_score::*;
 
 const UL_VERSION: u8 = 7;
 const UL_HEADER: usize = 20; // "UL" | ver | flags | orig_size(8) | crc32(4) | nchunks(4)
 const FAST_BLOCK_SIZE: usize = 256 * 1024;
-const L4_BLOCK_SIZE: usize = 512 * 1024;
 const BCJ_SEG_SIZE: usize = 256 * 1024;
 
 #[cold]
@@ -115,8 +122,8 @@ fn get_varint_u32(src: &[u8], bp: &mut usize) -> Option<u32> {
 }
 
 /// Recovers a `MutexGuard` even if another thread panicked while holding the lock: the
-/// pipeline state stays structurally valid, and a worker panic is re-raised by
-/// `std::thread::scope` anyway, so poisoning must not add a second panic path.
+/// pipeline state stays structurally valid, and `crate::EndOnPanic` ends the other threads
+/// so that `std::thread::scope` can re-raise the panic. Poisoning must not add a second one.
 #[inline]
 fn lock_pipe<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -136,31 +143,7 @@ fn into_inner_pipe<T>(m: Mutex<T>) -> T {
 
 // Exact 25-bit bijective x86 E8/E9 (CALL/JMP rel32 <-> abs32) filter.
 fn should_use_bcj_x86(p: &[u8]) -> bool {
-    let n = p.len();
-    if n < 32768 {
-        return false;
-    }
-    let lim = n.min(1024 * 1024);
-    if lim < 5 {
-        return false;
-    }
-    let mut hits: usize = 0;
-    let mut total_e89: usize = 0;
-    let mut i: usize = 0;
-    while i + 5 <= lim {
-        let b = p[i];
-        if b == 0xE8 || b == 0xE9 {
-            total_e89 += 1;
-            let msb = p[i + 4];
-            if msb == 0x00 || msb == 0xFF {
-                hits += 1;
-                i += 5;
-                continue;
-            }
-        }
-        i += 1;
-    }
-    hits >= lim / 600 && hits * 100 >= total_e89 * 45
+    p.len() >= 32768 && bcj::detect(p) == Some(BcjKind::X86)
 }
 
 fn bcj_x86_encode(p: &mut [u8]) {
@@ -240,7 +223,8 @@ const OFF_TABLES: [OffEntry; 64] = {
 };
 
 // Packed u32 per token:
-// bits [0..1] = llc, [2..5] = mlc, [6..8] = otype, [9] = is_shortrep, [10..11] = off_ctx (ls = mlc.min(3)).
+// bits [0..1] = llc, [2..5] = mlc, [6..8] = otype, [9] = is_shortrep, [10..13] = match length (13 =
+// escaped, 1 = short repeat), [16..17] = off_ctx (ls = mlc.min(3)).
 const TOK_LUT: [u32; 256] = {
     let mut entry = [0u32; 256];
     let mut t = 0;
@@ -250,16 +234,16 @@ const TOK_LUT: [u32; 256] = {
         let mlc = rem >> 2;
         let llc = rem & 3;
         let ls = if mlc < 3 { mlc } else { 3 };
-        entry[t] = llc | (mlc << 2) | (ot << 6) | (ls << 10);
+        entry[t] = llc | (mlc << 2) | (ot << 6) | ((mlc + 2) << 10) | (ls << 16);
         t += 1;
     }
     while t < 244 {
         let llc = (t - 240) as u32;
-        entry[t] = llc | (1u32 << 9);
+        entry[t] = llc | (1u32 << 9) | (1u32 << 10);
         t += 1;
     }
     while t < 256 {
-        entry[t] = (4u32 << 6) | (3u32 << 10);
+        entry[t] = (4u32 << 6) | (2u32 << 10) | (3u32 << 16);
         t += 1;
     }
     entry
@@ -319,28 +303,6 @@ impl BitWriter {
         self.bits = 0;
         self.acc = 0;
     }
-}
-
-/// `bits`-wide hash of the 4 bytes at `p` (result `< 1 << bits`).
-///
-/// # Safety
-/// `p` must be valid for reads of 4 bytes.
-#[inline(always)]
-unsafe fn hash4(p: *const u8, bits: u32) -> usize {
-    // SAFETY: caller guarantees `p` is valid for 4 bytes.
-    let v = unsafe { load_u32_le(p) };
-    (v.wrapping_mul(2654435761u32) >> (32 - bits)) as usize
-}
-
-/// `bits`-wide hash of the 5 bytes at `p` (result `< 1 << bits`); performs an 8-byte load.
-///
-/// # Safety
-/// `p` must be valid for reads of 8 bytes.
-#[inline(always)]
-unsafe fn hash5(p: *const u8, bits: u32) -> usize {
-    // SAFETY: caller guarantees `p` is valid for 8 bytes.
-    let v = unsafe { load_u64_le(p) } & 0x00FF_FFFF_FFFFu64;
-    (v.wrapping_mul(889523592379u64) >> (64 - bits)) as usize
 }
 
 /// Length of the common prefix of `a[..]` and `b[..end - b]`.
@@ -409,6 +371,7 @@ struct LitModeHistScratch {
     kl_maps: [[u8; 256]; 5],
     kl_o2_maps: [[u8; 1024]; 3],
     kl_nz_sym: Box<[u8; 65536]>,
+    costs: ParseCosts,
 }
 
 fn boxed_zero_2d_u32<const R: usize>() -> Box<[[u32; 256]; R]> {
@@ -431,6 +394,7 @@ impl LitModeHistScratch {
                 .into_boxed_slice()
                 .try_into()
                 .expect("65536 bytes"),
+            costs: ParseCosts::default(),
         })
     }
 
@@ -507,7 +471,7 @@ struct BlockLimits {
     seqs: usize,
     /// Sequences that carry a new offset.
     offs: usize,
-    /// Levels 4..=9 try every literal mode and split offsets into an align4 stream.
+    /// Levels 6..=9 try every literal mode and split offsets into an align4 stream.
     all_lit_modes: bool,
     /// Coded block bytes before the raw fallback is taken.
     coded: usize,
@@ -520,18 +484,13 @@ impl BlockLimits {
     // literals with a length slot every third byte (1.82 bytes per byte), or the shortest
     // sequences with a new offset.
 
-    /// Levels 1..=3: a sequence spans 2 bytes or more, 4 with a new offset
+    /// Fast blocks (levels 1..=5): a sequence spans 2 bytes or more, 4 with a new offset
     /// (1.52 + 1.27 + 25 bits per 4 bytes, plus length slots: 1.6 bytes per byte).
     const fn fast(blk: usize) -> Self {
         Self { blk, seqs: blk / 2, offs: blk / 4, all_lit_modes: false, coded: 2 * blk }
     }
 
-    /// Level 4: same sequence shapes, with the align4 stream (1.9 bytes per byte).
-    const fn hc4(blk: usize) -> Self {
-        Self { blk, seqs: blk / 2, offs: blk / 4, all_lit_modes: true, coded: 2 * blk }
-    }
-
-    /// Levels 5..=9: short reps span 1 byte, a new offset 2 bytes or more
+    /// Levels 6..=9: short reps span 1 byte, a new offset 2 bytes or more
     /// (1.52 + 2 * 1.27 + 25 bits per 2 bytes, plus length slots: 3.7 bytes per byte).
     const fn opt(blk: usize) -> Self {
         Self { blk, seqs: blk, offs: blk / 2, all_lit_modes: true, coded: blk / 4 * 15 + 16 }
@@ -550,10 +509,12 @@ impl BlockLimits {
 
     /// Bytes `BlockBuffers::reserve` and the sequence list hold for these limits.
     const fn bytes(&self) -> usize {
+        // A fast block's own lists are charged by its encoder and parser.
+        let seq_list = if self.all_lit_modes { self.seqs * core::mem::size_of::<Seq>() } else { 0 };
         let lit_arrays = if self.all_lit_modes { 5 } else { 1 };
         let lit_streams = if self.all_lit_modes { 2 } else { 1 };
         let align4 = if self.all_lit_modes { self.offs } else { 0 };
-        self.seqs * core::mem::size_of::<Seq>()
+        seq_list
             + lit_arrays * self.blk
             + self.seqs
             + 4 * self.offs
@@ -724,196 +685,6 @@ fn score_row_with_prev<const PROB_BITS: u32, const CLASS: bool>(
     prev: Option<&[u16]>,
 ) -> f64 {
     score_row_with_prev_loss::<PROB_BITS, CLASS>(cnt, tot, prev).0
-}
-
-// These products dominate the cost of scoring many mostly sparse rows.
-static COUNT_LOG: std::sync::LazyLock<[f64; 1024]> = std::sync::LazyLock::new(|| {
-    core::array::from_fn(|i| if i == 0 { 0.0 } else { i as f64 * (i as f64).log2() })
-});
-
-fn score_row_with_prev_loss<const PROB_BITS: u32, const CLASS: bool>(
-    cnt: &[u32],
-    tot: u32,
-    prev: Option<&[u16]>,
-) -> (f64, f64) {
-    if tot == 0 {
-        return (1.0, 0.0);
-    }
-    let log = &*COUNT_LOG;
-    let mut escapes = 0usize;
-    let m = 1u64 << PROB_BITS;
-    let wide_threshold = u64::from(tot) * 128;
-    let mut active: usize = 0;
-    let mut first: usize = 256;
-    let mut last: usize = 0;
-    let mut ge128: usize = 0;
-    let mut sum_cl: f64 = 0.0;
-    let mut s_floor: u32 = 0;
-    let mut c_floor: u32 = 0;
-    let mut sum_cl_floor: f64 = 0.0;
-
-    let tot_f = tot as f64;
-    let lambda = tot_f / ((m as f64) * core::f64::consts::LN_2);
-    let scale = (m as f64) / tot_f;
-    let max_f = (m - 1) as f64;
-    let gap_bits = if cnt.len() <= 64 { 4.5 } else { 6.0 };
-    let mut sum_b0 = 0usize;
-    let mut sum_b1 = 0usize;
-    let mut sum_b2 = 0usize;
-    let mut last_b0 = 0usize;
-    let mut last_b1 = 0usize;
-    let mut last_b2 = 0usize;
-    let mut eg_gap1 = 0usize;
-    let mut next_sym = 0usize;
-    let mut can_reuse = prev.is_some();
-    let mut reuse_sum_cl: f64 = 0.0;
-    let mut patch_sum_cl: f64 = 0.0;
-    let mut patch_delta_sum: i32 = 0;
-    let mut patch_edits: usize = 0;
-    let mut patch_legacy_bytes: usize = 0;
-    let mut patch_bits_acc: f64 = 0.0;
-
-    for (i, &c) in cnt.iter().enumerate() {
-        let cf = f64::from(c);
-        if c != 0 {
-            if first == 256 {
-                first = i;
-            }
-            last = i;
-            active += 1;
-            let cl = log.get(c as usize).copied().unwrap_or_else(|| cf * cf.log2());
-            sum_cl += cl;
-            if u64::from(c) * m < u64::from(tot) {
-                s_floor += 1;
-                c_floor += c;
-                sum_cl_floor += cl;
-            }
-            if CLASS && PROB_BITS == 10 {
-                escapes += usize::from(u64::from(c) * m >= u64::from(tot) * 13);
-            }
-            if u64::from(c) * m >= wide_threshold {
-                ge128 += 1;
-            }
-            let approx_f = (cf * scale).round().clamp(1.0, max_f) as u32;
-            let b0 = (31 - approx_f.leading_zeros()) as usize;
-            let b1 = (31 - ((approx_f + 1) >> 1).leading_zeros()) as usize;
-            let b2 = (31 - ((approx_f + 3) >> 2).leading_zeros()) as usize;
-            sum_b0 += b0;
-            sum_b1 += b1;
-            sum_b2 += b2;
-            last_b0 = b0;
-            last_b1 = b1;
-            last_b2 = b2;
-            eg_gap1 += eg_bits((i - next_sym) as u32, 1);
-            next_sym = i + 1;
-            if let Some(p) = prev {
-                let pf = p[i];
-                let af = approx_f as u16;
-                if pf == 0 {
-                    can_reuse = false;
-                    let zz = 2 * approx_f;
-                    patch_edits += 1;
-                    patch_legacy_bytes += 2 + usize::from(af >= 64);
-                    patch_bits_acc += gap_bits + eg_bits(zz - 1, 0) as f64;
-                    patch_sum_cl += cf * log2_u16(af);
-                    patch_delta_sum += approx_f as i32;
-                } else {
-                    if can_reuse {
-                        reuse_sum_cl += cf * log2_u16(pf);
-                    }
-                    let d = (approx_f as i32) - i32::from(pf);
-                    if d != 0 {
-                        let zz = u32::from(((d << 1) ^ (d >> 31)) as u16);
-                        let eb_leg = 2 + usize::from(zz >= 128);
-                        let eb_bp = gap_bits + eg_bits(zz - 1, 0) as f64;
-                        let eb_bits = eb_bp.min((eb_leg * 8) as f64);
-                        let direct = cf * (log2_u16(af) - log2_u16(pf));
-                        if direct - lambda * (d as f64) > eb_bits {
-                            patch_edits += 1;
-                            patch_legacy_bytes += eb_leg;
-                            patch_bits_acc += eb_bp;
-                            patch_sum_cl += cf * log2_u16(af);
-                            patch_delta_sum += d;
-                        } else {
-                            patch_sum_cl += cf * log2_u16(pf);
-                        }
-                    } else {
-                        patch_sum_cl += cf * log2_u16(pf);
-                    }
-                }
-            }
-        } else if let Some(p) = prev {
-            let pf = p[i];
-            if pf > 0 {
-                let zz = 2 * u32::from(pf) - 1;
-                let eb_leg = 2 + usize::from(pf > 64);
-                let eb_bp = gap_bits + eg_bits(zz - 1, 0) as f64;
-                let eb_bits = eb_bp.min((eb_leg * 8) as f64);
-                if lambda * f64::from(pf) > eb_bits {
-                    patch_edits += 1;
-                    patch_legacy_bytes += eb_leg;
-                    patch_bits_acc += eb_bp;
-                    patch_delta_sum -= i32::from(pf);
-                }
-            }
-        }
-    }
-    if active == 1 {
-        return (if CLASS && PROB_BITS == 12 { 4.0 + tot_f * 0.000044 } else { 2.0 }, 0.0);
-    }
-    let log_tot = tot_f.log2();
-    let shannon_bits = tot_f * log_tot - sum_cl;
-    let floor_loss_bits = if s_floor > 0 && c_floor < tot && (s_floor as u64) < m {
-        let cf_tot = f64::from(c_floor);
-        let c_hi = f64::from(tot - c_floor);
-        let p_hi = c_hi / tot_f;
-        let q_hi = ((m - s_floor as u64) as f64) / (m as f64);
-        (cf_tot * (f64::from(PROB_BITS) - log_tot) + sum_cl_floor + c_hi * (p_hi / q_hi).log2())
-            .max(0.0)
-    } else {
-        0.0
-    };
-    let floor_loss_bytes = floor_loss_bits * 0.125;
-    let ent_bytes = shannon_bits * 0.125;
-    let sparse = 2 + active * 2 + ge128;
-    let dense = 3 + (last - first + 1) + ge128;
-    let mut bytes = sparse.min(dense);
-    if CLASS && PROB_BITS == 10 && cnt.len() == 256 {
-        bytes = bytes.min(33 + active.div_ceil(2) + escapes);
-    }
-    let act1 = active - 1;
-    let eg_f0 = 2 * (sum_b0 - last_b0) + act1;
-    let eg_f1 = 2 * (sum_b1 - last_b1) + 2 * act1;
-    let eg_f2 = 2 * (sum_b2 - last_b2) + 3 * act1;
-    let min_eg_f = eg_f0.min(eg_f1).min(eg_f2);
-    let m7_bm = 2 + cnt.len().div_ceil(8) + min_eg_f.div_ceil(8);
-    let m7_sp = 3 + (eg_gap1 + min_eg_f).div_ceil(8);
-    let m7_dn = 4 + ((last - first - 1) + min_eg_f).div_ceil(8);
-    bytes = bytes.min(m7_bm).min(m7_sp).min(m7_dn);
-    let fresh = ent_bytes + (bytes as f64) + (active as f64) * 0.05;
-    if prev.is_none() {
-        return (fresh, floor_loss_bytes);
-    }
-    let reuse = if can_reuse {
-        (tot_f * f64::from(PROB_BITS) - reuse_sum_cl) * 0.125 + 1.0
-    } else {
-        f64::INFINITY
-    };
-    let patch = if patch_edits > 0 {
-        let legacy_p_bytes = 2 + patch_legacy_bytes;
-        let bp_p_bytes = if patch_edits >= 2 {
-            2 + ((2.0 + (patch_bits_acc - 2.0).max(0.0)) * 0.125).ceil() as usize
-        } else {
-            usize::MAX
-        };
-        let est_p_bytes = legacy_p_bytes.min(bp_p_bytes);
-        (tot_f * f64::from(PROB_BITS) - patch_sum_cl + lambda * (patch_delta_sum as f64)) * 0.125
-            + (est_p_bytes as f64)
-            + (active as f64) * 0.05
-    } else {
-        f64::INFINITY
-    };
-    (fresh.min(reuse).min(patch), floor_loss_bytes)
 }
 
 fn class_bytes_loss<const PROB_BITS: u32>(
@@ -1163,88 +934,78 @@ fn score_map_rows_loss<const PROB_BITS: u32>(
     score_ctx_rows_loss::<PROB_BITS>(&rows[..nctx], &row_tots[..nctx], prev_pb, prev_rows)
 }
 
-/// Levels 1..=3: codes `bb.lits` in literal mode 7 into `bb.lit_enc[0]` when that is
-/// estimated smaller than order 0, and returns whether it did. Mode 7 is the quartered class
-/// coder: the context of a literal is the class of the literal before it in the literal
-/// stream, not of the byte before it in the block, so that the decoder gets all the
-/// literals in one pass ahead of the sequences, as it does at order 0.
-fn encode_quartered_literals(bb: &mut BlockBuffers) -> (bool, bool) {
-    // A binary tree of histograms. Row 1 is order zero, rows k..2*k
-    // are the k classes. Pooling preserves the four chain boundaries.
-    const MIN_SHIFT: u32 = 4;
-    const LEAVES: usize = 256 >> MIN_SHIFT;
-    let mut tree = [[0u32; 256]; 2 * LEAVES];
-    rans4q_class_counts(&bb.lits, MIN_SHIFT, &mut tree[LEAVES..]);
-    for parent in (1..LEAVES).rev() {
-        let (prefix, children) = tree.split_at_mut(2 * parent);
-        for (sum, (&a, &b)) in prefix[parent].iter_mut().zip(children[0].iter().zip(&children[1])) {
-            *sum = a + b;
+/// Expected size, in 1/4096 bit, of the symbols `counts` tells and of their tables, when every
+/// column has its own table of `1 << PROB_BITS` units.
+fn score_columns<const PROB_BITS: u32, const K: usize>(counts: &[[u32; K]; 256]) -> u64 {
+    /// What a symbol adds to a table, seen on the tables of levels 1 to 3.
+    const TABLE_BITS: u32 = 6 * 4096;
+    /// `4096 / ln(2)`.
+    const NATS: u32 = 5909;
+    let mut totals = [0; K];
+    for row in counts {
+        for (total, &c) in totals.iter_mut().zip(row) {
+            *total += c;
         }
     }
-    let n_lits = bb.lits.len() as u32;
-    let allow_hp = bb.lits.len() >= 16384;
-    let prev11 = (bb.hist.lit01_pb == 11).then_some(&bb.hist.lit01[..]);
-    let (mut best, loss11) = score_ctx_bytes_loss::<11, false>(&tree[1], n_lits, prev11);
-    let mut best_hp = false;
-    if allow_hp && loss11 >= 16.0 {
-        let prev12 = (bb.hist.lit01_pb == 12).then_some(&bb.hist.lit01[..]);
-        let (b12, loss12) = score_ctx_bytes_loss::<12, false>(&tree[1], n_lits, prev12);
-        let net_gain = (best + loss11) - (b12 + loss12);
-        let margin = if bb.hist.lit01_pb == 11 { 24.0 } else { 8.0 };
-        if net_gain > margin {
-            best -= net_gain;
-            best_hp = true;
+    let logs = totals.map(log2_q12);
+    let units = totals.map(|total| total >> PROB_BITS);
+    let mut size = 0;
+    for row in counts {
+        if row.iter().all(|&c| c == 0) {
+            continue;
+        }
+        for ((&c, &log), &unit) in row.iter().zip(&logs).zip(&units) {
+            // A symbol under one unit takes a whole one, at the expense of the others.
+            let bits = (log - log2_q12(c)).min(4096 * PROB_BITS);
+            let extra = unit.saturating_sub(c) * NATS + TABLE_BITS;
+            size += u64::from(c) * u64::from(bits) + u64::from(if c != 0 { extra } else { 0 });
         }
     }
-    let mut shift = 0;
-    for s in (MIN_SHIFT..=7).rev() {
-        let k = 256 >> s;
-        let (b10, loss10) =
-            class_bytes_loss::<10>(&tree[k..2 * k], &bb.hist.lit_ctx_pb, &bb.hist.lit_ctx);
-        let (s_est, s_hp) =
-            select_hp_cand(k, b10, loss10, allow_hp, &bb.hist.lit_ctx_pb, |_| {
-                class_bytes_loss::<12>(&tree[k..2 * k], &bb.hist.lit_ctx_pb, &bb.hist.lit_ctx)
-            });
-        if s_est < best {
-            best = s_est;
-            shift = s;
-            best_hp = s_hp;
-        }
-    }
-    if shift == 0 {
-        return (false, best_hp);
-    }
-    let k = 256 >> shift;
-    bb.lit_enc[0].push(shift as u8);
-    let prev = Some((&bb.hist.lit_ctx_pb, &bb.hist.lit_ctx));
-    let next = Some((&mut bb.pending_hist.lit_ctx_pb, &mut bb.pending_hist.lit_ctx));
-    if best_hp {
-        rans4q_class_encode::<12>(
-            &bb.lits,
-            shift,
-            &tree[k..2 * k],
-            &mut bb.lit_enc[0],
-            &mut bb.rans_scratch,
-            &mut bb.rans_ctx_scratch,
-            prev,
-            next,
-        );
-    } else {
-        rans4q_class_encode::<10>(
-            &bb.lits,
-            shift,
-            &tree[k..2 * k],
-            &mut bb.lit_enc[0],
-            &mut bb.rans_scratch,
-            &mut bb.rans_ctx_scratch,
-            prev,
-            next,
-        );
-    }
-    (true, best_hp)
+    size
 }
 
-#[derive(Clone, Copy)]
+/// How the literals of a block of levels 1 to 4 are coded, with the counts of the tables.
+#[allow(clippy::large_enum_variant)] // One at a time, on the stack.
+enum LitPlan {
+    /// Mode 0: one table for all, of 12 bits with `high_prec` and of 11 without.
+    Order0 { counts: [u32; 256], high_prec: bool },
+    /// Mode 7, the quartered class coder, with 8 classes: the context of a literal is the class
+    /// of the literal before it in the literal stream, not of the byte before it in the block, so
+    /// that the decoder gets all the literals in one pass ahead of the sequences, as in mode 0.
+    Classes([[u32; 256]; 8]),
+}
+
+/// Chooses between modes 0 and 7 for `lits`. Returns the plan and the bytes it should take.
+// Mode 7 with 4 classes too: under 0.01 % smaller at levels 1 to 3 on Silesia, enwik8 and 188
+// other files.
+fn plan_literals(lits: &[u8]) -> (LitPlan, usize) {
+    let by_class = (lits.len() >= FAST_CLASS_MIN_LITS).then(|| rans4q_class8_counts(lits));
+    let counts = match &by_class {
+        Some(rows) => rows.map(|row| row.iter().sum()),
+        None => byte_counts(lits),
+    };
+    let columns = counts.map(|c| [c]);
+    // The larger tables and mode 7 take longer to decode: they are for literals they make 1/64
+    // smaller.
+    let mut size = score_columns::<11, 1>(&columns);
+    let size12 = score_columns::<12, 1>(&columns);
+    let high_prec = size12 < size - size / 64;
+    if high_prec {
+        size = size12;
+    }
+    let mut plan = LitPlan::Order0 { counts, high_prec };
+    if let Some(by_class) = by_class {
+        let classes = score_columns::<10, 8>(&by_class);
+        if classes < size - size / 64 {
+            let row = |class: usize| core::array::from_fn(|s| by_class[s][class]);
+            plan = LitPlan::Classes(core::array::from_fn(row));
+            size = classes;
+        }
+    }
+    (plan, (size >> 15) as usize)
+}
+
+#[derive(Clone, Copy, PartialEq)]
 enum LitKind {
     Order0Raw,
     Order0Sub,
@@ -1286,11 +1047,88 @@ impl LitKind {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct LitCand {
     est: f64,
     kind: LitKind,
     high_prec: bool,
+}
+
+/// Candidates to code the literals of a block, in the order they are compared.
+#[derive(Clone, Copy)]
+struct LitCands {
+    list: [LitCand; 36],
+    n: usize,
+}
+
+impl Default for LitCands {
+    fn default() -> Self {
+        let none = LitCand { est: f64::INFINITY, kind: LitKind::Order0Raw, high_prec: false };
+        Self { list: [none; 36], n: 0 }
+    }
+}
+
+impl LitCands {
+    fn get(&self) -> &[LitCand] {
+        &self.list[..self.n]
+    }
+
+    fn push(&mut self, cand: LitCand) {
+        self.list[self.n] = cand;
+        self.n += 1;
+    }
+
+    /// Adds the candidates `score_topk_splits` makes for `cuts` of `max_k` rows. `known` has them
+    /// all, some under the name of a larger cut that keeps as many rows.
+    fn push_cuts(&mut self, known: &[LitCand], max_k: usize, cuts: &[usize]) {
+        let mut last = usize::MAX;
+        for &cut in cuts {
+            let kk = max_k.min(cut);
+            if kk == last {
+                continue;
+            }
+            last = kk;
+            let same = |c: &&LitCand| match c.kind {
+                LitKind::TopKRaw(cut) | LitKind::TopKSub(cut) => max_k.min(usize::from(cut)) == kk,
+                _ => false,
+            };
+            let mut cand = *known.iter().find(same).expect("a cut the price update scored");
+            if let LitKind::TopKRaw(c) | LitKind::TopKSub(c) = &mut cand.kind {
+                *c = cut as u8;
+            }
+            self.push(cand);
+        }
+    }
+}
+
+/// What a price update made of the last parse of a block. The emission of this parse chooses from
+/// the same candidates, scored against the same tables of the block before.
+#[derive(Default)]
+struct ParseCosts {
+    /// All candidates of the update, whose maps are in `kl_maps` and `kl_o2_maps`.
+    lits: LitCands,
+    /// Top-K candidates, for every cut the emission may compare.
+    topk_raw: LitCands,
+    /// The same for sub-literals. Empty where these are too dear for the update to look at.
+    topk_sub: LitCands,
+    /// The plan for 512 tokens or more, and whether it could take the previous byte.
+    toks: Option<(bool, TokPlan)>,
+}
+
+/// Cuts of the top-K candidates the emission compares for `n_lits` literals.
+const fn raw_cuts(n_lits: usize) -> &'static [usize] {
+    if n_lits >= 24576 {
+        &[63, 47, 31, 15]
+    } else if n_lits >= 8192 {
+        &[31, 15]
+    } else {
+        &[15]
+    }
+}
+
+/// The same for sub-literals.
+const fn sub_cuts(n_lits: usize) -> &'static [usize] {
+    if n_lits >= 16384 { &[31, 15] } else { &[15] }
 }
 
 #[inline(always)]
@@ -1634,8 +1472,8 @@ fn encode_ctx_adaptive(
     let next = Some((next_pb, next_rows));
     match pb {
         10 => rans::encode_ctx::<10, true>(syms, ctxs, nctx, out, scratch_u16, ctx_scratch, prev, next),
-        11 => rans::encode_ctx::<11, true>(syms, ctxs, nctx, out, scratch_u16, ctx_scratch, prev, next),
-        12 => rans::encode_ctx::<12, true>(syms, ctxs, nctx, out, scratch_u16, ctx_scratch, prev, next),
+        11 => rans::encode_ctx::<11, false>(syms, ctxs, nctx, out, scratch_u16, ctx_scratch, prev, next),
+        12 => rans::encode_ctx::<12, false>(syms, ctxs, nctx, out, scratch_u16, ctx_scratch, prev, next),
         _ => unreachable!(),
     }
 }
@@ -1643,6 +1481,8 @@ fn encode_ctx_adaptive(
 #[inline]
 fn encode_lit01_adaptive(
     syms: &[u8],
+    counts: &[u32; 256],
+    effort: TableEffort,
     high_prec: bool,
     out: &mut Vec<u8>,
     scratch_u16: &mut Vec<u16>,
@@ -1654,14 +1494,23 @@ fn encode_lit01_adaptive(
     let target_pb: u8 = if high_prec { 12 } else { 11 };
     let prev0 = (hist_pb == target_pb).then_some(&hist_row[..]);
     let mut upd = false;
+    let next = Some((&mut upd, &mut next_row[..]));
     if high_prec {
-        rans4_encode_with_hist::<12>(syms, 256, out, scratch_u16, prev0, Some((&mut upd, &mut next_row[..])));
+        rans4_encode_counted::<12>(syms, counts, effort, out, scratch_u16, prev0, next);
     } else {
-        rans4_encode_with_hist::<11>(syms, 256, out, scratch_u16, prev0, Some((&mut upd, &mut next_row[..])));
+        rans4_encode_counted::<11>(syms, counts, effort, out, scratch_u16, prev0, next);
     }
     if upd {
         *next_pb = target_pb;
     }
+}
+
+/// Sorts active order-2 states by descending count, breaking ties by state index.
+#[inline(never)]
+fn sort_o2_by_count(active: &mut [u16], o2_tot: &[u32; 1024]) {
+    active.sort_unstable_by(|&a, &b| {
+        o2_tot[b as usize].cmp(&o2_tot[a as usize]).then(a.cmp(&b))
+    });
 }
 
 /// Evaluates Order-2 clustered raw literal candidates (`0xC1` sticky and `0xC2..=0xC4` fresh
@@ -1743,9 +1592,7 @@ fn eval_o2_lit_cands(
     if n_act_o2 <= 16 {
         return;
     }
-    active_o2[..n_act_o2].sort_unstable_by(|&a, &b| {
-        o2_tot[b as usize].cmp(&o2_tot[a as usize]).then(a.cmp(&b))
-    });
+    sort_o2_by_count(&mut active_o2[..n_act_o2], &o2_tot);
     let n_direct = if n_act_o2 <= 256 { n_act_o2 } else { 255 };
     let mut state_slot = [u8::MAX; 1024];
     let mut slot_rep = [0u16; 256];
@@ -1879,246 +1726,425 @@ fn eval_o2_lit_cands(
     }
 }
 
-/// Codes `bb.lits` into one of the `bb.lit_enc` slots and returns `(lit_mode, slot, sub_cfg, high_prec)`.
-/// When `lit_effort != 0`, analytically scores all candidates from histograms
-/// (quantized Shannon entropy + exact table bytes + stream overhead) and only runs full rANS
-/// encoding on top-1 (if margin > 32 B) or top-2 winners.
-fn encode_literals(
-    lit_effort: u8,
-    prev_cnt: &[u32; 256],
-    bb: &mut BlockBuffers,
-) -> (usize, usize, u8, bool) {
-    *bb.pending_hist = (*bb.hist).clone();
-    let mut best_lit_mode: usize = 0;
-    let mut best_lit_slot: usize = 0;
-    let mut best_lit_sub_cfg: u8 = 0;
-    let mut best_lit_high_prec = false;
-    if lit_effort == 0 || bb.lits.len() < 64 {
-        bb.lit_enc[0].clear();
-        if lit_effort == 0 && bb.lits.len() >= FAST_CLASS_MIN_LITS {
-            let (quartered, hp) = encode_quartered_literals(bb);
-            if quartered {
-                return (7, 0, 0, hp);
-            }
-            best_lit_high_prec = hp;
-        }
-        encode_lit01_adaptive(
-            &bb.lits,
-            best_lit_high_prec,
-            &mut bb.lit_enc[0],
-            &mut bb.rans_scratch,
-            bb.hist.lit01_pb,
-            &bb.hist.lit01,
-            &mut bb.pending_hist.lit01_pb,
-            &mut bb.pending_hist.lit01,
-        );
-    } else {
-        let n_lits = bb.lits.len();
-        let allow_hp_o0 = n_lits >= 4096;
-        let allow_hp = n_lits >= 8192;
-        let mut map64 = [0u8; 256];
-        let mut list64 = [0u8; 64];
-        let k63 = build_prev_ctx_map(prev_cnt, 63, &mut map64, &mut list64);
-        let k31 = k63.min(31);
-        let map32 = map64.map(|r| r.min(k31 as u8));
+/// Scores the `pos_sub` candidates.
+#[allow(clippy::too_many_arguments)]
+fn score_pos_sub_lits(
+    lits_sub: &[u8],
+    lit_prev: &[u8],
+    lit_pos4: &[u8],
+    rows64: &mut [[u32; 256]; 64],
+    hist: &TableHistory,
+    allow_hp: bool,
+    cands: &mut [LitCand],
+    ncands: &mut usize,
+) {
+    // pos4_sub pair: cfg 1 (32) -> fold 0 (16).
+    for row in &mut rows64[..32] {
+        row.fill(0);
+    }
+    let mut tots = [0u32; 64];
+    for ((&d, &prev), &p4) in lits_sub.iter().zip(lit_prev).zip(lit_pos4) {
+        let ctx = (((p4 & 3) as usize) << 3) | ((prev as usize) >> 5);
+        rows64[ctx][d as usize] += 1;
+        tots[ctx] += 1;
+    }
+    score_pos_sub_pair(
+        rows64,
+        &mut tots,
+        32,
+        [1, 0],
+        &hist.lit_ctx_pb,
+        &hist.lit_ctx,
+        allow_hp,
+        cands,
+        ncands,
+    );
+    // pos2_sub pair: cfg 3 (64) -> fold 2 (32).
+    for row in rows64.iter_mut() {
+        row.fill(0);
+    }
+    tots.fill(0);
+    for ((&d, &prev), &p4) in lits_sub.iter().zip(lit_prev).zip(lit_pos4) {
+        let ctx = (((p4 & 1) as usize) << 5) | ((prev as usize) >> 3);
+        rows64[ctx][d as usize] += 1;
+        tots[ctx] += 1;
+    }
+    score_pos_sub_pair(
+        rows64,
+        &mut tots,
+        64,
+        [3, 2],
+        &hist.lit_ctx_pb,
+        &hist.lit_ctx,
+        allow_hp,
+        cands,
+        ncands,
+    );
+}
 
-        let hs = bb.hist_scratch.get_or_insert_with(LitModeHistScratch::new);
-        hs.clear_p4_counts();
-        hs.clear_cnt256_active(prev_cnt);
-        for row in &mut hs.rows64[..=k31] {
+/// Whether the `pos_sub` candidates are worth a look after `cands`, whose first two are the
+/// order-0 ones.
+fn want_pos_sub(cands: &[LitCand], n_lits: usize) -> bool {
+    let nl_f = n_lits as f64;
+    let (b0, b1) = (cands[0].est, cands[1].est);
+    let best_raw = cands
+        .iter()
+        .filter(|c| {
+            !matches!(
+                c.kind,
+                LitKind::Order0Sub
+                    | LitKind::TopKSub(_)
+                    | LitKind::KlStickySub(_)
+                    | LitKind::KlFreshSub(_, _)
+            )
+        })
+        .map(|c| c.est)
+        .fold(f64::INFINITY, f64::min);
+    b1 <= best_raw + nl_f * 0.12 && b1 <= b0 + nl_f * 0.10
+}
+
+/// The candidates of `score_lit_cands`, in its order, for the literals of the parse the last price
+/// update counted: most of them from what that update kept.
+fn lit_cands_from_update(
+    prev_cnt: &[u32; 256],
+    k63: usize,
+    map32: &[u8; 256],
+    list64: &[u8; 64],
+    bb: &mut BlockBuffers,
+) -> LitCands {
+    let n_lits = bb.lits.len();
+    let allow_hp = n_lits >= 8192;
+    let k31 = k63.min(31);
+    let hs = bb.hist_scratch.as_mut().expect("scratch");
+    let LitModeHistScratch { rows64, costs, .. } = &mut **hs;
+    let known = costs.lits.get();
+    let mut out = LitCands::default();
+    out.push(known[0]);
+    out.push(known[1]);
+    if costs.topk_sub.n > 0 {
+        out.push_cuts(costs.topk_sub.get(), k31, sub_cuts(n_lits));
+    } else {
+        for row in &mut rows64[..=k31] {
             row.fill(0);
         }
-
-        let mut cnt_o0 = [0u32; 256];
-        let mut cnt_sub = [0u32; 256];
-        let mut tot_p4raw = [0u32; 32];
-
-        let lit_rows = bb
-            .lits
-            .iter()
-            .zip(&bb.lits_sub)
-            .zip(bb.lit_prev.iter().zip(&bb.lit_pos4));
-        for ((&c, &d), (&prev, &p4)) in lit_rows {
-            let (c, d, prev, p4) = (c as usize, d as usize, prev as usize, (p4 & 3) as usize);
-            cnt_o0[c] += 1;
-            cnt_sub[d] += 1;
-            hs.cnt256[prev][c] += 1;
-            hs.rows64[map32[prev] as usize][d] += 1;
-            let p4r = (p4 << 3) | (prev >> 5);
-            hs.cnt_p4raw[p4r][c] += 1;
-            tot_p4raw[p4r] += 1;
+        for (&d, &prev) in bb.lits_sub.iter().zip(&bb.lit_prev) {
+            rows64[usize::from(map32[usize::from(prev)])][usize::from(d)] += 1;
         }
-
-        let mut cands = [LitCand {
-            est: f64::INFINITY,
-            kind: LitKind::Order0Raw,
-            high_prec: false,
-        }; 36];
-        let mut ncands: usize = 0;
-
-        let (b0, hp0) = score_order0_adaptive(
-            &cnt_o0,
-            n_lits as u32,
-            bb.hist.lit01_pb,
-            &bb.hist.lit01,
-            allow_hp_o0,
-        );
-        let (b1, hp1) = score_order0_adaptive(
-            &cnt_sub,
-            n_lits as u32,
-            bb.hist.lit01_pb,
-            &bb.hist.lit01,
-            allow_hp_o0,
-        );
-        cands[ncands] = LitCand { est: b0, kind: LitKind::Order0Raw, high_prec: hp0 };
-        ncands += 1;
-        cands[ncands] = LitCand { est: b1, kind: LitKind::Order0Sub, high_prec: hp1 };
-        ncands += 1;
-
-        let sub_cuts: &[usize] = if n_lits >= 16384 { &[31, 15] } else { &[15] };
         score_topk_sub_grouped(
-            &hs.rows64[..=k31],
+            &rows64[..=k31],
             prev_cnt,
-            &list64,
+            list64,
             k31,
             n_lits as u32,
-            sub_cuts,
+            sub_cuts(n_lits),
             &bb.hist.lit_ctx_pb,
             &bb.hist.lit_ctx,
             allow_hp,
-            &mut cands,
-            &mut ncands,
+            &mut out.list,
+            &mut out.n,
         );
-
-        let raw_cuts: &[usize] = if n_lits >= 24576 {
-            &[63, 47, 31, 15]
-        } else if n_lits >= 8192 {
-            &[31, 15]
+    }
+    out.push_cuts(costs.topk_raw.get(), k63, raw_cuts(n_lits));
+    let is_o2 = |c: &LitCand| matches!(c.kind, LitKind::KlO2StickyRaw(_) | LitKind::KlO2FreshRaw(_, _));
+    let is_pos_sub = |c: &LitCand| matches!(c.kind, LitKind::PosSub(_));
+    let is_topk = |c: &LitCand| matches!(c.kind, LitKind::TopKRaw(_) | LitKind::TopKSub(_));
+    known[2..].iter().filter(|c| !is_o2(c) && !is_pos_sub(c) && !is_topk(c)).for_each(|&c| out.push(c));
+    // The update compared fewer top-K cuts: now and then only one of the two wants `pos_sub`.
+    if want_pos_sub(out.get(), n_lits) {
+        if known.iter().any(is_pos_sub) {
+            known.iter().filter(|c| is_pos_sub(c)).for_each(|&c| out.push(c));
         } else {
-            &[15]
-        };
-        score_topk_splits(
-            &hs.cnt256,
-            prev_cnt,
-            &map64,
-            &list64,
-            k63,
-            raw_cuts,
+            score_pos_sub_lits(
+                &bb.lits_sub, &bb.lit_prev, &bb.lit_pos4, rows64, &bb.hist, allow_hp, &mut out.list, &mut out.n,
+            );
+        }
+    }
+    known.iter().filter(|c| is_o2(c)).for_each(|&c| out.push(c));
+    out
+}
+
+/// Scores every candidate for `bb.lits` from histograms of them.
+fn score_lit_cands(
+    lit_effort: u8,
+    prev_cnt: &[u32; 256],
+    k63: usize,
+    map64: &[u8; 256],
+    map32: &[u8; 256],
+    list64: &[u8; 64],
+    bb: &mut BlockBuffers,
+) -> LitCands {
+    let n_lits = bb.lits.len();
+    let allow_hp_o0 = n_lits >= 4096;
+    let allow_hp = n_lits >= 8192;
+    let k31 = k63.min(31);
+    let hs = bb.hist_scratch.get_or_insert_with(LitModeHistScratch::new);
+    hs.clear_p4_counts();
+    hs.clear_cnt256_active(prev_cnt);
+    for row in &mut hs.rows64[..=k31] {
+        row.fill(0);
+    }
+
+    let mut cnt_o0 = [0u32; 256];
+    let mut cnt_sub = [0u32; 256];
+    let mut tot_p4raw = [0u32; 32];
+
+    let lit_rows = bb
+        .lits
+        .iter()
+        .zip(&bb.lits_sub)
+        .zip(bb.lit_prev.iter().zip(&bb.lit_pos4));
+    for ((&c, &d), (&prev, &p4)) in lit_rows {
+        let (c, d, prev, p4) = (c as usize, d as usize, prev as usize, (p4 & 3) as usize);
+        cnt_o0[c] += 1;
+        cnt_sub[d] += 1;
+        hs.cnt256[prev][c] += 1;
+        hs.rows64[map32[prev] as usize][d] += 1;
+        let p4r = (p4 << 3) | (prev >> 5);
+        hs.cnt_p4raw[p4r][c] += 1;
+        tot_p4raw[p4r] += 1;
+    }
+
+    let LitCands { list: mut cands, n: mut ncands } = LitCands::default();
+
+    let (b0, hp0) = score_order0_adaptive(
+        &cnt_o0,
+        n_lits as u32,
+        bb.hist.lit01_pb,
+        &bb.hist.lit01,
+        allow_hp_o0,
+    );
+    let (b1, hp1) = score_order0_adaptive(
+        &cnt_sub,
+        n_lits as u32,
+        bb.hist.lit01_pb,
+        &bb.hist.lit01,
+        allow_hp_o0,
+    );
+    cands[ncands] = LitCand { est: b0, kind: LitKind::Order0Raw, high_prec: hp0 };
+    ncands += 1;
+    cands[ncands] = LitCand { est: b1, kind: LitKind::Order0Sub, high_prec: hp1 };
+    ncands += 1;
+
+    score_topk_sub_grouped(
+        &hs.rows64[..=k31],
+        prev_cnt,
+        list64,
+        k31,
+        n_lits as u32,
+        sub_cuts(n_lits),
+        &bb.hist.lit_ctx_pb,
+        &bb.hist.lit_ctx,
+        allow_hp,
+        &mut cands,
+        &mut ncands,
+    );
+
+    score_topk_splits(
+        &hs.cnt256,
+        prev_cnt,
+        map64,
+        list64,
+        k63,
+        raw_cuts(n_lits),
+        &bb.hist.lit_ctx_pb,
+        &bb.hist.lit_ctx,
+        false,
+        allow_hp,
+        &mut cands,
+        &mut ncands,
+    );
+
+    let (b_p4, loss_p4) =
+        score_ctx_rows_loss::<10>(&hs.cnt_p4raw, &tot_p4raw, &bb.hist.lit_ctx_pb, &bb.hist.lit_ctx);
+    let (est_p4, hp_p4) =
+        select_hp_cand(32, b_p4, loss_p4, allow_hp, &bb.hist.lit_ctx_pb, |_| {
+            score_ctx_rows_loss::<11>(
+                &hs.cnt_p4raw,
+                &tot_p4raw,
+                &bb.hist.lit_ctx_pb,
+                &bb.hist.lit_ctx,
+            )
+        });
+    cands[ncands] = LitCand { est: est_p4, kind: LitKind::Pos4Raw, high_prec: hp_p4 };
+    ncands += 1;
+
+    // Mode 6 (raw, class of prev >> shift): fold cnt256 into hs.rows64 for shift 2..=5.
+    for c in 0..64 {
+        let mut row = [0u32; 256];
+        for p in c * 4..(c + 1) * 4 {
+            if prev_cnt[p] == 0 {
+                continue;
+            }
+            let src = &hs.cnt256[p];
+            for s in 0..256 {
+                row[s] += src[s];
+            }
+        }
+        hs.rows64[c] = row;
+    }
+    for shift in 2..=5u8 {
+        let classes = 256usize >> shift;
+        if shift > 2 {
+            for c in 0..classes {
+                let lo = hs.rows64[2 * c];
+                let hi = hs.rows64[2 * c + 1];
+                for (dst, (a, b)) in hs.rows64[c].iter_mut().zip(lo.iter().zip(&hi)) {
+                    *dst = a + b;
+                }
+            }
+        }
+        let (b10, loss10) = class_bytes_loss::<10>(
+            &hs.rows64[..classes],
             &bb.hist.lit_ctx_pb,
             &bb.hist.lit_ctx,
-            false,
-            allow_hp,
-            &mut cands,
-            &mut ncands,
         );
-
-        let (b_p4, loss_p4) =
-            score_ctx_rows_loss::<10>(&hs.cnt_p4raw, &tot_p4raw, &bb.hist.lit_ctx_pb, &bb.hist.lit_ctx);
-        let (est_p4, hp_p4) =
-            select_hp_cand(32, b_p4, loss_p4, allow_hp, &bb.hist.lit_ctx_pb, |_| {
-                score_ctx_rows_loss::<11>(
-                    &hs.cnt_p4raw,
-                    &tot_p4raw,
+        let (est_cls, hp_cls) = select_hp_cand(
+            classes,
+            b10,
+            loss10,
+            allow_hp,
+            &bb.hist.lit_ctx_pb,
+            |pb| match pb {
+                12 => class_bytes_loss::<12>(
+                    &hs.rows64[..classes],
                     &bb.hist.lit_ctx_pb,
                     &bb.hist.lit_ctx,
-                )
-            });
-        cands[ncands] = LitCand { est: est_p4, kind: LitKind::Pos4Raw, high_prec: hp_p4 };
+                ),
+                _ => class_bytes_loss::<11>(
+                    &hs.rows64[..classes],
+                    &bb.hist.lit_ctx_pb,
+                    &bb.hist.lit_ctx,
+                ),
+            },
+        );
+        cands[ncands] = LitCand {
+            est: CTX_STREAM_OVERHEAD + est_cls,
+            kind: LitKind::ClassShift(shift),
+            high_prec: hp_cls,
+        };
         ncands += 1;
+    }
 
-        // Mode 6 (raw, class of prev >> shift): fold cnt256 into hs.rows64 for shift 2..=5.
-        for c in 0..64 {
-            let mut row = [0u32; 256];
-            for p in c * 4..(c + 1) * 4 {
-                if prev_cnt[p] == 0 {
-                    continue;
-                }
-                let src = &hs.cnt256[p];
-                for s in 0..256 {
-                    row[s] += src[s];
-                }
-            }
-            hs.rows64[c] = row;
-        }
-        for shift in 2..=5u8 {
-            let classes = 256usize >> shift;
-            if shift > 2 {
-                for c in 0..classes {
-                    let lo = hs.rows64[2 * c];
-                    let hi = hs.rows64[2 * c + 1];
-                    for (dst, (a, b)) in hs.rows64[c].iter_mut().zip(lo.iter().zip(&hi)) {
-                        *dst = a + b;
-                    }
-                }
-            }
-            let (b10, loss10) = class_bytes_loss::<10>(
-                &hs.rows64[..classes],
+    // KL-means sticky reuse + fresh clustering candidates (raw first, then sub).
+    let nl_f = n_lits as f64;
+    let max_iters = if lit_effort <= 1 { 5usize } else { 6usize };
+    if bb.hist.lit_map_valid {
+        let hn = usize::from(bb.hist.lit_map_nctx);
+        if (2..=64).contains(&hn) {
+            let (b10, loss10) = score_map_rows_loss::<10>(
+                &hs.cnt256,
+                prev_cnt,
+                &bb.hist.lit_map,
+                hn,
+                &mut hs.rows64,
                 &bb.hist.lit_ctx_pb,
                 &bb.hist.lit_ctx,
             );
-            let (est_cls, hp_cls) = select_hp_cand(
-                classes,
-                b10,
-                loss10,
-                allow_hp,
-                &bb.hist.lit_ctx_pb,
-                |pb| match pb {
-                    12 => class_bytes_loss::<12>(
-                        &hs.rows64[..classes],
-                        &bb.hist.lit_ctx_pb,
-                        &bb.hist.lit_ctx,
-                    ),
-                    _ => class_bytes_loss::<11>(
-                        &hs.rows64[..classes],
-                        &bb.hist.lit_ctx_pb,
-                        &bb.hist.lit_ctx,
-                    ),
-                },
-            );
-            cands[ncands] = LitCand {
-                est: CTX_STREAM_OVERHEAD + est_cls,
-                kind: LitKind::ClassShift(shift),
-                high_prec: hp_cls,
-            };
+            let (est_st, hp_st) =
+                select_hp_cand(hn, b10, loss10, allow_hp, &bb.hist.lit_ctx_pb, |pb| match pb {
+                    12 => score_map_rows_loss::<12>(&hs.cnt256, prev_cnt, &bb.hist.lit_map, hn, &mut hs.rows64, &bb.hist.lit_ctx_pb, &bb.hist.lit_ctx),
+                    _ => score_map_rows_loss::<11>(&hs.cnt256, prev_cnt, &bb.hist.lit_map, hn, &mut hs.rows64, &bb.hist.lit_ctx_pb, &bb.hist.lit_ctx),
+                });
+            cands[ncands] =
+                LitCand { est: est_st + 1.0, kind: LitKind::KlStickyRaw(hn as u8), high_prec: hp_st };
             ncands += 1;
         }
+    }
 
-        // KL-means sticky reuse + fresh clustering candidates (raw first, then sub).
-        let nl_f = n_lits as f64;
-        let max_iters = if lit_effort <= 1 { 5usize } else { 6usize };
-        if bb.hist.lit_map_valid {
-            let hn = usize::from(bb.hist.lit_map_nctx);
-            if (2..=64).contains(&hn) {
+    let raw_kl_specs: &[(usize, u8, usize, f64)] = if lit_effort <= 1 {
+        &[(16usize, 0u8, 4096usize, 128.0f64), (32usize, 1u8, 16384usize, 192.0f64)]
+    } else {
+        &[
+            (16usize, 0u8, 4096usize, 128.0f64),
+            (32usize, 1u8, 16384usize, 192.0f64),
+            (64usize, 2u8, 65536usize, 192.0f64),
+        ]
+    };
+    if n_lits >= 4096 && b0 <= b1 + nl_f * 0.05 {
+        let mut nz_off = [0u32; 257];
+        let mut order = [0usize; 256];
+        let n_act = prepare_kl_rows(
+            &hs.cnt256,
+            prev_cnt,
+            &mut hs.kl_nz_sym,
+            &mut nz_off,
+            &mut order,
+        );
+        for &(k, map_idx, min_lits, map_bytes) in raw_kl_specs {
+            if n_lits >= min_lits && n_act > k {
+                let warm = if bb.hist.lit_map_valid && usize::from(bb.hist.lit_map_nctx) == k
+                {
+                    Some(&bb.hist.lit_map)
+                } else {
+                    None
+                };
+                kl_means_prepared(
+                    &hs.cnt256,
+                    prev_cnt,
+                    &order[..n_act],
+                    &hs.kl_nz_sym,
+                    &nz_off,
+                    k,
+                    max_iters,
+                    warm,
+                    Some((&bb.hist.lit_ctx_pb, &bb.hist.lit_ctx)),
+                    &mut hs.rows64,
+                    &mut hs.kl_work,
+                    &mut hs.kl_maps[map_idx as usize],
+                );
                 let (b10, loss10) = score_map_rows_loss::<10>(
                     &hs.cnt256,
                     prev_cnt,
-                    &bb.hist.lit_map,
-                    hn,
+                    &hs.kl_maps[map_idx as usize],
+                    k,
                     &mut hs.rows64,
                     &bb.hist.lit_ctx_pb,
                     &bb.hist.lit_ctx,
                 );
-                let (est_st, hp_st) =
-                    select_hp_cand(hn, b10, loss10, allow_hp, &bb.hist.lit_ctx_pb, |pb| match pb {
-                        12 => score_map_rows_loss::<12>(&hs.cnt256, prev_cnt, &bb.hist.lit_map, hn, &mut hs.rows64, &bb.hist.lit_ctx_pb, &bb.hist.lit_ctx),
-                        _ => score_map_rows_loss::<11>(&hs.cnt256, prev_cnt, &bb.hist.lit_map, hn, &mut hs.rows64, &bb.hist.lit_ctx_pb, &bb.hist.lit_ctx),
+                let (est_kl, hp_kl) =
+                    select_hp_cand(k, b10, loss10, allow_hp, &bb.hist.lit_ctx_pb, |pb| match pb {
+                        12 => score_map_rows_loss::<12>(&hs.cnt256, prev_cnt, &hs.kl_maps[map_idx as usize], k, &mut hs.rows64, &bb.hist.lit_ctx_pb, &bb.hist.lit_ctx),
+                        _ => score_map_rows_loss::<11>(&hs.cnt256, prev_cnt, &hs.kl_maps[map_idx as usize], k, &mut hs.rows64, &bb.hist.lit_ctx_pb, &bb.hist.lit_ctx),
                     });
-                cands[ncands] =
-                    LitCand { est: est_st + 1.0, kind: LitKind::KlStickyRaw(hn as u8), high_prec: hp_st };
+                cands[ncands] = LitCand {
+                    est: est_kl + map_bytes,
+                    kind: LitKind::KlFreshRaw(k as u8, map_idx),
+                    high_prec: hp_kl,
+                };
                 ncands += 1;
             }
         }
+    }
 
-        let raw_kl_specs: &[(usize, u8, usize, f64)] = if lit_effort <= 1 {
-            &[(16usize, 0u8, 4096usize, 128.0f64), (32usize, 1u8, 16384usize, 192.0f64)]
-        } else {
-            &[
-                (16usize, 0u8, 4096usize, 128.0f64),
-                (32usize, 1u8, 16384usize, 192.0f64),
-                (64usize, 2u8, 65536usize, 192.0f64),
-            ]
-        };
-        if n_lits >= 4096 && b0 <= b1 + nl_f * 0.05 {
+    let hn = usize::from(bb.hist.lit_map_nctx);
+    let want_sticky_sub =
+        bb.hist.lit_map_valid && (2..=32).contains(&hn) && b1 <= b0 + nl_f * 0.15;
+    let want_fresh_sub = n_lits >= 4096 && b1 <= b0 + nl_f * 0.05;
+    if want_sticky_sub || want_fresh_sub {
+        hs.clear_cnt256_active(prev_cnt);
+        for (&d, &prev) in bb.lits_sub.iter().zip(&bb.lit_prev) {
+            hs.cnt256[prev as usize][d as usize] += 1;
+        }
+        if want_sticky_sub {
+            let (b10, loss10) = score_map_rows_loss::<10>(
+                &hs.cnt256,
+                prev_cnt,
+                &bb.hist.lit_map,
+                hn,
+                &mut hs.rows64,
+                &bb.hist.lit_ctx_pb,
+                &bb.hist.lit_ctx,
+            );
+            let (est_st, hp_st) =
+                select_hp_cand(hn, b10, loss10, allow_hp, &bb.hist.lit_ctx_pb, |pb| match pb {
+                    12 => score_map_rows_loss::<12>(&hs.cnt256, prev_cnt, &bb.hist.lit_map, hn, &mut hs.rows64, &bb.hist.lit_ctx_pb, &bb.hist.lit_ctx),
+                    _ => score_map_rows_loss::<11>(&hs.cnt256, prev_cnt, &bb.hist.lit_map, hn, &mut hs.rows64, &bb.hist.lit_ctx_pb, &bb.hist.lit_ctx),
+                });
+            cands[ncands] =
+                LitCand { est: est_st + 1.0, kind: LitKind::KlStickySub(hn as u8), high_prec: hp_st };
+            ncands += 1;
+        }
+        if want_fresh_sub {
             let mut nz_off = [0u32; 257];
             let mut order = [0usize; 256];
             let n_act = prepare_kl_rows(
@@ -2128,14 +2154,16 @@ fn encode_literals(
                 &mut nz_off,
                 &mut order,
             );
-            for &(k, map_idx, min_lits, map_bytes) in raw_kl_specs {
+            for &(k, map_idx, min_lits, map_bytes) in
+                &[(8usize, 3u8, 4096usize, 128.0f64), (16usize, 4u8, 16384usize, 128.0f64)]
+            {
                 if n_lits >= min_lits && n_act > k {
-                    let warm = if bb.hist.lit_map_valid && usize::from(bb.hist.lit_map_nctx) == k
-                    {
-                        Some(&bb.hist.lit_map)
-                    } else {
-                        None
-                    };
+                    let warm =
+                        if bb.hist.lit_map_valid && usize::from(bb.hist.lit_map_nctx) == k {
+                            Some(&bb.hist.lit_map)
+                        } else {
+                            None
+                        };
                     kl_means_prepared(
                         &hs.cnt256,
                         prev_cnt,
@@ -2160,176 +2188,92 @@ fn encode_literals(
                         &bb.hist.lit_ctx,
                     );
                     let (est_kl, hp_kl) =
-                        select_hp_cand(k, b10, loss10, allow_hp, &bb.hist.lit_ctx_pb, |pb| match pb {
-                            12 => score_map_rows_loss::<12>(&hs.cnt256, prev_cnt, &hs.kl_maps[map_idx as usize], k, &mut hs.rows64, &bb.hist.lit_ctx_pb, &bb.hist.lit_ctx),
-                            _ => score_map_rows_loss::<11>(&hs.cnt256, prev_cnt, &hs.kl_maps[map_idx as usize], k, &mut hs.rows64, &bb.hist.lit_ctx_pb, &bb.hist.lit_ctx),
+                        select_hp_cand(k, b10, loss10, allow_hp, &bb.hist.lit_ctx_pb, |_| {
+                            score_map_rows_loss::<12>(&hs.cnt256, prev_cnt, &hs.kl_maps[map_idx as usize], k, &mut hs.rows64, &bb.hist.lit_ctx_pb, &bb.hist.lit_ctx)
                         });
                     cands[ncands] = LitCand {
                         est: est_kl + map_bytes,
-                        kind: LitKind::KlFreshRaw(k as u8, map_idx),
+                        kind: LitKind::KlFreshSub(k as u8, map_idx),
                         high_prec: hp_kl,
                     };
                     ncands += 1;
                 }
             }
         }
+    }
+    if want_pos_sub(&cands[..ncands], n_lits) {
+        score_pos_sub_lits(
+            &bb.lits_sub, &bb.lit_prev, &bb.lit_pos4, &mut hs.rows64, &bb.hist, allow_hp, &mut cands, &mut ncands,
+        );
+    }
+    if lit_effort >= 2 && n_lits >= 16384 && b0 <= b1 + nl_f * 0.05 {
+        eval_o2_lit_cands(
+            &bb.lits,
+            &bb.lit_prev,
+            &bb.lit_pos4,
+            max_iters,
+            allow_hp,
+            &bb.hist,
+            hs,
+            &mut cands,
+            &mut ncands,
+        );
+    }
+    debug_assert!(ncands <= cands.len());
+    LitCands { list: cands, n: ncands }
+}
 
-        let hn = usize::from(bb.hist.lit_map_nctx);
-        let want_sticky_sub =
-            bb.hist.lit_map_valid && (2..=32).contains(&hn) && b1 <= b0 + nl_f * 0.15;
-        let want_fresh_sub = n_lits >= 4096 && b1 <= b0 + nl_f * 0.05;
-        if want_sticky_sub || want_fresh_sub {
-            hs.clear_cnt256_active(prev_cnt);
-            for (&d, &prev) in bb.lits_sub.iter().zip(&bb.lit_prev) {
-                hs.cnt256[prev as usize][d as usize] += 1;
+/// Levels 6..=9 (and mode 1 fallbacks): codes `bb.lits` into one of the `bb.lit_enc` slots and returns
+/// `(lit_mode, slot, sub_cfg, high_prec)`. Analytically scores all candidates from histograms
+/// (quantized Shannon entropy + exact table bytes + stream overhead) and only runs full rANS
+/// encoding on top-1 (if margin > 32 B) or top-2 winners. With `from_update` they are the
+/// literals of the parse the last price update counted, which scored them already.
+fn encode_literals(
+    lit_effort: u8,
+    from_update: bool,
+    prev_cnt: &[u32; 256],
+    bb: &mut BlockBuffers,
+) -> (usize, usize, u8, bool) {
+    *bb.pending_hist = (*bb.hist).clone();
+    let mut best_lit_mode: usize = 0;
+    let mut best_lit_slot: usize = 0;
+    let mut best_lit_sub_cfg: u8 = 0;
+    let mut best_lit_high_prec = false;
+    if bb.lits.len() < 64 {
+        bb.lit_enc[0].clear();
+        encode_lit01_adaptive(
+            &bb.lits,
+            &byte_counts(&bb.lits),
+            TableEffort::Full,
+            best_lit_high_prec,
+            &mut bb.lit_enc[0],
+            &mut bb.rans_scratch,
+            bb.hist.lit01_pb,
+            &bb.hist.lit01,
+            &mut bb.pending_hist.lit01_pb,
+            &mut bb.pending_hist.lit01,
+        );
+    } else {
+        let n_lits = bb.lits.len();
+        let mut map64 = [0u8; 256];
+        let mut list64 = [0u8; 64];
+        let k63 = build_prev_ctx_map(prev_cnt, 63, &mut map64, &mut list64);
+        let k31 = k63.min(31);
+        let map32 = map64.map(|r| r.min(k31 as u8));
+
+        let LitCands { list: cands, n: ncands } = if from_update {
+            let cands = lit_cands_from_update(prev_cnt, k63, &map32, &list64, bb);
+            if cfg!(debug_assertions) {
+                let maps = |bb: &BlockBuffers| bb.hist_scratch.as_ref().map(|hs| (hs.kl_maps, hs.kl_o2_maps));
+                let kept = maps(bb);
+                let scored = score_lit_cands(lit_effort, prev_cnt, k63, &map64, &map32, &list64, bb);
+                assert!(scored.get() == cands.get(), "the price update scored other literals");
+                assert!(maps(bb) == kept, "the price update left other maps");
             }
-            if want_sticky_sub {
-                let (b10, loss10) = score_map_rows_loss::<10>(
-                    &hs.cnt256,
-                    prev_cnt,
-                    &bb.hist.lit_map,
-                    hn,
-                    &mut hs.rows64,
-                    &bb.hist.lit_ctx_pb,
-                    &bb.hist.lit_ctx,
-                );
-                let (est_st, hp_st) =
-                    select_hp_cand(hn, b10, loss10, allow_hp, &bb.hist.lit_ctx_pb, |pb| match pb {
-                        12 => score_map_rows_loss::<12>(&hs.cnt256, prev_cnt, &bb.hist.lit_map, hn, &mut hs.rows64, &bb.hist.lit_ctx_pb, &bb.hist.lit_ctx),
-                        _ => score_map_rows_loss::<11>(&hs.cnt256, prev_cnt, &bb.hist.lit_map, hn, &mut hs.rows64, &bb.hist.lit_ctx_pb, &bb.hist.lit_ctx),
-                    });
-                cands[ncands] =
-                    LitCand { est: est_st + 1.0, kind: LitKind::KlStickySub(hn as u8), high_prec: hp_st };
-                ncands += 1;
-            }
-            if want_fresh_sub {
-                let mut nz_off = [0u32; 257];
-                let mut order = [0usize; 256];
-                let n_act = prepare_kl_rows(
-                    &hs.cnt256,
-                    prev_cnt,
-                    &mut hs.kl_nz_sym,
-                    &mut nz_off,
-                    &mut order,
-                );
-                for &(k, map_idx, min_lits, map_bytes) in
-                    &[(8usize, 3u8, 4096usize, 128.0f64), (16usize, 4u8, 16384usize, 128.0f64)]
-                {
-                    if n_lits >= min_lits && n_act > k {
-                        let warm =
-                            if bb.hist.lit_map_valid && usize::from(bb.hist.lit_map_nctx) == k {
-                                Some(&bb.hist.lit_map)
-                            } else {
-                                None
-                            };
-                        kl_means_prepared(
-                            &hs.cnt256,
-                            prev_cnt,
-                            &order[..n_act],
-                            &hs.kl_nz_sym,
-                            &nz_off,
-                            k,
-                            max_iters,
-                            warm,
-                            Some((&bb.hist.lit_ctx_pb, &bb.hist.lit_ctx)),
-                            &mut hs.rows64,
-                            &mut hs.kl_work,
-                            &mut hs.kl_maps[map_idx as usize],
-                        );
-                        let (b10, loss10) = score_map_rows_loss::<10>(
-                            &hs.cnt256,
-                            prev_cnt,
-                            &hs.kl_maps[map_idx as usize],
-                            k,
-                            &mut hs.rows64,
-                            &bb.hist.lit_ctx_pb,
-                            &bb.hist.lit_ctx,
-                        );
-                        let (est_kl, hp_kl) =
-                            select_hp_cand(k, b10, loss10, allow_hp, &bb.hist.lit_ctx_pb, |_| {
-                                score_map_rows_loss::<12>(&hs.cnt256, prev_cnt, &hs.kl_maps[map_idx as usize], k, &mut hs.rows64, &bb.hist.lit_ctx_pb, &bb.hist.lit_ctx)
-                            });
-                        cands[ncands] = LitCand {
-                            est: est_kl + map_bytes,
-                            kind: LitKind::KlFreshSub(k as u8, map_idx),
-                            high_prec: hp_kl,
-                        };
-                        ncands += 1;
-                    }
-                }
-            }
-        }
-        let best_raw = cands[..ncands]
-            .iter()
-            .filter(|c| {
-                !matches!(
-                    c.kind,
-                    LitKind::Order0Sub
-                        | LitKind::TopKSub(_)
-                        | LitKind::KlStickySub(_)
-                        | LitKind::KlFreshSub(_, _)
-                )
-            })
-            .map(|c| c.est)
-            .fold(f64::INFINITY, f64::min);
-        if b1 <= best_raw + nl_f * 0.12 && b1 <= b0 + nl_f * 0.10 {
-            // pos4_sub pair: cfg 1 (32) -> fold 0 (16).
-            for row in &mut hs.rows64[..32] {
-                row.fill(0);
-            }
-            let mut tots = [0u32; 64];
-            for ((&d, &prev), &p4) in bb.lits_sub.iter().zip(&bb.lit_prev).zip(&bb.lit_pos4) {
-                let ctx = (((p4 & 3) as usize) << 3) | ((prev as usize) >> 5);
-                hs.rows64[ctx][d as usize] += 1;
-                tots[ctx] += 1;
-            }
-            score_pos_sub_pair(
-                &mut hs.rows64,
-                &mut tots,
-                32,
-                [1, 0],
-                &bb.hist.lit_ctx_pb,
-                &bb.hist.lit_ctx,
-                allow_hp,
-                &mut cands,
-                &mut ncands,
-            );
-            // pos2_sub pair: cfg 3 (64) -> fold 2 (32).
-            for row in hs.rows64.iter_mut() {
-                row.fill(0);
-            }
-            tots.fill(0);
-            for ((&d, &prev), &p4) in bb.lits_sub.iter().zip(&bb.lit_prev).zip(&bb.lit_pos4) {
-                let ctx = (((p4 & 1) as usize) << 5) | ((prev as usize) >> 3);
-                hs.rows64[ctx][d as usize] += 1;
-                tots[ctx] += 1;
-            }
-            score_pos_sub_pair(
-                &mut hs.rows64,
-                &mut tots,
-                64,
-                [3, 2],
-                &bb.hist.lit_ctx_pb,
-                &bb.hist.lit_ctx,
-                allow_hp,
-                &mut cands,
-                &mut ncands,
-            );
-        }
-        if lit_effort >= 2 && n_lits >= 16384 && b0 <= b1 + nl_f * 0.05 {
-            eval_o2_lit_cands(
-                &bb.lits,
-                &bb.lit_prev,
-                &bb.lit_pos4,
-                max_iters,
-                allow_hp,
-                &bb.hist,
-                hs,
-                &mut cands,
-                &mut ncands,
-            );
-        }
-        debug_assert!(ncands <= cands.len());
+            cands
+        } else {
+            score_lit_cands(lit_effort, prev_cnt, k63, &map64, &map32, &list64, bb)
+        };
 
         // Find top-2 candidates by analytical byte estimate.
         let mut top0 = 0usize;
@@ -2377,6 +2321,8 @@ fn encode_literals(
                     };
                     encode_lit01_adaptive(
                         syms,
+                        &byte_counts(syms),
+                        TableEffort::Full,
                         hp,
                         &mut bb.lit_enc[slot],
                         &mut bb.rans_scratch,
@@ -2474,17 +2420,17 @@ fn encode_literals(
                         let next = Some((npb, nf));
                         match pb {
                             10 => rans4q_class_encode::<10>(
-                                &bb.lits, u32::from(shift), &rows64[..nctx],
+                                &bb.lits, u32::from(shift), &rows64[..nctx], TableEffort::Full,
                                 &mut bb.lit_enc[slot], &mut bb.rans_scratch, &mut bb.rans_ctx_scratch,
                                 prev, next,
                             ),
                             11 => rans4q_class_encode::<11>(
-                                &bb.lits, u32::from(shift), &rows64[..nctx],
+                                &bb.lits, u32::from(shift), &rows64[..nctx], TableEffort::Full,
                                 &mut bb.lit_enc[slot], &mut bb.rans_scratch, &mut bb.rans_ctx_scratch,
                                 prev, next,
                             ),
                             12 => rans4q_class_encode::<12>(
-                                &bb.lits, u32::from(shift), &rows64[..nctx],
+                                &bb.lits, u32::from(shift), &rows64[..nctx], TableEffort::Full,
                                 &mut bb.lit_enc[slot], &mut bb.rans_scratch, &mut bb.rans_ctx_scratch,
                                 prev, next,
                             ),
@@ -2583,6 +2529,7 @@ fn encode_literals(
     (best_lit_mode, best_lit_slot, best_lit_sub_cfg, best_lit_high_prec)
 }
 
+#[derive(Clone, PartialEq)]
 enum TokPlan {
     Order0,
     Pos4([usize; 4]),
@@ -2770,6 +2717,78 @@ fn should_use_align4(cnt_a4: &[u32; 16], tot_a4: u32, hist: &TableHistory) -> bo
     est_a4 + 4.0 < 0.5 * f64::from(tot_a4)
 }
 
+/// Starts a coded block in `bb.encoded`: its modes and the size of every stream.
+fn put_block_header(
+    bb: &mut BlockBuffers,
+    flags: u8,
+    use_align4: bool,
+    n_seqs: usize,
+    last_ll: u32,
+) {
+    bb.encoded.clear();
+    bb.encoded.push(flags);
+    put_varint_u32(&mut bb.encoded, bb.lits.len() as u32);
+    put_varint_u32(&mut bb.encoded, n_seqs as u32);
+    if n_seqs > 0 {
+        for slots in &bb.off_slots {
+            put_varint_u32(&mut bb.encoded, slots.len() as u32);
+        }
+        if use_align4 {
+            put_varint_u32(&mut bb.encoded, bb.align4.len() as u32);
+        }
+        put_varint_u32(&mut bb.encoded, last_ll);
+        put_varint_u32(&mut bb.encoded, bb.extra_ll.len() as u32);
+        put_varint_u32(&mut bb.encoded, bb.extra_ml.len() as u32);
+        put_varint_u32(&mut bb.encoded, bb.extra_bits.buf.len() as u32);
+    }
+}
+
+/// Appends the streams after the tokens to `bb.encoded`: offset slots, align4, length slots and
+/// raw bits.
+fn put_slot_streams(bb: &mut BlockBuffers, effort: TableEffort, use_align4: bool) {
+    let BlockBuffers { encoded, rans_scratch, hist, pending_hist, .. } = bb;
+    let mut put = |syms: &[u8], nsym: usize, prev: (bool, &[u16]), next: (&mut bool, &mut [u16])| {
+        rans4_encode_counted::<10>(
+            syms,
+            &byte_counts(syms)[..nsym],
+            effort,
+            encoded,
+            rans_scratch,
+            prev.0.then_some(prev.1),
+            Some(next),
+        );
+    };
+    for (ls, slots) in bb.off_slots.iter().enumerate() {
+        put(
+            slots,
+            64,
+            (hist.off_valid[ls], &hist.off[ls]),
+            (&mut pending_hist.off_valid[ls], &mut pending_hist.off[ls]),
+        );
+    }
+    if use_align4 {
+        put(
+            &bb.align4,
+            16,
+            (hist.align4_valid, &hist.align4),
+            (&mut pending_hist.align4_valid, &mut pending_hist.align4),
+        );
+    }
+    put(
+        &bb.extra_ll,
+        48,
+        (hist.ell_valid, &hist.ell),
+        (&mut pending_hist.ell_valid, &mut pending_hist.ell),
+    );
+    put(
+        &bb.extra_ml,
+        48,
+        (hist.eml_valid, &hist.eml),
+        (&mut pending_hist.eml_valid, &mut pending_hist.eml),
+    );
+    bb.encoded.extend_from_slice(&bb.extra_bits.buf);
+}
+
 /// Writes the streams of a block to `bb.encoded`: the counts, the literal stream of
 /// `lit_slot`, then the sequence streams as `bb` holds them.
 #[allow(clippy::too_many_arguments)]
@@ -2784,7 +2803,6 @@ fn assemble_block(
     tok_plan: TokPlan,
     last_ll: u32,
 ) {
-    bb.encoded.clear();
     let has_seqs = n_seqs > 0;
     let blk_align4 = has_seqs && use_align4;
     let blk_tok = if has_seqs { tok_plan } else { TokPlan::Order0 };
@@ -2802,22 +2820,7 @@ fn assemble_block(
             0u8
         }
         | if lit_high_prec { 0x80u8 } else { 0u8 };
-    bb.encoded.push(flags);
-    put_varint_u32(&mut bb.encoded, bb.lits.len() as u32);
-    put_varint_u32(&mut bb.encoded, n_seqs as u32);
-    if has_seqs {
-        for ls in 0..4 {
-            put_varint_u32(&mut bb.encoded, bb.off_slots[ls].len() as u32);
-        }
-        if blk_align4 {
-            put_varint_u32(&mut bb.encoded, bb.align4.len() as u32);
-        }
-        put_varint_u32(&mut bb.encoded, last_ll);
-        put_varint_u32(&mut bb.encoded, bb.extra_ll.len() as u32);
-        put_varint_u32(&mut bb.encoded, bb.extra_ml.len() as u32);
-        put_varint_u32(&mut bb.encoded, bb.extra_bits.buf.len() as u32);
-    }
-
+    put_block_header(bb, flags, blk_align4, n_seqs, last_ll);
     bb.encoded.extend_from_slice(&bb.lit_enc[lit_slot]);
     if !has_seqs {
         return;
@@ -2880,43 +2883,7 @@ fn assemble_block(
             );
         }
     }
-    for ls in 0..4 {
-        rans4_encode_with_hist::<10>(
-            &bb.off_slots[ls],
-            64,
-            &mut bb.encoded,
-            &mut bb.rans_scratch,
-            bb.hist.off_valid[ls].then_some(&bb.hist.off[ls][..]),
-            Some((&mut bb.pending_hist.off_valid[ls], &mut bb.pending_hist.off[ls])),
-        );
-    }
-    if blk_align4 {
-        rans4_encode_with_hist::<10>(
-            &bb.align4,
-            16,
-            &mut bb.encoded,
-            &mut bb.rans_scratch,
-            bb.hist.align4_valid.then_some(&bb.hist.align4[..]),
-            Some((&mut bb.pending_hist.align4_valid, &mut bb.pending_hist.align4)),
-        );
-    }
-    rans4_encode_with_hist::<10>(
-        &bb.extra_ll,
-        48,
-        &mut bb.encoded,
-        &mut bb.rans_scratch,
-        bb.hist.ell_valid.then_some(&bb.hist.ell[..]),
-        Some((&mut bb.pending_hist.ell_valid, &mut bb.pending_hist.ell)),
-    );
-    rans4_encode_with_hist::<10>(
-        &bb.extra_ml,
-        48,
-        &mut bb.encoded,
-        &mut bb.rans_scratch,
-        bb.hist.eml_valid.then_some(&bb.hist.eml[..]),
-        Some((&mut bb.pending_hist.eml_valid, &mut bb.pending_hist.eml)),
-    );
-    bb.encoded.extend_from_slice(&bb.extra_bits.buf);
+    put_slot_streams(bb, TableEffort::Full, blk_align4);
 }
 
 /// Test-only stage timings of the optimal encoder (see the ignored `prof_encode_file` test).
@@ -2929,12 +2896,15 @@ mod enc_prof {
     pub(super) const MF: usize = 1;
     /// DP pass `p` is `DP0 + 2 * p`, the price update after it `DP0 + 2 * p + 1`.
     pub(super) const DP0: usize = 2;
-    pub(super) const EMIT: usize = 8;
-    pub(super) const REPLAY: usize = 9;
-    pub(super) const OTHER: usize = 10;
-    pub(super) const STAGES: usize = 11;
+    pub(super) const EMIT: usize = 10;
+    pub(super) const REPLAY: usize = 11;
+    pub(super) const OTHER: usize = 12;
+    pub(super) const STAGES: usize = 13;
     pub(super) const NAMES: [&str; STAGES] =
-        ["split", "mf", "dp0", "upd0", "dp1", "upd1", "dp2", "upd2", "emit", "replay", "other"];
+        [
+            "split", "mf", "dp0", "upd0", "dp1", "upd1", "dp2", "upd2",
+            "dp3", "upd3", "emit", "replay", "other",
+        ];
 
     #[derive(Clone, Copy, Default, Debug)]
     pub(super) struct Sums {
@@ -3021,36 +2991,49 @@ mod enc_prof {
     pub(super) const SPLIT: usize = 0;
     pub(super) const MF: usize = 1;
     pub(super) const DP0: usize = 2;
-    pub(super) const EMIT: usize = 8;
-    pub(super) const REPLAY: usize = 9;
+    pub(super) const EMIT: usize = 10;
+    pub(super) const REPLAY: usize = 11;
     #[inline(always)]
     pub(super) fn lap(_stage: usize) {}
 }
 
+/// Levels 1 to 3 start no match in the last bytes of a block. All their loads, and the 16 bytes a
+/// sequence copies, lie in the block that way without a check for each.
+const FAST_TAIL: usize = 24;
+
+/// Farthest match of levels 1 to 3, one with 25 raw bits. Instead of testing every distance, they
+/// start their tables again at each multiple of it.
+const FAST_REACH: usize = 1 << 27;
+const _: () = assert!(FAST_REACH.is_multiple_of(fast_block::MAX_BLOCK));
+
+/// Width of the table of level 1, 128 KiB.
+// One bit less: 188 files take 0.8 % more, and 2 to 3 % less time to compress.
+const L1_BITS: u32 = 15;
+/// Widths of the two tables of levels 2 and 3, 640 KiB and 1 MiB in all.
+const LONG_BITS: u32 = 17;
+const SHORT_BITS: u32 = 15;
+
 struct FastWorkerState {
-    h4: Vec<u32>,
-    h5: Vec<u32>,
-    btab: Vec<Bucket4>,
-    seqs: Vec<Seq>,
-    bb: BlockBuffers,
+    /// Last position of each hash: of 7 bytes at level 1, of 8 bytes at levels 2 and 3.
+    long: Vec<u32>,
+    /// Level 2: last position of each hash of 6 bytes.
+    short: Vec<u32>,
+    /// Level 3: last four positions of each hash of 4 bytes, the newest in the low bits.
+    short4: Vec<u128>,
+    /// [`FAST_REACH`], less in tests.
+    reach: usize,
+    coder: fast_block::Encoder,
 }
 
 impl FastWorkerState {
     fn new() -> Self {
         Self {
-            h4: Vec::new(),
-            h5: Vec::new(),
-            btab: Vec::new(),
-            seqs: Vec::new(),
-            bb: BlockBuffers::new(),
+            long: Vec::new(),
+            short: Vec::new(),
+            short4: Vec::new(),
+            reach: FAST_REACH,
+            coder: fast_block::Encoder::new(),
         }
-    }
-
-    /// Sizes the block buffers for a chunk of `n` bytes.
-    fn reserve(&mut self, n: usize) {
-        let lim = BlockLimits::fast(FAST_BLOCK_SIZE.min(n));
-        reserve_total(&mut self.seqs, lim.seqs);
-        self.bb.reserve(&lim);
     }
 }
 
@@ -3073,1238 +3056,615 @@ fn reset_hash<T: Copy>(table: &mut Vec<T>, bits: u32, empty: T) -> &mut [T] {
     table
 }
 
-/// Positions past the parse position whose hash-table slots the level 3 and 4 finders prefetch.
-const PREFETCH_AHEAD: usize = 12;
-
-/// Positions whose table slots a finder should prefetch with its parse position at `from` in a
-/// chunk of `n` bytes: the next [`PREFETCH_AHEAD`] ones not hinted yet that still have 8
-/// readable bytes. Raises `*hinted` past them, so each position is hinted once.
-#[inline(always)]
-fn prefetch_window(hinted: &mut usize, from: usize, n: usize) -> core::ops::Range<usize> {
-    let start = (*hinted).max(from);
-    let end = (from + PREFETCH_AHEAD).min(n.saturating_sub(7));
-    *hinted = start.max(end);
-    start..end
+/// `table` with `1 << bits` entries, whatever they hold: the parse fills them.
+fn sized_hash<T: Copy + Default>(table: &mut Vec<T>, bits: u32) -> &mut [T] {
+    if table.capacity() < 1 << bits {
+        *table = vec![T::default(); 1 << bits];
+    } else if table.len() != 1 << bits {
+        table.clear();
+        table.resize(1 << bits, T::default());
+    }
+    table
 }
 
-// Fixed-point EWMA. Consecutive misses decay the score, while longer matches
-// replenish it faster than short hits.
-const FULL_MATCH_AVG: usize = 1 << 16;
-
+/// `bits`-wide hash of the first `LEN` bytes at `p` (result `< 1 << bits`).
+/// Multiplier `0xCF1B_BCDC_B7A5_6463` is Yann Collet's Zstandard `prime8bytes` (BSD-3-Clause).
+///
+/// # Safety
+/// `p` must be valid for reads of 8 bytes.
 #[inline(always)]
-fn record_miss(mavg: &mut usize) {
-    *mavg -= mavg.div_ceil(128);
+unsafe fn hash_bytes<const LEN: u32>(p: *const u8, bits: u32) -> usize {
+    // SAFETY: caller guarantees `p` is valid for 8 bytes.
+    let v = unsafe { load_u64_le(p) } << (64 - 8 * LEN);
+    (v.wrapping_mul(0xCF1B_BCDC_B7A5_6463) >> (64 - bits)) as usize
 }
 
+/// Equal bytes at `a` and `b`, 16 at most.
+///
+/// # Safety
+/// Both must be valid for reads of 16 bytes.
 #[inline(always)]
-fn record_match(mavg: &mut usize, len: usize) {
-    *mavg = (*mavg + len.min(256) * 256).min(FULL_MATCH_AVG);
-}
-
-#[inline(always)]
-fn adaptive_stride(mavg: &mut usize, pos: usize, base: usize) -> usize {
-    record_miss(mavg);
-    if *mavg < FULL_MATCH_AVG / 16 {
-        // Mix two low position bits so alternating probes cannot lock onto odd bytes.
-        let dither = (pos ^ (pos >> 1)) & 1;
-        base + dither
-            + if *mavg < FULL_MATCH_AVG / 128 {
-                base / 2
-            } else {
-                0
-            }
-    } else {
-        base
+unsafe fn same16(a: *const u8, b: *const u8) -> usize {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: x86-64 has SSE2, and the caller guarantees the bytes.
+    unsafe {
+        use core::arch::x86_64::{_mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8};
+        let equal = _mm_cmpeq_epi8(_mm_loadu_si128(a.cast()), _mm_loadu_si128(b.cast()));
+        // The mask has 16 bits: when all are set, the one above them ends the count.
+        (!_mm_movemask_epi8(equal)).trailing_zeros() as usize
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    // SAFETY: the caller guarantees the bytes.
+    unsafe {
+        let word = |p: *const u8| u128::from_le_bytes(p.cast::<[u8; 16]>().read_unaligned());
+        (word(a) ^ word(b)).trailing_zeros() as usize / 8
     }
 }
 
-// Level 1: ultra-fast 1-slot direct hash table + rep0 + miss step-skipping.
+/// [`match_len_fast`] where `b` has 16 bytes or more before `end`.
+///
+/// # Safety
+/// `b..end` must be readable, 16 bytes or more, and `a` for as many bytes.
+#[inline(always)]
+unsafe fn match_len16(a: *const u8, b: *const u8, end: *const u8) -> usize {
+    // SAFETY: the same contract; the bytes after the first 16 are read when those are equal.
+    unsafe {
+        let same = same16(a, b);
+        if same < 16 { same } else { 16 + match_len_fast(a.add(16), b.add(16), end) }
+    }
+}
+
+/// Equal bytes in front of `a` and `b`, `max` at most.
+///
+/// # Safety
+/// `a` must have `room` readable bytes in front of it, and `b` as many.
+#[inline(always)]
+unsafe fn match_len_back(a: *const u8, b: *const u8, max: usize, room: usize) -> usize {
+    // SAFETY: no load goes further back than `room` bytes.
+    unsafe {
+        if room >= 8 {
+            let diff = load_u64_le(a.sub(8)) ^ load_u64_le(b.sub(8));
+            let same = (diff.leading_zeros() / 8) as usize;
+            if same < 8 || max <= 8 {
+                return same.min(max);
+            }
+        }
+        let max = max.min(room);
+        (0..max).take_while(|i| *a.sub(i + 1) == *b.sub(i + 1)).count()
+    }
+}
+
+/// Codes a chunk at levels 1 to 3, block by block. `parse` puts the sequences of a block in the
+/// sink. It gets the place of the block, the repeated offsets, which it updates, and the price of
+/// a literal in 16ths of a bit, and returns the end of the last match, or the start of the block.
+#[inline(always)]
+fn compress_fast_blocks(
+    src: &[u8],
+    out: &mut Vec<u8>,
+    coder: &mut fast_block::Encoder,
+    mut parse: impl for<'a> FnMut(
+        core::ops::Range<usize>,
+        &mut [u32; 4],
+        i32,
+        fast_block::Sink<'a>,
+    ) -> (fast_block::Sink<'a>, usize),
+) {
+    coder.forget();
+    let mut rep = [1u32, 4, 8, 16];
+    // 6 bits, until a block tells.
+    let mut lit_price = 96;
+    let mut start = 0;
+    while start < src.len() {
+        let end = src.len().min(start + fast_block::MAX_BLOCK);
+        let saved_rep = rep;
+        let mut sink = coder.start(end - start);
+        let mut anchor = start;
+        if end - start > FAST_TAIL {
+            (sink, anchor) = parse(start..end, &mut rep, lit_price, sink);
+        }
+        sink.finish(&src[anchor..end]);
+        let block = coder.emit(&src[start..end], end - anchor, out);
+        if !block.with_matches {
+            rep = saved_rep;
+        }
+        lit_price = block.lit_price.unwrap_or(lit_price);
+        start = end;
+    }
+}
+
+/// Level 1: matches of 4 bytes or more, from one table.
 fn compress_chunk_l1(src: &[u8], out: &mut Vec<u8>, st: &mut FastWorkerState) {
-    const MAX_WIN: usize = 1usize << 21;
-    let n = src.len();
-    st.reserve(n);
-    let src_ptr = src.as_ptr();
-    let mut tiny_table;
-    let (hbits, htab) = if n <= 16 * 1024 {
-        let bits = small_hash_bits(n, 11);
-        tiny_table = [0; 1 << 11];
-        (bits, &mut tiny_table[..1 << bits])
+    let bits = small_hash_bits(src.len(), L1_BITS);
+    let table = sized_hash(&mut st.long, bits);
+    if bits == L1_BITS {
+        parse_l1::<true>(src, out, table, st.reach, &mut st.coder);
     } else {
-        let bits = small_hash_bits(n, 16);
-        (bits, reset_hash(&mut st.h4, bits, 0))
-    };
-    let mut rep = [1u32, 4, 8, 16];
-    let seqs = &mut st.seqs;
-    let bb = &mut st.bb;
-    bb.hist.clear();
+        parse_l1::<false>(src, out, table, st.reach, &mut st.coder);
+    }
+}
 
-    let mut pos: usize = 0;
-    while pos < n {
-        let blk_start = pos;
-        let blk_end = n.min(pos + FAST_BLOCK_SIZE);
-        // `wrapping_add` is safe; `blk_end <= n` keeps this the in-bounds/one-past-end pointer.
-        let bend = src_ptr.wrapping_add(blk_end);
-        seqs.clear();
-        let saved_rep = rep;
-        let mut anchor = pos;
-        let mut mavg = FULL_MATCH_AVG;
-
-        while pos + 8 <= blk_end {
-            // SAFETY: `pos + 8 <= blk_end <= n == src.len()` covers the 4-byte loads at `pos`;
-            // hashes are `< 1 << hbits == htab.len()`. Match sources are `pos - off` with
-            // `1 <= off <= pos` (rep offsets are >= 1; a stale `cand > pos` wraps `dist` past
-            // `MAX_WIN`), so `match_len_fast(src - off, cur, bend)` reads end before `blk_end`.
-            // Backward extension reads `pos - 1 - off >= 0` (`pos > off`). The post-match
-            // insert reads 4 bytes at `pos - 2` with `pos >= 4` and `pos + 8 <= blk_end`.
-            unsafe {
-                let h = hash4(src_ptr.add(pos), hbits);
-                let cur = *htab.get_unchecked(h);
-                *htab.get_unchecked_mut(h) = (pos + 1) as u32;
-
-                let mut ml: usize = 0;
-                let mut off: u32 = 0;
-                let mut otype: u8 = 4;
-
+/// `FULL`: the table has `L1_BITS`, a constant that takes no register in the loop.
+fn parse_l1<const FULL: bool>(
+    src: &[u8],
+    out: &mut Vec<u8>,
+    table: &mut [u32],
+    reach: usize,
+    coder: &mut fast_block::Encoder,
+) {
+    let bits = if FULL { L1_BITS } else { table.len().ilog2() };
+    assert!(table.len() == 1 << bits);
+    let src_ptr = src.as_ptr();
+    compress_fast_blocks(src, out, coder, |block, reps, _, mut sink| {
+        let mut ip0 = block.start;
+        if ip0.is_multiple_of(reach) {
+            // An entry no position has taken holds this one, a candidate like any other for
+            // the positions after it.
+            table.fill(ip0 as u32);
+            ip0 += 1;
+        }
+        let table = table.as_mut_ptr();
+        let ilimit = block.end - FAST_TAIL;
+        let mut anchor = block.start;
+        let mut rep = *reps;
+        // A match is not searched, but its third position goes in the table: nearer than what it
+        // repeats, it keeps those bytes there for the next time.
+        // SAFETY: matches start at `ilimit` or before, so 24 bytes can be read there, and they
+        // are measured up to the end of the block. The table is as large as its hash. It only
+        // holds positions before the one searched: those a match covers, never one after it.
+        // Repeated offsets are distances of matches before this position, or the first two of
+        // the chunk: 1 is tested from position 1 on, and 4 behind a match that starts there.
+        unsafe {
+            let at = |p: usize| src_ptr.add(p);
+            let hash = |p: usize| hash_bytes::<7>(at(p), bits);
+            let bend = at(block.end);
+            'block: loop {
+                // Positions go in pairs, `ip0` and `ip1` next to each other and `ip2` the first
+                // of the next pair. Each is hashed and its candidate loaded while the one before
+                // it is tested. The last offset is tested at `ip2` alone.
+                let mut step = 2;
+                let mut next_step = ip0 + 128;
+                let mut ip1 = ip0 + 1;
+                let mut ip2 = ip0 + step;
+                if ip2 >= ilimit {
+                    break;
+                }
                 let r0 = rep[0] as usize;
-                if r0 <= pos
-                    && r0 <= MAX_WIN
-                    && load_u32_le(src_ptr.add(pos - r0)) == load_u32_le(src_ptr.add(pos))
-                {
-                    ml = 4 + match_len_fast(src_ptr.add(pos - r0 + 4), src_ptr.add(pos + 4), bend);
-                    off = r0 as u32;
-                    otype = 0;
-                }
-
-                if ml == 0 && cur > 0 {
-                    let cand = (cur - 1) as usize;
-                    let dist = pos - cand;
-                    if dist > 0
-                        && dist <= MAX_WIN
-                        && load_u32_le(src_ptr.add(cand)) == load_u32_le(src_ptr.add(pos))
-                    {
-                        ml = 4 + match_len_fast(src_ptr.add(cand + 4), src_ptr.add(pos + 4), bend);
-                        off = dist as u32;
-                        otype = 4;
+                let rep_ptr = src_ptr.wrapping_sub(r0);
+                let mut h0 = hash(ip0);
+                let mut h1 = hash(ip1);
+                let mut cand = *table.add(h0) as usize;
+                loop {
+                    *table.add(h0) = ip0 as u32;
+                    if load_u32_le(rep_ptr.wrapping_add(ip2)) == load_u32_le(at(ip2)) {
+                        *table.add(h1) = ip1 as u32;
+                        let back = match_len_back(at(ip2), at(ip2 - r0), ip2 - anchor, ip2 - r0);
+                        let ml = 4 + match_len16(at(ip2 - r0 + 4), at(ip2 + 4), bend);
+                        sink.push_rep(at(anchor), ip2 - back - anchor, back + ml - 2, 0);
+                        *table.add(hash(ip2 + 2)) = (ip2 + 2) as u32;
+                        ip0 = ip2 + ml;
+                        break;
+                    }
+                    let found = 'pair: {
+                        if load_u32_le(at(cand)) == load_u32_le(at(ip0)) {
+                            *table.add(h1) = ip1 as u32;
+                            break 'pair true;
+                        }
+                        cand = *table.add(h1) as usize;
+                        h0 = h1;
+                        h1 = hash(ip2);
+                        ip0 = ip1;
+                        ip1 = ip2;
+                        *table.add(h0) = ip0 as u32;
+                        if load_u32_le(at(cand)) == load_u32_le(at(ip0)) {
+                            // With a longer step, `ip1` may lie behind the match.
+                            if step <= 4 {
+                                *table.add(h1) = ip1 as u32;
+                            }
+                            break 'pair true;
+                        }
+                        false
+                    };
+                    if found {
+                        let back = match_len_back(at(ip0), at(cand), ip0 - anchor, cand);
+                        let ml = 4 + match_len16(at(cand + 4), at(ip0 + 4), bend);
+                        let off = (ip0 - cand) as u32;
+                        sink.push_new(at(anchor), ip0 - back - anchor, back + ml - 2, off);
+                        rep = [off, rep[0], rep[1], rep[2]];
+                        *table.add(hash(ip0 + 2)) = (ip0 + 2) as u32;
+                        ip0 += ml;
+                        break;
+                    }
+                    cand = *table.add(h1) as usize;
+                    ip2 += 1;
+                    h0 = h1;
+                    h1 = hash(ip2);
+                    ip0 = ip1;
+                    ip1 = ip2;
+                    ip2 = ip0 + step;
+                    if ip2 >= next_step {
+                        step += 1;
+                        next_step += 128;
+                        bt_opt::prefetch_t0(src_ptr.wrapping_add(ip1 + 64));
+                        bt_opt::prefetch_t0(src_ptr.wrapping_add(ip1 + 128));
+                    }
+                    if ip1 + step > ilimit {
+                        break 'block;
                     }
                 }
-
-                if ml < 4 {
-                    pos += adaptive_stride(&mut mavg, pos, 1 + ((pos - anchor) >> 6));
-                    continue;
-                }
-
-                while pos > anchor
-                    && pos > off as usize
-                    && *src_ptr.add(pos - 1) == *src_ptr.add(pos - off as usize - 1)
-                {
-                    pos -= 1;
-                    ml += 1;
-                }
-
-                record_match(&mut mavg, ml);
-                let ll = (pos - anchor) as u32;
-                seqs.push(Seq::new(ll, ml as u32, off, otype));
-                apply_rep_update(&mut rep, otype, off);
-                pos += ml;
-                anchor = pos;
-                if pos + 8 <= blk_end {
-                    let h2 = hash4(src_ptr.add(pos - 2), hbits);
-                    *htab.get_unchecked_mut(h2) = (pos - 1) as u32;
+                anchor = ip0;
+                if ip0 <= ilimit {
+                    *table.add(hash(ip0 - 2)) = (ip0 - 2) as u32;
+                    // The offset before the last one often goes on where a match ends.
+                    while ip0 <= ilimit && load_u32_le(at(ip0)) == load_u32_le(at(ip0 - rep[1] as usize)) {
+                        let ml = 4 + match_len16(at(ip0 - rep[1] as usize + 4), at(ip0 + 4), bend);
+                        *table.add(hash(ip0)) = ip0 as u32;
+                        sink.push_rep(at(ip0), 0, ml - 2, 1);
+                        rep.swap(0, 1);
+                        ip0 += ml;
+                        anchor = ip0;
+                    }
                 }
             }
         }
-
-        let last_ll = (blk_end - anchor) as u32;
-        pos = blk_end;
-        if !emit_block_v4(
-            src,
-            blk_start,
-            (blk_end - blk_start) as u32,
-            seqs,
-            last_ll,
-            &saved_rep,
-            0,
-            false,
-            bb,
-            out,
-        ) {
-            rep = saved_rep;
-        }
-    }
+        *reps = rep;
+        (sink, anchor)
+    });
 }
 
-// Level 2: dual hash (5-byte + 4-byte) + rep0..1 + step-skipping.
+/// Level 2: matches of 4 bytes or more from two tables, and of 3 or more at the last offset.
 fn compress_chunk_l2(src: &[u8], out: &mut Vec<u8>, st: &mut FastWorkerState) {
-    const MAX_WIN: usize = 1usize << 22;
-    let n = src.len();
-    st.reserve(n);
-    let src_ptr = src.as_ptr();
-    let h4bits = small_hash_bits(n, 16);
-    let h5bits = small_hash_bits(n, 17);
-    let h4 = reset_hash(&mut st.h4, h4bits, 0);
-    let h5 = reset_hash(&mut st.h5, h5bits, 0);
-    let mut rep = [1u32, 4, 8, 16];
-    let seqs = &mut st.seqs;
-    let bb = &mut st.bb;
-    bb.hist.clear();
-
-    let mut pos: usize = 0;
-    while pos < n {
-        let blk_start = pos;
-        let blk_end = n.min(pos + FAST_BLOCK_SIZE);
-        // `wrapping_add` is safe; `blk_end <= n` keeps this the in-bounds/one-past-end pointer.
-        let bend = src_ptr.wrapping_add(blk_end);
-        seqs.clear();
-        let saved_rep = rep;
-        let mut anchor = pos;
-        let mut mavg = FULL_MATCH_AVG;
-
-        while pos + 8 <= blk_end {
-            // SAFETY: `pos + 8 <= blk_end <= src.len()` covers the 8-byte hash load at `pos`;
-            // hashes are `< 1 << h{4,5}bits == h{4,5}.len()`. Match sources are `pos - d` with
-            // `1 <= d <= pos` (a stale `cand > pos` wraps `dist` past `MAX_WIN`), so the
-            // 3/4-byte probes and `match_len_fast(.., bend)` stay inside `src[..blk_end]`.
-            // Backward extension reads `pos - 1 - off >= 0`. Re-inserts load 8 bytes at
-            // `pos + 2` (`pos + 10 <= blk_end`) and at `end_m - 2` (`end_m + 6 <= blk_end`).
-            unsafe {
-                let idx5 = hash5(src_ptr.add(pos), h5bits);
-                let idx4 = hash4(src_ptr.add(pos), h4bits);
-                let c5 = *h5.get_unchecked(idx5);
-                let c4 = *h4.get_unchecked(idx4);
-                *h5.get_unchecked_mut(idx5) = (pos + 1) as u32;
-                *h4.get_unchecked_mut(idx4) = (pos + 1) as u32;
-
-                let mut ml: usize = 0;
-                let mut off: u32 = 0;
-                let mut otype: u8 = 4;
-
-                for (r, &d) in rep.iter().enumerate().take(2) {
-                    let d = d as usize;
-                    if d <= pos
-                        && d <= MAX_WIN
-                        && *src_ptr.add(pos - d) == *src_ptr.add(pos)
-                        && *src_ptr.add(pos - d + 1) == *src_ptr.add(pos + 1)
-                        && *src_ptr.add(pos - d + 2) == *src_ptr.add(pos + 2)
-                    {
-                        let l = 3
-                            + match_len_fast(
-                                src_ptr.add(pos - d + 3),
-                                src_ptr.add(pos + 3),
-                                bend,
-                            );
-                        if l > ml {
-                            ml = l;
-                            off = d as u32;
-                            otype = r as u8;
-                        }
-                    }
-                }
-
-                let t4 = load_u32_le(src_ptr.add(pos));
-                if ml < 16 && c5 > 0 {
-                    let cand = (c5 - 1) as usize;
-                    let dist = pos - cand;
-                    if dist > 0 && dist <= MAX_WIN && load_u32_le(src_ptr.add(cand)) == t4 {
-                        let l = 4
-                            + match_len_fast(
-                                src_ptr.add(cand + 4),
-                                src_ptr.add(pos + 4),
-                                bend,
-                            );
-                        if l > ml + usize::from(otype < 4) {
-                            ml = l;
-                            off = dist as u32;
-                            otype = 4;
-                        }
-                    }
-                }
-                if ml < 8 && c4 > 0 && c4 != c5 {
-                    let cand = (c4 - 1) as usize;
-                    let dist = pos - cand;
-                    if dist > 0 && dist <= MAX_WIN && load_u32_le(src_ptr.add(cand)) == t4 {
-                        let l = 4
-                            + match_len_fast(
-                                src_ptr.add(cand + 4),
-                                src_ptr.add(pos + 4),
-                                bend,
-                            );
-                        if l > ml + usize::from(otype < 4) {
-                            ml = l;
-                            off = dist as u32;
-                            otype = 4;
-                        }
-                    }
-                }
-
-                if ml < 3 {
-                    pos += adaptive_stride(&mut mavg, pos, 1 + ((pos - anchor) >> 7));
-                    continue;
-                }
-
-                while pos > anchor
-                    && pos > off as usize
-                    && *src_ptr.add(pos - 1) == *src_ptr.add(pos - off as usize - 1)
-                {
-                    pos -= 1;
-                    ml += 1;
-                }
-
-                record_match(&mut mavg, ml);
-                let ll = (pos - anchor) as u32;
-                seqs.push(Seq::new(ll, ml as u32, off, otype));
-                apply_rep_update(&mut rep, otype, off);
-
-                let end_m = pos + ml;
-                if pos + 2 < end_m && pos + 10 <= blk_end {
-                    let p2 = src_ptr.add(pos + 2);
-                    *h5.get_unchecked_mut(hash5(p2, h5bits)) = (pos + 3) as u32;
-                    *h4.get_unchecked_mut(hash4(p2, h4bits)) = (pos + 3) as u32;
-                }
-                if end_m >= 2 && end_m + 6 <= blk_end {
-                    let pe = src_ptr.add(end_m - 2);
-                    *h5.get_unchecked_mut(hash5(pe, h5bits)) = (end_m - 1) as u32;
-                    *h4.get_unchecked_mut(hash4(pe, h4bits)) = (end_m - 1) as u32;
-                }
-                pos = end_m;
-                anchor = pos;
-            }
-        }
-
-        let last_ll = (blk_end - anchor) as u32;
-        pos = blk_end;
-        if !emit_block_v4(
-            src,
-            blk_start,
-            (blk_end - blk_start) as u32,
-            seqs,
-            last_ll,
-            &saved_rep,
-            0,
-            false,
-            bb,
-            out,
-        ) {
-            rep = saved_rep;
-        }
+    let (long_bits, short_bits) =
+        (small_hash_bits(src.len(), LONG_BITS), small_hash_bits(src.len(), SHORT_BITS));
+    let tables = (sized_hash(&mut st.long, long_bits), sized_hash(&mut st.short, short_bits));
+    if long_bits == LONG_BITS {
+        parse_l2::<true>(src, out, tables, st.reach, &mut st.coder);
+    } else {
+        parse_l2::<false>(src, out, tables, st.reach, &mut st.coder);
     }
 }
 
-#[derive(Clone, Copy, Default)]
-#[repr(C, align(16))]
-struct Bucket4 {
-    pos: [u32; 4],
-}
-
-// Level 3: 4-way cache-line associative bucket hash + 5-byte hash + distance-aware lazy + backward extend.
-fn compress_chunk_l3(src: &[u8], out: &mut Vec<u8>, st: &mut FastWorkerState) {
-    const POS_BITS: u32 = 22;
-    const POS_MASK: u32 = (1u32 << POS_BITS) - 1;
-    const TAG_MASK: u32 = !POS_MASK;
-    const MAX_WIN: usize = 1usize << 22;
-    let n = src.len();
-    st.reserve(n);
+/// `FULL`: as for [`parse_l1`].
+fn parse_l2<const FULL: bool>(
+    src: &[u8],
+    out: &mut Vec<u8>,
+    (long, short): (&mut [u32], &mut [u32]),
+    reach: usize,
+    coder: &mut fast_block::Encoder,
+) {
+    let (long_bits, short_bits) =
+        if FULL { (LONG_BITS, SHORT_BITS) } else { (long.len().ilog2(), short.len().ilog2()) };
+    assert!(long.len() == 1 << long_bits && short.len() == 1 << short_bits);
     let src_ptr = src.as_ptr();
-    let bits = small_hash_bits(n, 17);
-    let btab = reset_hash(&mut st.btab, bits, Bucket4::default());
-    let h5 = reset_hash(&mut st.h5, bits, 0);
-    let mut rep = [1u32, 4, 8, 16];
-    let seqs = &mut st.seqs;
-    let bb = &mut st.bb;
-    bb.hist.clear();
-
-    /// Inserts position `p` into the 4-way bucket table and the h5 table with a packed 10-bit tag.
-    ///
-    /// The position field holds `p + 1` modulo `1 << POS_BITS`, so the tables act as a
-    /// sliding window on chunks of any length. Zero stays reserved for an empty slot: the one
-    /// position per window whose field would be zero is not inserted.
-    ///
-    /// # Safety
-    /// `src_ptr` must be valid for reads of `n` bytes,
-    /// `btab.len() >= 1 << bits`, and `h5.len() >= 1 << bits`.
-    #[inline(always)]
-    unsafe fn insert_pos(
-        src_ptr: *const u8,
-        n: usize,
-        p: usize,
-        btab: &mut [Bucket4],
-        h5: &mut [u32],
-        bits: u32,
-    ) {
-        let field = (p as u32).wrapping_add(1) & POS_MASK;
-        if p + 8 > n || field == 0 {
-            return;
+    compress_fast_blocks(src, out, coder, |block, reps, _, mut sink| {
+        let mut ip = block.start;
+        if ip.is_multiple_of(reach) {
+            long.fill(ip as u32);
+            short.fill(ip as u32);
+            ip += 1;
         }
-        // SAFETY: `p + 8 <= n` covers the hash loads; hash outputs are below the table sizes.
+        let (long, short) = (long.as_mut_ptr(), short.as_mut_ptr());
+        let ilimit = block.end - FAST_TAIL;
+        let mut anchor = block.start;
+        let mut rep = *reps;
+        // SAFETY: as for level 1. A match that starts at `ilimit` is one of 8 bytes, whose
+        // measure goes on with the last 16 of the block.
         unsafe {
-            let ptr = src_ptr.add(p);
-            let prod = load_u32_le(ptr).wrapping_mul(2654435761u32);
-            let h4 = (prod >> (32 - bits)) as usize;
-            let v = ((prod << bits) & TAG_MASK) | field;
-            let b = btab.get_unchecked_mut(h4);
-            b.pos[3] = b.pos[2];
-            b.pos[2] = b.pos[1];
-            b.pos[1] = b.pos[0];
-            b.pos[0] = v;
-            *h5.get_unchecked_mut(hash5(ptr, bits)) = v;
-        }
-    }
-
-    /// Prefetches the bucket and the h5 slot of the positions [`prefetch_window`] gives for
-    /// `from`. Hinted early, the loads of `find_best` overlap.
-    ///
-    /// # Safety
-    /// `src_ptr` must be valid for reads of `n` bytes,
-    /// `btab.len() >= 1 << bits`, and `h5.len() >= 1 << bits`.
-    #[inline(always)]
-    unsafe fn prefetch_ahead(
-        src_ptr: *const u8,
-        n: usize,
-        from: usize,
-        hinted: &mut usize,
-        btab: &[Bucket4],
-        h5: &[u32],
-        bits: u32,
-    ) {
-        for p in prefetch_window(hinted, from, n) {
-            // SAFETY: the window only holds positions with p + 8 <= n, which covers both
-            // hash loads. Hash outputs are below the table sizes.
-            unsafe {
-                let ptr = src_ptr.add(p);
-                let prod = load_u32_le(ptr).wrapping_mul(2654435761u32);
-                bt_opt::prefetch_t0(btab.as_ptr().add((prod >> (32 - bits)) as usize).cast());
-                bt_opt::prefetch_t0(h5.as_ptr().add(hash5(ptr, bits)).cast());
-            }
-        }
-    }
-
-    #[inline(always)]
-    fn is_better_normal(
-        ml: usize,
-        dist: usize,
-        best_len: usize,
-        best_off: u32,
-        best_type: u8,
-    ) -> bool {
-        if best_type < 4 {
-            let need = if dist >= 65536 { 2 } else { 1 };
-            ml > best_len + need
-        } else if best_len == 0 || ml > best_len + 1 {
-            // Formerly two `else if` arms with identical `true` bodies (clippy
-            // `if_same_then_else`): "no candidate yet" and "longer by >= 2" both accept.
-            // Merging is behavior-identical, so emitted UL v7 bits are unchanged.
-            true
-        } else if ml == best_len + 1 {
-            (dist as u64) < ((best_off as u64) << 7)
-        } else if ml == best_len {
-            (dist as u32) < best_off
-        } else if ml + 1 == best_len && ml >= 4 {
-            ((dist as u64) << 7) < (best_off as u64)
-        } else {
-            false
-        }
-    }
-
-    /// Best rep/bucket/h5 match at `p` as `(len, off, otype)`.
-    ///
-    /// # Safety
-    /// `src_ptr` must be valid for reads of `blk_end` bytes, `bend == src_ptr + blk_end`,
-    /// `btab.len() >= 1 << bits`, and `h5.len() >= 1 << bits`.
-    #[inline(always)]
-    #[allow(clippy::too_many_arguments)] // The parser supplies its table size and match state.
-    unsafe fn find_best(
-        src_ptr: *const u8,
-        blk_end: usize,
-        bend: *const u8,
-        p: usize,
-        rep: &[u32; 4],
-        btab: &[Bucket4],
-        h5: &[u32],
-        bits: u32,
-    ) -> (usize, u32, u8) {
-        if p + 8 > blk_end {
-            return (0, 0, 4);
-        }
-        let mut best_len: usize = 0;
-        let mut best_off: u32 = 0;
-        let mut best_type: u8 = 4;
-
-        // SAFETY: `p + 8 <= blk_end` covers loads at `cur_p`; match sources `p - d` / `cand`
-        // satisfy `1 <= dist <= p` (both bounds are tested before any load), so
-        // `match_len_fast(.., bend)` and the tail probe `cand + best_len < p + max_ml ==
-        // blk_end` stay in bounds; hash indices are below the caller-guaranteed table sizes.
-        unsafe {
-            let cur_p = src_ptr.add(p);
-            for (r, &d) in rep.iter().enumerate() {
-                let d = d as usize;
-                if d <= p
-                    && d <= MAX_WIN
-                    && *src_ptr.add(p - d) == *cur_p
-                    && *src_ptr.add(p - d + 1) == *cur_p.add(1)
-                {
-                    let ml = 2 + match_len_fast(src_ptr.add(p - d + 2), cur_p.add(2), bend);
-                    if ml > best_len {
-                        best_len = ml;
-                        best_off = d as u32;
-                        best_type = r as u8;
-                        if ml >= 32 {
-                            return (best_len, best_off, best_type);
-                        }
-                    }
-                }
-            }
-
-            let t4 = load_u32_le(cur_p);
-            let prod = t4.wrapping_mul(2654435761u32);
-            let h4 = (prod >> (32 - bits)) as usize;
-            let tag_hi = (prod << bits) & TAG_MASK;
-            let max_ml = blk_end - p;
-            // A stored field is `cand + 1` modulo the window, so this difference is the true
-            // distance while the entry is younger than one window. An older entry aliases
-            // to another distance, which the byte comparisons below accept or reject.
-            let field_now = (p as u32).wrapping_add(1);
-
-            // Search 4-way btab FIRST (newest-to-oldest = increasing distance) so close
-            // matches are never shadowed by a distant h5 match; filter by packed 10-bit
-            // orthogonal hash tags before touching `src_ptr.add(cand)`.
-            let b = btab.get_unchecked(h4);
-            for &cur in &b.pos {
-                if cur == 0 {
+            let at = |p: usize| src_ptr.add(p);
+            let long_at = |p: usize| long.add(hash_bytes::<8>(at(p), long_bits));
+            let short_at = |p: usize| short.add(hash_bytes::<6>(at(p), short_bits));
+            let bend = at(block.end);
+            'block: loop {
+                let mut step = 1;
+                let mut next_step = ip + 256;
+                let mut ip1 = ip + 1;
+                if ip1 > ilimit {
                     break;
                 }
-                if (cur & TAG_MASK) != tag_hi {
-                    continue;
-                }
-                let dist = (field_now.wrapping_sub(cur) & POS_MASK) as usize;
-                if dist == 0 || dist > p {
-                    continue;
-                }
-                let cand = p - dist;
-                if best_len >= 4 {
-                    if best_len >= max_ml {
-                        break;
+                let r0 = rep[0] as usize;
+                let mut long_slot = long_at(ip);
+                let mut far = *long_slot as usize;
+                let searched = loop {
+                    let short_slot = short_at(ip);
+                    let near = *short_slot as usize;
+                    *long_slot = ip as u32;
+                    *short_slot = ip as u32;
+                    // Three bytes at the next position, by the last offset.
+                    let start = ip + 1;
+                    if (load_u32_le(at(start)) ^ load_u32_le(at(start - r0))) << 8 == 0 {
+                        let back = match_len_back(at(start), at(start - r0), start - anchor, start - r0);
+                        let ml = 3 + match_len16(at(start - r0 + 3), at(start + 3), bend);
+                        sink.push_rep(at(anchor), start - back - anchor, back + ml - 2, 0);
+                        anchor = start + ml;
+                        break ip;
                     }
-                    if *src_ptr.add(cand + best_len) != *cur_p.add(best_len) {
-                        continue;
-                    }
-                }
-                if load_u32_le(src_ptr.add(cand)) == t4 {
-                    let ml = 4 + match_len_fast(src_ptr.add(cand + 4), cur_p.add(4), bend);
-                    if is_better_normal(ml, dist, best_len, best_off, best_type) {
-                        best_len = ml;
-                        best_off = dist as u32;
-                        best_type = 4;
-                        if ml >= 32 {
-                            break;
+                    let next_slot = long_at(ip1);
+                    let word = load_u64_le(at(ip));
+                    let found = 'found: {
+                        if load_u64_le(at(far)) == word {
+                            break 'found Some((ip, far, 8 + match_len16(at(far + 8), at(ip + 8), bend)));
                         }
-                    }
-                }
-            }
-
-            let c5 = *h5.get_unchecked(hash5(cur_p, bits));
-            if c5 > 0 && (c5 & TAG_MASK) == tag_hi && c5 != b.pos[0] && best_len < 32 {
-                let dist = (field_now.wrapping_sub(c5) & POS_MASK) as usize;
-                let cand = p.wrapping_sub(dist);
-                if dist > 0 && dist <= p && load_u32_le(src_ptr.add(cand)) == t4 {
-                    let ml = 4 + match_len_fast(src_ptr.add(cand + 4), cur_p.add(4), bend);
-                    if is_better_normal(ml, dist, best_len, best_off, best_type) {
-                        best_len = ml;
-                        best_off = dist as u32;
-                        best_type = 4;
-                    }
-                }
-            }
-        }
-
-        (best_len, best_off, best_type)
-    }
-
-    let mut pos: usize = 0;
-    while pos < n {
-        let blk_start = pos;
-        let blk_end = n.min(pos + FAST_BLOCK_SIZE);
-        // `wrapping_add` is safe; `blk_end <= n` keeps this the in-bounds/one-past-end pointer.
-        let bend = src_ptr.wrapping_add(blk_end);
-        seqs.clear();
-        let saved_rep = rep;
-        let mut anchor = pos;
-        let mut mavg = FULL_MATCH_AVG;
-        let mut hinted = pos;
-
-        while pos + 8 <= blk_end {
-            // SAFETY: `src_ptr` is valid for `n >= blk_end` bytes and `bend == src_ptr +
-            // blk_end`; `btab`/`h5` were resized to `1 << bits` / `1 << bits` and only hold
-            // positions inserted from this chunk. Backward extension reads `pos - 1 - off >= 0`.
-            unsafe {
-                prefetch_ahead(src_ptr, n, pos, &mut hinted, btab, h5, bits);
-                let (mut ml, mut off, mut otype) =
-                    find_best(src_ptr, blk_end, bend, pos, &rep, btab, h5, bits);
-                insert_pos(src_ptr, n, pos, btab, h5, bits);
-
-                if ml < 3 && !(otype < 4 && ml >= 2) {
-                    record_miss(&mut mavg);
-                    // Short misses and text keep byte-by-byte probing.
-                    pos += if pos - anchor >= 4096 && mavg < FULL_MATCH_AVG / 128 {
-                        2 + ((pos ^ (pos >> 1)) & 1)
-                    } else {
-                        1
-                    };
-                    continue;
-                }
-
-                if ml < 24 && pos + 9 <= blk_end {
-                    let (ml2, off2, otype2) =
-                        find_best(src_ptr, blk_end, bend, pos + 1, &rep, btab, h5, bits);
-                    let take_lazy = if otype2 < 4 {
-                        if otype < 4 {
-                            ml2 > ml + 1 || (ml2 == ml + 1 && otype2 < otype)
-                        } else {
-                            ml2 > ml || (ml2 == ml && off >= 4096)
-                        }
-                    } else if otype < 4 {
-                        ml2 > ml + 2 || (ml2 == ml + 2 && off2 < 4096)
-                    } else {
-                        ml2 > ml + 1 || (ml2 == ml + 1 && ((off2 as u64) << 7) < (off as u64))
-                    };
-                    if take_lazy {
-                        pos += 1;
-                        insert_pos(src_ptr, n, pos, btab, h5, bits);
-                        ml = ml2;
-                        off = off2;
-                        otype = otype2;
-                    }
-                }
-
-                let ins_start = pos + 1;
-                while pos > anchor
-                    && pos > off as usize
-                    && *src_ptr.add(pos - 1) == *src_ptr.add(pos - off as usize - 1)
-                {
-                    pos -= 1;
-                    ml += 1;
-                }
-
-                record_match(&mut mavg, ml);
-                let ll = (pos - anchor) as u32;
-                seqs.push(Seq::new(ll, ml as u32, off, otype));
-                apply_rep_update(&mut rep, otype, off);
-
-                let end_m = pos + ml;
-                // The parse resumes at the match end: hint there before the inserts below.
-                prefetch_ahead(src_ptr, n, end_m, &mut hinted, btab, h5, bits);
-                let ins_lim = end_m.min(ins_start + 3);
-                for q in ins_start..ins_lim {
-                    insert_pos(src_ptr, n, q, btab, h5, bits);
-                }
-                if end_m > ins_lim + 1 {
-                    insert_pos(src_ptr, n, end_m - 2, btab, h5, bits);
-                }
-                pos = end_m;
-                anchor = pos;
-            }
-        }
-
-        let last_ll = (blk_end - anchor) as u32;
-        pos = blk_end;
-        if !emit_block_v4(
-            src,
-            blk_start,
-            (blk_end - blk_start) as u32,
-            seqs,
-            last_ll,
-            &saved_rep,
-            0,
-            false,
-            bb,
-            out,
-        ) {
-            rep = saved_rep;
-        }
-    }
-}
-
-// Sixteen tagged positions fit in one cache line. A tag hit still
-// requires a full four-byte comparison before a match can be emitted.
-#[derive(Clone, Copy, Default)]
-#[repr(C, align(64))]
-struct Hc4Bucket {
-    entries: [u32; 16],
-}
-
-impl Hc4Bucket {
-    const POS_BITS: u32 = 23;
-    const POS_MASK: u32 = (1 << Self::POS_BITS) - 1;
-    const TAG_MASK: u32 = !Self::POS_MASK;
-
-    #[inline(always)]
-    fn candidates(&self, tag: u32, depth: usize) -> u32 {
-        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-        {
-            use core::arch::x86_64::*;
-            // SAFETY: the two halves are each aligned to 32 bytes and
-            // contain eight initialized u32s. AVX2 is enabled.
-            unsafe {
-                let ptr = self.entries.as_ptr().cast();
-                let mask = |v| {
-                    let tags = _mm256_and_si256(v, _mm256_set1_epi32(Self::TAG_MASK as i32));
-                    let hits = _mm256_cmpeq_epi32(tags, _mm256_set1_epi32(tag as i32));
-                    _mm256_movemask_ps(_mm256_castsi256_ps(hits)) as u32
-                };
-                let lo = mask(_mm256_load_si256(ptr));
-                if depth <= 8 {
-                    lo & ((1 << depth) - 1)
-                } else {
-                    (lo | (mask(_mm256_load_si256(ptr.add(1))) << 8)) & ((1 << depth) - 1)
-                }
-            }
-        }
-        #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
-        {
-            let mut mask = 0;
-            for (i, &entry) in self.entries[..depth].iter().enumerate() {
-                mask |= u32::from(entry & Self::TAG_MASK == tag) << i;
-            }
-            mask
-        }
-    }
-}
-
-struct Hc4WorkerState {
-    buckets: Vec<Hc4Bucket>,
-    h5: Vec<[u32; 2]>,
-    long: Vec<u32>,
-    seqs: Vec<Seq>,
-    bb: BlockBuffers,
-}
-
-/// Width of the level-4 long-range table for a chunk of `n` bytes: one slot per 64 bytes,
-/// 4 Ki to 1 Mi slots. The table keeps one searched position in eight, chosen by content.
-fn hc4_long_bits(n: usize) -> u32 {
-    (n >> 6).max(1).next_power_of_two().ilog2().clamp(12, 20)
-}
-
-impl Hc4WorkerState {
-    fn new() -> Self {
-        Self {
-            buckets: Vec::new(),
-            h5: Vec::new(),
-            long: Vec::new(),
-            seqs: Vec::new(),
-            bb: BlockBuffers::new(),
-        }
-    }
-
-    /// Sizes the block buffers for a chunk of `n` bytes.
-    fn reserve(&mut self, n: usize) {
-        let lim = BlockLimits::hc4(L4_BLOCK_SIZE.min(n));
-        reserve_total(&mut self.seqs, lim.seqs);
-        self.bb.reserve(&lim);
-    }
-}
-
-// Level 4: tagged four-byte buckets, two-way h5, and double-lazy parsing.
-fn compress_chunk_l4<const TEXT: bool>(src: &[u8], out: &mut Vec<u8>, st: &mut Hc4WorkerState) {
-    const POS_MASK: u32 = Hc4Bucket::POS_MASK;
-    const TAG_MASK: u32 = Hc4Bucket::TAG_MASK;
-    const SHORT_WIN: usize = 1 << 20;
-    const LONG_WIN: usize = 1usize << 23; // 8 MB reach for h5 & rep matches
-    const LAZY_DEPTH: usize = 6;
-    const NICE_LEN: usize = 48;
-    const LAZY_LIMIT: usize = 32;
-    /// Bytes a long-range match must gain over a match found by the other tables.
-    const LONG_EXTRA: usize = 6;
-
-    let n = src.len();
-    st.reserve(n);
-    let src_ptr = src.as_ptr();
-    let h4bits = small_hash_bits(n, 18);
-    let h5bits = small_hash_bits(n, 17);
-    let buckets = reset_hash(&mut st.buckets, h4bits, Hc4Bucket::default());
-    let h5 = reset_hash(&mut st.h5, h5bits, [0; 2]);
-    let long_bits = hc4_long_bits(n);
-    let long = reset_hash(&mut st.long, long_bits, 0u32);
-    let mut rep = [1u32, 4, 8, 16];
-    let seqs = &mut st.seqs;
-    let bb = &mut st.bb;
-    bb.hist.clear();
-
-    /// Inserts a position into the tagged buckets and the two-way h5 table.
-    ///
-    /// A bucket field holds `p + 1` modulo `1 << POS_BITS`: the buckets are a sliding
-    /// window on chunks of any length. Zero stays reserved for an empty slot, so the one
-    /// position per window whose field would be zero only enters the h5 table.
-    ///
-    /// # Safety
-    /// The source pointer must be readable for n bytes.
-    /// Both tables must have the sizes implied by the supplied hash widths.
-    #[inline(always)]
-    unsafe fn insert_pos(
-        src_ptr: *const u8,
-        n: usize,
-        p: usize,
-        buckets: &mut [Hc4Bucket],
-        h5: &mut [[u32; 2]],
-        (h4bits, h5bits): (u32, u32),
-    ) {
-        if p + 8 > n {
-            return;
-        }
-        let v = (p + 1) as u32;
-        // SAFETY: p + 8 <= n covers the loads. Hash outputs are below the table sizes.
-        unsafe {
-            let ptr = src_ptr.add(p);
-            let prod = load_u32_le(ptr).wrapping_mul(2654435761);
-            let idx4 = (prod >> (32 - h4bits)) as usize;
-            if v & POS_MASK != 0 {
-                let entries = &mut buckets.get_unchecked_mut(idx4).entries;
-                entries.copy_within(..15, 1);
-                entries[0] = ((prod << h4bits) & TAG_MASK) | (v & POS_MASK);
-            }
-            let b5 = h5.get_unchecked_mut(hash5(ptr, h5bits));
-            b5[1] = b5[0];
-            b5[0] = v;
-        }
-    }
-
-    /// Prefetches the bucket and the h5 slot of the positions [`prefetch_window`] gives for
-    /// `from`. Both tables miss the cache; hinted early, the loads of `find_best` overlap.
-    ///
-    /// # Safety
-    /// The source pointer must be readable for n bytes.
-    /// Both tables must have the sizes implied by the supplied hash widths.
-    #[inline(always)]
-    unsafe fn prefetch_ahead(
-        src_ptr: *const u8,
-        n: usize,
-        from: usize,
-        hinted: &mut usize,
-        buckets: &[Hc4Bucket],
-        h5: &[[u32; 2]],
-        (h4bits, h5bits): (u32, u32),
-    ) {
-        for p in prefetch_window(hinted, from, n) {
-            // SAFETY: the window only holds positions with p + 8 <= n, which covers both
-            // hash loads. Hash outputs are below the table sizes.
-            unsafe {
-                let ptr = src_ptr.add(p);
-                let prod = load_u32_le(ptr).wrapping_mul(2654435761);
-                let idx4 = (prod >> (32 - h4bits)) as usize;
-                bt_opt::prefetch_t0(buckets.as_ptr().add(idx4).cast());
-                bt_opt::prefetch_t0(h5.as_ptr().add(hash5(ptr, h5bits)).cast());
-            }
-        }
-    }
-
-    #[inline(always)]
-    fn is_better_normal<const TEXT: bool>(
-        ml: usize,
-        dist: usize,
-        best_len: usize,
-        best_off: u32,
-        best_type: u8,
-    ) -> bool {
-        // Four literals often cost less than a distant slot, its tail and a token.
-        if TEXT && ml == 4 && dist >= 65536 {
-            return false;
-        }
-        if best_type < 4 {
-            let need = if dist >= 65536 { 2 } else { 1 };
-            ml > best_len + need
-        } else if best_len == 0 || ml > best_len + 1 {
-            // Formerly two arms with identical `true` bodies (clippy `if_same_then_else`);
-            // merged without any behavior change (UL v7 output is bit-identical).
-            true
-        } else if ml == best_len + 1 {
-            (dist as u64) < ((best_off as u64) << 6)
-        } else if ml == best_len {
-            (dist as u32) < best_off
-        } else if ml + 1 == best_len && ml >= 4 {
-            ((dist as u64) << 6) < (best_off as u64)
-        } else {
-            false
-        }
-    }
-
-    #[inline(always)]
-    fn is_lazy_better(
-        ml2: usize,
-        off2: u32,
-        otype2: u8,
-        ml: usize,
-        off: u32,
-        otype: u8,
-    ) -> bool {
-        if otype2 < 4 {
-            if otype < 4 {
-                ml2 > ml + 1 || (ml2 == ml + 1 && otype2 < otype)
-            } else {
-                ml2 > ml || (ml2 == ml && off >= 4096)
-            }
-        } else if otype < 4 {
-            ml2 > ml + 2 || (ml2 == ml + 2 && off2 < 4096)
-        } else {
-            ml2 > ml + 1 || (ml2 == ml + 1 && ((off2 as u64) << 6) < (off as u64))
-        }
-    }
-
-    #[inline(always)]
-    fn is_lazy2_better(
-        ml2: usize,
-        off2: u32,
-        otype2: u8,
-        ml: usize,
-        off: u32,
-        otype: u8,
-    ) -> bool {
-        if otype2 < 4 {
-            if otype < 4 {
-                ml2 > ml + 2
-            } else {
-                ml2 >= ml + 2
-            }
-        } else if otype < 4 {
-            ml2 > ml + 3
-        } else {
-            ml2 > ml + 2 || (ml2 == ml + 2 && ((off2 as u64) << 6) < (off as u64))
-        }
-    }
-
-    /// Best rep/bucket/h5 match at `p` as `(len, off, otype)`.
-    ///
-    /// # Safety
-    /// `src_ptr` must be valid for reads of `blk_end` bytes, `bend == src_ptr + blk_end`, and
-    /// the tables must have the sizes required by `insert_pos`.
-    #[inline(always)]
-    #[allow(clippy::too_many_arguments)] // Inlined hot-loop helper; args are the parser's registers.
-    unsafe fn find_best<const TEXT: bool>(
-        src_ptr: *const u8,
-        blk_end: usize,
-        bend: *const u8,
-        p: usize,
-        rep: &[u32; 4],
-        buckets: &[Hc4Bucket],
-        h5: &[[u32; 2]],
-        (h4bits, h5bits): (u32, u32),
-        max_depth: usize,
-    ) -> (usize, u32, u8) {
-        if p + 8 > blk_end {
-            return (0, 0, 4);
-        }
-        let mut best_len: usize = 0;
-        let mut best_off: u32 = 0;
-        let mut best_type: u8 = 4;
-
-        // SAFETY: p + 8 <= blk_end covers loads at cur_p. Each candidate distance is
-        // tested to lie in 1..=p before any load, and probes past the prefix are
-        // bounded by blk_end. Hash outputs are within the supplied table sizes.
-        unsafe {
-            let cur_p = src_ptr.add(p);
-            for (r, &d) in rep.iter().enumerate() {
-                let d = d as usize;
-                if d <= p
-                    && d <= LONG_WIN
-                    && load_u16_le(src_ptr.add(p - d)) == load_u16_le(cur_p)
-                {
-                    let ml = 2 + match_len_fast(src_ptr.add(p - d + 2), cur_p.add(2), bend);
-                    if ml > best_len {
-                        best_len = ml;
-                        best_off = d as u32;
-                        best_type = r as u8;
-                        if ml >= NICE_LEN {
-                            return (best_len, best_off, best_type);
-                        }
-                    }
-                }
-            }
-
-            let t4 = load_u32_le(cur_p);
-            let max_ml = blk_end - p;
-
-            let prod = t4.wrapping_mul(2654435761);
-            let idx4 = (prod >> (32 - h4bits)) as usize;
-            let tag = (prod << h4bits) & TAG_MASK;
-            let bucket = buckets.get_unchecked(idx4);
-            let first_c4 = bucket.entries[0] & POS_MASK;
-            // The newest H4 entry was tried above only within `SHORT_WIN`: past it, its H5
-            // twin is still a candidate.
-            let first_in_reach =
-                ((p as u32).wrapping_add(1).wrapping_sub(first_c4) & POS_MASK) as usize <= SHORT_WIN;
-            let mut hits = bucket.candidates(tag, max_depth);
-            while hits != 0 {
-                let entry = bucket.entries[hits.trailing_zeros() as usize];
-                hits &= hits - 1;
-                if entry == 0 {
-                    break;
-                }
-                // The field is `cand + 1` modulo the window: the true distance while the
-                // entry is younger than one window, an alias the byte checks reject after.
-                let dist = ((p as u32).wrapping_add(1).wrapping_sub(entry) & POS_MASK) as usize;
-                if dist == 0 || dist > SHORT_WIN || dist > p {
-                    break;
-                }
-                let cand = p - dist;
-                if best_len >= 4 {
-                    if best_len >= max_ml {
-                        break;
-                    }
-                    if *src_ptr.add(cand + best_len) != *cur_p.add(best_len) {
-                        continue;
-                    }
-                }
-                if load_u32_le(src_ptr.add(cand)) == t4 {
-                    let ml = 4 + match_len_fast(src_ptr.add(cand + 4), cur_p.add(4), bend);
-                    if is_better_normal::<TEXT>(ml, dist, best_len, best_off, best_type) {
-                        best_len = ml;
-                        best_off = dist as u32;
-                        best_type = 4;
-                        if ml >= NICE_LEN {
-                            break;
-                        }
-                    }
-                }
-            }
-
-            // 2-way 5-byte hash lookup across the full 8 MB chunk for long-range matches.
-            if best_len < NICE_LEN {
-                let b5 = *h5.get_unchecked(hash5(cur_p, h5bits));
-                for &c5 in &b5 {
-                    if c5 == 0 {
-                        break;
-                    }
-                    if c5 & POS_MASK == first_c4 && first_in_reach {
-                        continue;
-                    }
-                    let cand = (c5 - 1) as usize;
-                    if cand < p {
-                        let dist = p - cand;
-                        if dist <= LONG_WIN
-                            && (best_len < 4
-                                || (best_len < max_ml
-                                    && *src_ptr.add(cand + best_len) == *cur_p.add(best_len)))
-                            && load_u32_le(src_ptr.add(cand)) == t4
-                        {
-                            let ml = 4 + match_len_fast(src_ptr.add(cand + 4), cur_p.add(4), bend);
-                            if is_better_normal::<TEXT>(ml, dist, best_len, best_off, best_type) {
-                                best_len = ml;
-                                best_off = dist as u32;
-                                best_type = 4;
-                                if ml >= NICE_LEN {
-                                    break;
+                        far = *next_slot as usize;
+                        if load_u32_le(at(near)) == word as u32 {
+                            let ml = 4 + match_len16(at(near + 4), at(ip + 4), bend);
+                            // The next position may have a longer one.
+                            if load_u64_le(at(far)) == load_u64_le(at(ip1)) {
+                                let next_ml = 8 + match_len16(at(far + 8), at(ip1 + 8), bend);
+                                if next_ml > ml {
+                                    break 'found Some((ip1, far, next_ml));
                                 }
                             }
+                            break 'found Some((ip, near, ml));
+                        }
+                        None
+                    };
+                    if let Some((start, from, ml)) = found {
+                        // With a longer step, `ip1` may lie behind the match.
+                        if step < 4 {
+                            *next_slot = ip1 as u32;
+                        }
+                        let back = match_len_back(at(start), at(from), start - anchor, from);
+                        let off = (start - from) as u32;
+                        sink.push_new(at(anchor), start - back - anchor, back + ml - 2, off);
+                        rep = [off, rep[0], rep[1], rep[2]];
+                        anchor = start + ml;
+                        break ip;
+                    }
+                    if ip1 >= next_step {
+                        step += 1;
+                        next_step += 256;
+                        bt_opt::prefetch_t0(src_ptr.wrapping_add(ip1 + 64));
+                        bt_opt::prefetch_t0(src_ptr.wrapping_add(ip1 + 128));
+                    }
+                    ip = ip1;
+                    ip1 += step;
+                    long_slot = next_slot;
+                    if ip1 > ilimit {
+                        break 'block;
+                    }
+                };
+                ip = anchor;
+                if ip <= ilimit {
+                    *long_at(searched + 2) = (searched + 2) as u32;
+                    *long_at(ip - 2) = (ip - 2) as u32;
+                    *short_at(searched + 2) = (searched + 2) as u32;
+                    *short_at(ip - 1) = (ip - 1) as u32;
+                    while ip <= ilimit && load_u32_le(at(ip)) == load_u32_le(at(ip - rep[1] as usize)) {
+                        let ml = 4 + match_len16(at(ip - rep[1] as usize + 4), at(ip + 4), bend);
+                        *short_at(ip) = ip as u32;
+                        *long_at(ip) = ip as u32;
+                        sink.push_rep(at(ip), 0, ml - 2, 1);
+                        rep.swap(0, 1);
+                        ip += ml;
+                        anchor = ip;
+                    }
+                }
+            }
+        }
+        *reps = rep;
+        (sink, anchor)
+    });
+}
+
+/// Level 3: matches of 4 bytes or more from a table of positions and one of buckets of four, of 3
+/// or more at repeated offsets, and a look at the next two positions for a better one.
+fn compress_chunk_l3(src: &[u8], out: &mut Vec<u8>, st: &mut FastWorkerState) {
+    let (long_bits, short_bits) =
+        (small_hash_bits(src.len(), LONG_BITS), small_hash_bits(src.len(), SHORT_BITS));
+    let tables = (sized_hash(&mut st.long, long_bits), sized_hash(&mut st.short4, short_bits));
+    if long_bits == LONG_BITS {
+        parse_l3::<true>(src, out, tables, st.reach, &mut st.coder);
+    } else {
+        parse_l3::<false>(src, out, tables, st.reach, &mut st.coder);
+    }
+}
+
+/// `FULL`: as for [`parse_l1`].
+///
+/// Which candidates of a position match is close to random, and a misprediction takes longer than
+/// all their tests: these are made together, and the longest match is kept without a branch.
+fn parse_l3<const FULL: bool>(
+    src: &[u8],
+    out: &mut Vec<u8>,
+    (long, short): (&mut [u32], &mut [u128]),
+    reach: usize,
+    coder: &mut fast_block::Encoder,
+) {
+    /// A match this long is taken without a look at the next positions.
+    const NICE_LEN: usize = 64;
+    /// Positions after a match where a better one is looked for.
+    const LAZY: usize = 2;
+    /// What a match must save, and one at a later position more than the one before it, in 16ths
+    /// of a bit.
+    const MIN_GAIN: i32 = 32;
+    /// Bytes of a match that enter the short table, after the first eight.
+    const FILL: usize = 64;
+
+    #[derive(Clone, Copy)]
+    struct Found {
+        start: usize,
+        from: usize,
+        len: usize,
+        off_type: u32,
+        gain: i32,
+    }
+
+    let (long_bits, short_bits) =
+        if FULL { (LONG_BITS, SHORT_BITS) } else { (long.len().ilog2(), short.len().ilog2()) };
+    assert!(long.len() == 1 << long_bits && short.len() == 1 << short_bits);
+    let src_ptr = src.as_ptr();
+    compress_fast_blocks(src, out, coder, |block, reps, lit_price, mut sink| {
+        let mut ip = block.start;
+        if ip.is_multiple_of(reach) {
+            long.fill(ip as u32);
+            short.fill(ip as u128 * (1 | 1 << 32 | 1 << 64 | 1 << 96));
+            ip += 1;
+        }
+        let (long, short) = (long.as_mut_ptr(), short.as_mut_ptr());
+        let ilimit = block.end - FAST_TAIL;
+        let mut anchor = block.start;
+        let mut rep = *reps;
+
+        // What a match saves: its bytes as literals, less a token and an offset.
+        let gain_new = |len: usize, off: usize| {
+            lit_price * len as i32 - 16 * (off as u32 | 1).ilog2() as i32 - 136
+        };
+        let gain_rep = |len: usize, off_type: usize| {
+            lit_price * len as i32 - if off_type == 0 { 96 } else { 104 }
+        };
+
+        // SAFETY: as for level 1, with searches up to `ilimit` and a match by the last offset one
+        // position later at most, of 3 bytes and more. The last position looked at lies inside
+        // the match taken or before it: two bytes after its start at most.
+        unsafe {
+            let at = |p: usize| src_ptr.add(p);
+            let long_at = |p: usize| long.add(hash_bytes::<8>(at(p), long_bits));
+            let short_at = |p: usize| short.add(hash_bytes::<4>(at(p), short_bits));
+            let bend = at(block.end);
+            // Enters `p` in both tables. Returns the candidates it finds there, those of its
+            // bucket first, from the newest to the oldest.
+            let enter = |p: usize| -> [usize; 5] {
+                let slot = long_at(p);
+                let far = *slot as usize;
+                *slot = p as u32;
+                let bucket = short_at(p);
+                let old = *bucket;
+                *bucket = old << 32 | p as u128;
+                let (new, old) = (old as u64, (old >> 64) as u64);
+                [new as u32 as usize, (new >> 32) as usize, old as u32 as usize, (old >> 32) as usize, far]
+            };
+            let mut step = 1;
+            let mut next_step = ip + 1024;
+            'block: loop {
+                let r0 = rep[0] as usize;
+                let mut best = loop {
+                    if ip > ilimit {
+                        break 'block;
+                    }
+                    let cands = enter(ip);
+                    let start = ip + 1;
+                    if (load_u32_le(at(start)) ^ load_u32_le(at(start - r0))) << 8 == 0 {
+                        let from = start - r0;
+                        let len = 3 + match_len16(at(from + 3), at(start + 3), bend);
+                        break Found { start, from, len, off_type: 0, gain: gain_rep(len, 0) };
+                    }
+                    let word = load_u32_le(at(ip));
+                    if cands.into_iter().fold(false, |hit, c| hit | (load_u32_le(at(c)) == word)) {
+                        let (mut from, mut len, mut whole) = (0, 0, 0u32);
+                        for (i, c) in cands.into_iter().enumerate() {
+                            let same = same16(at(c), at(ip));
+                            let longer = same > len;
+                            len = core::hint::select_unpredictable(longer, same, len);
+                            from = core::hint::select_unpredictable(longer, c, from);
+                            whole |= u32::from(same == 16) << i;
+                        }
+                        while whole != 0 {
+                            let c = cands[whole.trailing_zeros() as usize];
+                            whole &= whole - 1;
+                            let same = 16 + match_len_fast(at(c + 16), at(ip + 16), bend);
+                            if same > len {
+                                len = same;
+                                from = c;
+                            }
+                        }
+                        break Found { start: ip, from, len, off_type: NEW_OFFSET, gain: gain_new(len, ip - from) };
+                    }
+                    if ip >= next_step {
+                        step += 1;
+                        next_step += 1024;
+                        bt_opt::prefetch_t0(src_ptr.wrapping_add(ip + 64));
+                        bt_opt::prefetch_t0(src_ptr.wrapping_add(ip + 128));
+                    }
+                    ip += step;
+                };
+
+                let mut left = LAZY;
+                while left != 0 && best.len < NICE_LEN && ip < ilimit {
+                    ip += 1;
+                    left -= 1;
+                    let [near @ .., far] = enter(ip);
+                    let word = load_u32_le(at(ip));
+                    let need = best.gain + MIN_GAIN;
+                    for (off_type, &r) in rep.iter().enumerate() {
+                        let r = r as usize;
+                        if r <= ip && (load_u32_le(at(ip - r)) ^ word) << 8 == 0 {
+                            let len = 3 + match_len16(at(ip - r + 3), at(ip + 3), bend);
+                            let gain = gain_rep(len, off_type);
+                            if gain > need && gain > best.gain {
+                                best = Found { start: ip, from: ip - r, len, off_type: off_type as u32, gain };
+                                left = LAZY;
+                            }
                         }
                     }
-                }
-            }
-        }
-
-        (best_len, best_off, best_type)
-    }
-
-    /// Slot and sampling test of the 8 bytes at `ptr`: `Some(slot)` for one position in
-    /// eight, chosen by content so that equal 8-byte strings are sampled alike.
-    ///
-    /// # Safety
-    /// `ptr` must be readable for 8 bytes.
-    #[inline(always)]
-    unsafe fn long_slot(ptr: *const u8, bits: u32) -> Option<usize> {
-        // SAFETY: the caller guarantees 8 readable bytes.
-        let prod = unsafe { load_u64_le(ptr) }.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        ((prod >> (61 - bits)) & 7 == 0).then_some((prod >> (64 - bits)) as usize)
-    }
-
-    /// Swaps `p` into its long-range `slot` and returns the match at `p` against the
-    /// position the slot held, as `(len, dist)`, or `(0, 0)`. Reaches back to `LONG_REACH`.
-    ///
-    /// # Safety
-    /// `src_ptr` must be readable up to `bend`, `p + 8 <= bend - src_ptr`, and `slot` must
-    /// be below the table length.
-    #[inline(always)]
-    unsafe fn long_probe(
-        src_ptr: *const u8,
-        bend: *const u8,
-        p: usize,
-        slot: usize,
-        long: &mut [u32],
-    ) -> (usize, u32) {
-        const LONG_REACH: usize = 1 << 27;
-        // SAFETY: the slot is in the table; a candidate lies before p, so its 8 bytes are
-        // readable, and the match length is bounded by bend.
-        unsafe {
-            let cell = long.get_unchecked_mut(slot);
-            let v = *cell as usize;
-            *cell = (p + 1) as u32;
-            if v == 0 || v > p {
-                return (0, 0);
-            }
-            let cand = v - 1;
-            let dist = p - cand;
-            if dist > LONG_REACH || load_u64_le(src_ptr.add(cand)) != load_u64_le(src_ptr.add(p)) {
-                return (0, 0);
-            }
-            let ml = 8 + match_len_fast(src_ptr.add(cand + 8), src_ptr.add(p + 8), bend);
-            (ml, dist as u32)
-        }
-    }
-
-    let mut pos: usize = 0;
-    while pos < n {
-        let blk_start = pos;
-        let blk_end = n.min(pos + L4_BLOCK_SIZE);
-        // `wrapping_add` is safe; `blk_end <= n` keeps this the in-bounds/one-past-end pointer.
-        let bend = src_ptr.wrapping_add(blk_end);
-        seqs.clear();
-        let saved_rep = rep;
-        let mut anchor = pos;
-        let mut hinted = pos;
-
-        while pos + 8 <= blk_end {
-            // SAFETY: The source covers n >= blk_end bytes. Both tables use
-            // the supplied hash widths. Backward extension requires pos > off.
-            unsafe {
-                prefetch_ahead(src_ptr, n, pos, &mut hinted, buckets, h5, (h4bits, h5bits));
-                // The long-range slot is read after the main search: start its load now.
-                let lslot = long_slot(src_ptr.add(pos), long_bits);
-                if let Some(slot) = lslot {
-                    bt_opt::prefetch_t0(long.as_ptr().add(slot).cast());
-                }
-                let (mut ml, mut off, mut otype) = find_best::<TEXT>(
-                    src_ptr,
-                    blk_end,
-                    bend,
-                    pos,
-                    &rep,
-                    buckets,
-                    h5,
-                    (h4bits, h5bits),
-                    if TEXT { 16 } else { 12 },
-                );
-                if let Some(slot) = lslot {
-                    let (lml, ldist) = long_probe(src_ptr, bend, pos, slot, long);
-                    // A distant match pays a long distance: over a match of its own, it must
-                    // be clearly longer.
-                    if lml > ml
-                        && (ml < 4 || lml >= ml + LONG_EXTRA)
-                        && is_better_normal::<TEXT>(lml, ldist as usize, ml, off, otype)
-                    {
-                        ml = lml;
-                        off = ldist;
-                        otype = 4;
+                    if ip + best.len >= block.end {
+                        break;
+                    }
+                    // Only a longer match can be better: its last bytes are compared first. They
+                    // go one byte past the best one, so none of these takes the last of the block.
+                    let mut look_at = |c: usize| {
+                        debug_assert!(ip + best.len < block.end);
+                        let tail = best.len - 3;
+                        if load_u32_le(at(c + tail)) == load_u32_le(at(ip + tail)) {
+                            let len = match_len16(at(c), at(ip), bend.sub(1));
+                            let gain = gain_new(len, ip - c);
+                            if gain > need && gain > best.gain && len >= 4 {
+                                best = Found { start: ip, from: c, len, off_type: NEW_OFFSET, gain };
+                                left = LAZY;
+                            }
+                        }
+                    };
+                    // Not one loop over the five: it takes 5 % longer to compress.
+                    look_at(far);
+                    for c in near {
+                        look_at(c);
                     }
                 }
-                insert_pos(src_ptr, n, pos, buckets, h5, (h4bits, h5bits));
-
-                if ml < 4 && !(otype < 4 && ml >= 2) {
-                    pos += 1 + ((pos - anchor) >> 8);
+                if best.gain < MIN_GAIN {
+                    ip += 1;
                     continue;
                 }
 
-                // Double-lazy lookahead: evaluate pos+1 (and pos+2 on shift or short match).
-                if ml < LAZY_LIMIT && pos + 9 <= blk_end {
-                    let (ml1, off1, otype1) = find_best::<TEXT>(
-                        src_ptr,
-                        blk_end,
-                        bend,
-                        pos + 1,
-                        &rep,
-                        buckets,
-                        h5,
-                        (h4bits, h5bits),
-                        LAZY_DEPTH,
-                    );
-                    if is_lazy_better(ml1, off1, otype1, ml, off, otype) {
-                        pos += 1;
-                        insert_pos(src_ptr, n, pos, buckets, h5, (h4bits, h5bits));
-                        ml = ml1;
-                        off = off1;
-                        otype = otype1;
-                        if ml < LAZY_LIMIT && pos + 9 <= blk_end {
-                            let (ml2, off2, otype2) = find_best::<TEXT>(
-                                src_ptr,
-                                blk_end,
-                                bend,
-                                pos + 1,
-                                &rep,
-                                buckets,
-                                h5,
-                                (h4bits, h5bits),
-                                LAZY_DEPTH,
-                            );
-                            if is_lazy_better(ml2, off2, otype2, ml, off, otype) {
-                                pos += 1;
-                                insert_pos(src_ptr, n, pos, buckets, h5, (h4bits, h5bits));
-                                ml = ml2;
-                                off = off2;
-                                otype = otype2;
-                            }
+                let Found { start, from, len, off_type, .. } = best;
+                let back = match_len_back(at(start), at(from), start - anchor, from);
+                let off = (start - from) as u32;
+                if off_type == NEW_OFFSET {
+                    sink.push_new(at(anchor), start - back - anchor, back + len - 2, off);
+                    rep = [off, rep[0], rep[1], rep[2]];
+                } else {
+                    sink.push_rep(at(anchor), start - back - anchor, back + len - 2, off_type);
+                    apply_rep_update(&mut rep, off_type as u8, off);
+                }
+                let mut fill = ip + 1;
+                ip = start + len;
+                anchor = ip;
+                step = 1;
+                next_step = ip + 1024;
+                if ip <= ilimit {
+                    // The rest of the match, eight positions at a time. Each takes the place of
+                    // the newest one in its bucket: the older ones stay.
+                    let last = ip - 1;
+                    let fill_end = ip.min(fill + 8 + FILL);
+                    while fill < fill_end {
+                        for i in 0..8 {
+                            let p = (fill + i).min(last);
+                            *short_at(p).cast::<u32>() = p as u32;
                         }
-                    } else if ml < 10 && pos + 10 <= blk_end {
-                        let (ml2, off2, otype2) = find_best::<TEXT>(
-                            src_ptr,
-                            blk_end,
-                            bend,
-                            pos + 2,
-                            &rep,
-                            buckets,
-                            h5,
-                            (h4bits, h5bits),
-                            LAZY_DEPTH,
-                        );
-                        if is_lazy2_better(ml2, off2, otype2, ml, off, otype) {
-                            insert_pos(src_ptr, n, pos + 1, buckets, h5, (h4bits, h5bits));
-                            pos += 2;
-                            insert_pos(src_ptr, n, pos, buckets, h5, (h4bits, h5bits));
-                            ml = ml2;
-                            off = off2;
-                            otype = otype2;
-                        }
+                        fill += 8;
+                    }
+                    *long_at(ip - 2) = (ip - 2) as u32;
+                    while ip <= ilimit && load_u32_le(at(ip)) == load_u32_le(at(ip - rep[1] as usize)) {
+                        let ml = 4 + match_len16(at(ip - rep[1] as usize + 4), at(ip + 4), bend);
+                        enter(ip);
+                        sink.push_rep(at(ip), 0, ml - 2, 1);
+                        rep.swap(0, 1);
+                        ip += ml;
+                        anchor = ip;
                     }
                 }
-
-                let ins_start = pos + 1;
-                while pos > anchor
-                    && pos > off as usize
-                    && *src_ptr.add(pos - 1) == *src_ptr.add(pos - off as usize - 1)
-                {
-                    pos -= 1;
-                    ml += 1;
-                }
-
-                let ll = (pos - anchor) as u32;
-                seqs.push(Seq::new(ll, ml as u32, off, otype));
-                apply_rep_update(&mut rep, otype, off);
-
-                let end_m = pos + ml;
-                // The parse resumes at the match end: hint there before the inserts below.
-                prefetch_ahead(src_ptr, n, end_m, &mut hinted, buckets, h5, (h4bits, h5bits));
-                let ins_lim = end_m.min(ins_start + 8);
-                for q in ins_start..ins_lim {
-                    insert_pos(src_ptr, n, q, buckets, h5, (h4bits, h5bits));
-                }
-                if end_m > ins_lim + 1 {
-                    insert_pos(src_ptr, n, end_m - 2, buckets, h5, (h4bits, h5bits));
-                }
-                pos = end_m;
-                anchor = pos;
             }
         }
-
-        let last_ll = (blk_end - anchor) as u32;
-        pos = blk_end;
-        if !emit_block_v4(
-            src,
-            blk_start,
-            (blk_end - blk_start) as u32,
-            seqs,
-            last_ll,
-            &saved_rep,
-            1,
-            true,
-            bb,
-            out,
-        ) {
-            rep = saved_rep;
-        }
-    }
+        *reps = rep;
+        (sink, anchor)
+    });
 }
 
 /// Copies `len` bytes in `32`-byte chunks, possibly over-copying up to `32 - 1` bytes.
@@ -4408,13 +3768,50 @@ fn dec_err<T>(msg: &'static str) -> Result<T> {
     Err(Error::CorruptStream(msg.into()))
 }
 
+/// Match copy for `off < 16` without a branch for `len <= 16`; may write up to 15 bytes past
+/// `len`.
+///
+/// # Safety
+/// `1 <= off < 16`, `dst - off` is readable up to `dst`, and `dst` is writable, in the same
+/// allocation, for `len` rounded up to a multiple of 8 (at least 16) bytes.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn copy_match_near(dst: *mut u8, off: usize, len: usize) {
+    // For `off < 8`, where bytes 4..8 and 8..16 come from, relative to `dst - off`: a multiple
+    // of `off` behind their destination, and at least a chunk behind it.
+    const SRC4: [u8; 8] = [0, 1, 2, 1, 4, 4, 4, 4];
+    const SRC8: [u8; 8] = [0, 1, 2, 2, 4, 3, 2, 1];
+    // The largest multiple of `off` that is `<= 16`; never below 9, more than a chunk.
+    const STEP: [u8; 16] = [0, 16, 16, 15, 16, 15, 12, 14, 16, 9, 10, 11, 12, 13, 14, 15];
+    // SAFETY: every chunk is read from bytes before its destination, which are initialized or
+    // already written, and written inside the range of the contract; `off` indexes the tables.
+    unsafe {
+        let src = dst.sub(off);
+        if off >= 8 {
+            core::ptr::copy_nonoverlapping(src, dst, 8);
+            core::ptr::copy_nonoverlapping(src.add(8), dst.add(8), 8);
+        } else {
+            *dst = *src;
+            *dst.add(1) = *src.add(1);
+            *dst.add(2) = *src.add(2);
+            *dst.add(3) = *src.add(3);
+            core::ptr::copy_nonoverlapping(src.add(SRC4[off] as usize), dst.add(4), 4);
+            core::ptr::copy_nonoverlapping(src.add(SRC8[off] as usize), dst.add(8), 8);
+        }
+        if len > 16 {
+            let step = *STEP.get_unchecked(off) as usize;
+            wildcopy8(dst.add(16), dst.add(16 - step), len - 16);
+        }
+    }
+}
+
 /// LZ match copy of `len` bytes from `dst - off` to `dst` (overlap-aware).
 ///
 /// # Safety
 /// `dst_base <= dst - off` with `off >= 1`, `dst_base..dst` initialized, `dst + len <= safe_end`,
 /// and `dst_base..safe_end` writable within one allocation. Over-copies are only used when
 /// `safe_end - dst` leaves the needed slack.
-#[inline(always)]
+#[inline(never)]
 unsafe fn copy_match(
     dst: *mut u8,
     off: usize,
@@ -4550,10 +3947,8 @@ unsafe fn decode_lit_only_ctx<const LIT_MODE: u8, const PROB_BITS: u32>(
                 let row: usize = $row;
                 let e = *cluts.add(row + (cs0 & cmask) as usize);
                 let x = (e >> 20) * (cs0 >> PROB_BITS) + ((e >> 8) & 0xFFF);
-                let m = (x < RANS_L) as u32;
-                let w = load_u16_le(csp) as u32;
-                let x = (x << (m << 4)) | (w & m.wrapping_neg());
-                csp = csp.add((m as usize) << 1);
+                let (x, used) = rans::renorm(x, load_u16_le(csp));
+                csp = csp.add(2 * used);
                 cs0 = cs1;
                 cs1 = x;
                 e
@@ -4792,7 +4187,7 @@ unsafe fn decode_ctx_run_dyn(
 ) -> Result<()> {
     let mut op_p = *op;
     if (blk_end_p as usize) - (op_p as usize) < rem_lits {
-        return Err("literal overrun".into());
+        return dec_err("literal overrun");
     }
     if (csend as usize) < (*csp as usize) {
         return dec_err("ctx literal stream mismatch");
@@ -4811,10 +4206,8 @@ unsafe fn decode_ctx_run_dyn(
                 let row: usize = $row;
                 let e = *cluts.add(row + (s0 & cmask) as usize);
                 let x = (e >> 20) * (s0 >> ctx_pb) + ((e >> 8) & 0xFFF);
-                let m = (x < RANS_L) as u32;
-                let w = load_u16_le(cp) as u32;
-                let x = (x << (m << 4)) | (w & m.wrapping_neg());
-                cp = cp.add((m as usize) << 1);
+                let (x, used) = rans::renorm(x, load_u16_le(cp));
+                cp = cp.add(2 * used);
                 s0 = s1;
                 s1 = x;
                 e
@@ -5131,6 +4524,404 @@ unsafe fn decode_lit_only_ctx_prefix(
     }
 }
 
+/// Batched sequence decode for blocks with raw literals, order-0 tokens and no `align4`.
+///
+/// What limits a loop that decodes and copies one sequence at a time is mispredicted branches
+/// (escaped length or not, repeat or new offset, short or long copy), so a batch goes through
+/// narrow passes with almost none, then through the copies. All bounds are checked once per
+/// batch, before anything of it is committed. From the first batch that fails a check (the end
+/// of the block is too near, or the stream is corrupt) the loops of [`decode_block_loop`] take
+/// over: they check every sequence, and report what is wrong.
+#[cfg(target_arch = "x86_64")]
+mod seq_batch {
+    use super::{LEN_TABLES, OFF_TABLES, TOK_LUT, copy_match_near, load_u64_le, wildcopy16};
+    use core::arch::x86_64::*;
+
+    /// Sequences per batch.
+    pub(super) const BATCH: usize = 64;
+
+    /// Extra-bit bytes a batch can touch: `<= 20 + 20 + 30` bits per sequence, then one load.
+    const BATCH_EB: usize = BATCH * 9 + 16;
+
+    /// Positions in the streams and in the output, between two sequences.
+    pub(super) struct State {
+        pub(super) seqs_rem: usize,
+        pub(super) tp: *const u8,
+        pub(super) lp: *const u8,
+        pub(super) ell_p: *const u8,
+        pub(super) eml_p: *const u8,
+        pub(super) osp: [*const u8; 4],
+        pub(super) br_p: *const u8,
+        pub(super) bit_pos: u32,
+        pub(super) op: *mut u8,
+        pub(super) rep: [u32; 4],
+    }
+
+    /// The start of the output and the ends of everything [`State`] walks.
+    pub(super) struct Limits {
+        pub(super) dst: *mut u8,
+        pub(super) blk_end: *mut u8,
+        pub(super) lp_end: *const u8,
+        pub(super) ell_end: *const u8,
+        pub(super) eml_end: *const u8,
+        pub(super) osp_end: [*const u8; 4],
+        pub(super) br_end: *const u8,
+    }
+
+    /// Values with extra bits, by slot or code: `base + (bits & mask)`, and how many bits.
+    struct Fields {
+        base_mask: [(u32, u32); 64],
+        ebits: [u8; 64],
+    }
+
+    const OFFSETS: Fields = {
+        let mut f = Fields { base_mask: [(0, 0); 64], ebits: [0; 64] };
+        let mut s = 0;
+        while s < 64 {
+            let e = OFF_TABLES[s];
+            f.base_mask[s] = (e.base, (1u32 << e.ebits) - 1);
+            f.ebits[s] = e.ebits as u8;
+            s += 1;
+        }
+        f
+    };
+
+    /// Lengths by code: a length without extra bits is its own code, an escaped one has the
+    /// code `slot + add`, where `add` is the shortest escaped length (slots `< 8` are exact).
+    const fn length_codes(add: usize) -> Fields {
+        let mut f = Fields { base_mask: [(0, 0); 64], ebits: [0; 64] };
+        let mut c = 0;
+        while c < 64 {
+            f.base_mask[c] = (c as u32, 0);
+            if c >= add + 8 && c < add + 48 {
+                let ebits = LEN_TABLES.ebits[c - add];
+                f.base_mask[c] = (add as u32 + LEN_TABLES.base[c - add], (1u32 << ebits) - 1);
+                f.ebits[c] = ebits;
+            }
+            c += 1;
+        }
+        f
+    }
+    const LL_ADD: u8 = 3;
+    const ML_ADD: u8 = 13;
+    const LL: Fields = length_codes(LL_ADD as usize);
+    const ML: Fields = length_codes(ML_ADD as usize);
+
+    /// Source of each history entry, newest first, when repeat `t` moves to the front.
+    const TO_FRONT: [[u8; 4]; 4] = [[0, 1, 2, 3], [1, 0, 2, 3], [2, 0, 1, 3], [3, 0, 1, 2]];
+
+    #[repr(C, align(16))]
+    struct Bytes([u8; BATCH]);
+    #[repr(C, align(16))]
+    struct Words([u32; BATCH]);
+
+    /// Runs [`decode`] on the positions of [`super::decode_block_loop`] and returns the newest
+    /// offset.
+    ///
+    /// They are separate variables there, and `r0` is not borrowed, so that this call leaves
+    /// the machine code of the loops for the other block modes exactly as it was.
+    ///
+    /// # Safety
+    /// The contract of [`decode`].
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn advance(
+        lim: &Limits, seqs_rem: &mut usize, tp: &mut *const u8, lp: &mut *const u8,
+        ell_p: &mut *const u8, eml_p: &mut *const u8, osp: &mut [*const u8; 4],
+        br_p: &mut *const u8, bit_pos: &mut u32, op: &mut *mut u8, r0: u32, r1: &mut u32,
+        r2: &mut u32, r3: &mut u32,
+    ) -> u32 {
+        let mut st = State {
+            seqs_rem: *seqs_rem, tp: *tp, lp: *lp, ell_p: *ell_p, eml_p: *eml_p, osp: *osp,
+            br_p: *br_p, bit_pos: *bit_pos, op: *op, rep: [r0, *r1, *r2, *r3],
+        };
+        // SAFETY: the caller's contract.
+        unsafe { decode(&mut st, lim) };
+        let r0;
+        State {
+            seqs_rem: *seqs_rem, tp: *tp, lp: *lp, ell_p: *ell_p, eml_p: *eml_p, osp: *osp,
+            br_p: *br_p, bit_pos: *bit_pos, op: *op, rep: [r0, *r1, *r2, *r3],
+        } = st;
+        r0
+    }
+
+    /// Decodes whole batches for as long as they pass the checks.
+    ///
+    /// # Safety
+    /// The contract of [`super::decode_block_loop`], for a block with raw literals, order-0
+    /// tokens, no `align4` and no prefix stop. `st` and `lim` are its positions, each one at or
+    /// before its end.
+    #[inline(never)]
+    pub(super) unsafe fn decode(st: &mut State, lim: &Limits) {
+        // Lengths: codes until pass 4, then values capped to 255, with the full ones in `*32`.
+        let (mut ll8, mut ml8) = (Bytes([0; BATCH]), Bytes([0; BATCH]));
+        let (mut ll32, mut ml32) = ([0u32; BATCH], [0u32; BATCH]);
+        // Extra bits of both lengths; offset stream (4.. for a repeat); -1 for a new offset.
+        let mut len_bits = Bytes([0; BATCH]);
+        let mut os_idx = Bytes([0; BATCH]);
+        let mut is_new = Bytes([0; BATCH]);
+        let mut offs = Words([0; BATCH]);
+        // Where the extra bits of each sequence start.
+        let mut bit_at = [0u32; BATCH + 1];
+        // Offset history, oldest first: four entries, then the new offsets of the batch.
+        let mut hist = [0u32; BATCH + 5];
+        // The "slots" of repeats: slot 0 has no extra bits.
+        let zeros = [0u8; BATCH];
+        let mut eb_tail = [0u8; 2 * BATCH_EB];
+        let mut in_tail = false;
+        let (mut br_p, mut br_end) = (st.br_p, lim.br_end);
+
+        // SAFETY:
+        // - `BATCH` tokens are left. Length slots are counted against their stream before they
+        //   are read. Half a batch reads at most 32 slots of an offset stream, from a position
+        //   at or before its end: covered by the 32 bytes of padding.
+        // - A batch reads less than `BATCH_EB` bytes from `br_p`: inside the stream, or inside
+        //   `eb_tail`, where `br_p` is less than `BATCH_EB` bytes from the start.
+        // - Slots are below their alphabets (48 for lengths, 64 for offsets), so slots and codes
+        //   index 64-entry tables. Bit indices are below `BATCH`. `newest` is at most
+        //   `BATCH + 3` once all offsets are read, and `hist[newest + 1]` is written before
+        //   `newest` moves there.
+        // - The copies start after the checks of pass 5: `1 <= off <= op - dst` for all matches,
+        //   literals inside `lp..lp_end` (over-reads of 15 bytes, in the 528 of padding), and
+        //   an output that ends 64 bytes before `blk_end` (over-writes of at most 31 bytes).
+        unsafe {
+            let splat = |x: u8| _mm_set1_epi8(x as i8);
+            let load = |a: &Bytes, h: usize| _mm_load_si128(a.0.as_ptr().add(16 * h).cast());
+            let store = |a: &mut Bytes, h: usize, v: __m128i| {
+                _mm_store_si128(a.0.as_mut_ptr().add(16 * h).cast(), v)
+            };
+            let bits = |v: __m128i, h: usize| (_mm_movemask_epi8(v) as u32 as u64) << (16 * h);
+            let zero = _mm_setzero_si128();
+
+            'batch: while st.seqs_rem >= BATCH {
+                let left = (br_end as usize) - (br_p as usize);
+                if left < BATCH_EB && !in_tail {
+                    // The last extra bits: from a copy with zeros behind it.
+                    core::ptr::copy_nonoverlapping(br_p, eb_tail.as_mut_ptr(), left);
+                    br_p = eb_tail.as_ptr();
+                    br_end = br_p.add(left);
+                    in_tail = true;
+                }
+
+                // 1. Tokens: `48 * otype + 4 * mlc + llc`, or `240 + llc` for a short repeat.
+                let (mut ell_m, mut eml_m, mut new_m, mut mtf_m) = (0u64, 0u64, 0u64, 0u64);
+                for h in 0..BATCH / 16 {
+                    let tok = _mm_loadu_si128(st.tp.add(16 * h).cast());
+                    let ge = |k: u8| _mm_cmpeq_epi8(_mm_max_epu8(tok, splat(k)), tok);
+                    let (ge_rep1, ge_new, short) = (ge(48), ge(192), ge(240));
+                    let new = _mm_andnot_si128(short, ge_new);
+                    let ll = _mm_and_si128(tok, splat(3));
+                    // `tok % 48`: each `min` keeps the subtraction where it does not wrap.
+                    let r = _mm_min_epu8(tok, _mm_sub_epi8(tok, splat(192)));
+                    let r = _mm_min_epu8(r, _mm_sub_epi8(r, splat(96)));
+                    let r = _mm_min_epu8(r, _mm_sub_epi8(r, splat(48)));
+                    let mlc = _mm_and_si128(_mm_srli_epi16(r, 2), splat(63));
+                    // `mlc + 2`, and 1 for a short repeat.
+                    let ml = _mm_add_epi8(_mm_add_epi8(mlc, splat(2)), short);
+                    ell_m |= bits(_mm_cmpeq_epi8(ll, splat(3)), h);
+                    eml_m |= bits(_mm_cmpeq_epi8(mlc, splat(11)), h);
+                    new_m |= bits(new, h);
+                    mtf_m |= bits(_mm_andnot_si128(ge_new, ge_rep1), h);
+                    let ls = _mm_min_epu8(mlc, splat(3));
+                    store(&mut ll8, h, ll);
+                    store(&mut ml8, h, ml);
+                    store(&mut is_new, h, new);
+                    store(&mut os_idx, h, _mm_or_si128(ls, _mm_andnot_si128(new, splat(4))));
+                }
+
+                // 2. Escaped lengths. Those with extra bits wait for pass 4.
+                let (mut ell_p, mut eml_p) = (st.ell_p, st.eml_p);
+                if ell_m.count_ones() as usize > (lim.ell_end as usize) - (ell_p as usize)
+                    || eml_m.count_ones() as usize > (lim.eml_end as usize) - (eml_p as usize)
+                {
+                    break;
+                }
+                while ell_m != 0 {
+                    *ll8.0.get_unchecked_mut(ell_m.trailing_zeros() as usize) = *ell_p + LL_ADD;
+                    ell_p = ell_p.add(1);
+                    ell_m &= ell_m - 1;
+                }
+                while eml_m != 0 {
+                    *ml8.0.get_unchecked_mut(eml_m.trailing_zeros() as usize) = *eml_p + ML_ADD;
+                    eml_p = eml_p.add(1);
+                    eml_m &= eml_m - 1;
+                }
+                let mut long_m = 0u64;
+                for h in 0..BATCH / 16 {
+                    // `(slot - 6) >> 1` bits, none below slot 8.
+                    let ebits = |code: __m128i, add: u8| {
+                        let x = _mm_subs_epu8(code, splat(add + 6));
+                        _mm_and_si128(_mm_srli_epi16(x, 1), splat(127))
+                    };
+                    let n =
+                        _mm_add_epi8(ebits(load(&ll8, h), LL_ADD), ebits(load(&ml8, h), ML_ADD));
+                    long_m |= bits(_mm_cmpgt_epi8(n, zero), h);
+                    store(&mut len_bits, h, n);
+                }
+
+                // 3. Offsets, in stream order. Each new one is appended to the history.
+                let [o0, o1, o2, o3] = st.osp;
+                let z = zeros.as_ptr();
+                let mut osp = [o0, o1, o2, o3, z, z, z, z];
+                let [r0, r1, r2, r3] = st.rep;
+                hist[..4].copy_from_slice(&[r3, r2, r1, r0]);
+                let mut newest = 3usize;
+                let mut bit = st.bit_pos as usize;
+                bit_at[0] = bit as u32;
+                for half in [0..BATCH / 2, BATCH / 2..BATCH] {
+                    for i in half {
+                        let p = osp.get_unchecked_mut(os_idx.0[i] as usize);
+                        let slot = **p as usize;
+                        *p = p.add(1);
+                        bit += len_bits.0[i] as usize;
+                        let acc = load_u64_le(br_p.add(bit >> 3)) >> (bit & 7);
+                        bit += *OFFSETS.ebits.get_unchecked(slot) as usize;
+                        bit_at[i + 1] = bit as u32;
+                        let (base, mask) = *OFFSETS.base_mask.get_unchecked(slot);
+                        *hist.get_unchecked_mut(newest + 1) = base.wrapping_add(acc as u32 & mask);
+                        newest = newest.wrapping_sub(is_new.0[i] as i8 as usize);
+                        offs.0[i] = *hist.get_unchecked(newest);
+                    }
+                    if osp[0] > lim.osp_end[0]
+                        || osp[1] > lim.osp_end[1]
+                        || osp[2] > lim.osp_end[2]
+                        || osp[3] > lim.osp_end[3]
+                    {
+                        break 'batch;
+                    }
+                }
+                if mtf_m != 0 {
+                    // Repeats 1..=3 reorder the history as it is at their place in the batch.
+                    // Repeats of the newest offset right after them see the result (the
+                    // addition carries through these runs, which clears them).
+                    let rep0 = !(new_m | mtf_m);
+                    let mut m = mtf_m | (rep0 & !rep0.wrapping_add(mtf_m << 1));
+                    while m != 0 {
+                        let i = m.trailing_zeros() as usize;
+                        m &= m - 1;
+                        let otype = (*TOK_LUT.get_unchecked(*st.tp.add(i) as usize) >> 6) & 3;
+                        let from = TO_FRONT[otype as usize];
+                        let at = 3 + (new_m & ((1u64 << i) - 1)).count_ones() as usize;
+                        let h = hist.as_mut_ptr().add(at);
+                        let r = from.map(|k| *h.sub(k as usize));
+                        for (k, &off) in r.iter().enumerate() {
+                            *h.sub(k) = off;
+                        }
+                        *offs.0.get_unchecked_mut(i) = r[0];
+                    }
+                }
+
+                // 4. Lengths with extra bits, then the sums.
+                let (mut sum_ll, mut sum_ml) = (0usize, 0usize);
+                while long_m != 0 {
+                    let i = long_m.trailing_zeros() as usize;
+                    long_m &= long_m - 1;
+                    let at = *bit_at.get_unchecked(i) as usize;
+                    let acc = load_u64_le(br_p.add(at >> 3)) >> (at & 7);
+                    let (l8, m8) = (ll8.0.get_unchecked_mut(i), ml8.0.get_unchecked_mut(i));
+                    let (lc, mc) = ((*l8 & 63) as usize, (*m8 & 63) as usize);
+                    let ((lb, lm), (mb, mm)) = (LL.base_mask[lc], ML.base_mask[mc]);
+                    let ll = lb + (acc as u32 & lm);
+                    let ml = mb + ((acc >> LL.ebits[lc]) as u32 & mm);
+                    *ll32.get_unchecked_mut(i) = ll;
+                    *ml32.get_unchecked_mut(i) = ml;
+                    *l8 = ll.min(255) as u8;
+                    *m8 = ml.min(255) as u8;
+                    sum_ll += (ll - ll.min(255)) as usize;
+                    sum_ml += (ml - ml.min(255)) as usize;
+                }
+                let sum = |a: &Bytes| {
+                    let mut s = zero;
+                    for h in 0..BATCH / 16 {
+                        s = _mm_add_epi64(s, _mm_sad_epu8(load(a, h), zero));
+                    }
+                    _mm_cvtsi128_si64(_mm_add_epi64(s, _mm_unpackhi_epi64(s, s))) as usize
+                };
+                sum_ll += sum(&ll8);
+                sum_ml += sum(&ml8);
+
+                // 5. The checks. First `off - 1 < op - dst` for all offsets, with the `op` of the
+                // start of the batch; the sign flips make the comparison unsigned.
+                let room = ((st.op as usize) - (lim.dst as usize)).min(u32::MAX as usize) as u32;
+                let sign = _mm_set1_epi32(i32::MIN);
+                let room = _mm_xor_si128(_mm_set1_epi32(room as i32), sign);
+                let mut in_room = _mm_set1_epi32(-1);
+                for i in (0..BATCH).step_by(4) {
+                    let off = _mm_load_si128(offs.0.as_ptr().add(i).cast());
+                    let off = _mm_xor_si128(_mm_add_epi32(off, _mm_set1_epi32(-1)), sign);
+                    in_room = _mm_and_si128(in_room, _mm_cmpgt_epi32(room, off));
+                }
+                if _mm_movemask_epi8(in_room) != 0xFFFF {
+                    // Near the start of a chunk, a match can reach back further than that and
+                    // be valid: check each one at its own place.
+                    let len = |short: u8, full: u32| match short {
+                        255 => full as usize,
+                        _ => short as usize,
+                    };
+                    let mut at = (st.op as usize) - (lim.dst as usize);
+                    for i in 0..BATCH {
+                        at += len(ll8.0[i], ll32[i]);
+                        if offs.0[i].wrapping_sub(1) >= at.min(u32::MAX as usize) as u32 {
+                            break 'batch;
+                        }
+                        at += len(ml8.0[i], ml32[i]);
+                    }
+                }
+                if sum_ll > (lim.lp_end as usize) - (st.lp as usize)
+                    || sum_ll + sum_ml + 64 > (lim.blk_end as usize) - (st.op as usize)
+                    || bit > 8 * ((br_end as usize) - (br_p as usize))
+                {
+                    break;
+                }
+                st.seqs_rem -= BATCH;
+                st.tp = st.tp.add(BATCH);
+                st.ell_p = ell_p;
+                st.eml_p = eml_p;
+                st.osp = [osp[0], osp[1], osp[2], osp[3]];
+                st.rep = [hist[newest], hist[newest - 1], hist[newest - 2], hist[newest - 3]];
+                br_p = br_p.add(bit >> 3);
+                st.bit_pos = (bit & 7) as u32;
+
+                // 6. Copies: 16 literal and 32 match bytes, and loops for the few longer ones.
+                let (mut op, mut lp) = (st.op, st.lp);
+                for i in 0..BATCH {
+                    let (mut ll, mut ml) = (ll8.0[i] as usize, ml8.0[i] as usize);
+                    let off = offs.0[i] as usize;
+                    core::ptr::copy_nonoverlapping(lp, op, 16);
+                    if ll > 16 {
+                        if ll == 255 {
+                            ll = ll32[i] as usize;
+                        }
+                        wildcopy16(op.add(16), lp.add(16), ll - 16);
+                    }
+                    op = op.add(ll);
+                    lp = lp.add(ll);
+                    if off >= 16 {
+                        let src = op.sub(off);
+                        core::ptr::copy_nonoverlapping(src, op, 16);
+                        core::ptr::copy_nonoverlapping(src.add(16), op.add(16), 16);
+                        if ml > 32 {
+                            if ml == 255 {
+                                ml = ml32[i] as usize;
+                            }
+                            wildcopy16(op.add(32), src.add(32), ml - 32);
+                        }
+                    } else {
+                        if ml == 255 {
+                            ml = ml32[i] as usize;
+                        }
+                        copy_match_near(op, off, ml);
+                    }
+                    op = op.add(ml);
+                }
+                (st.op, st.lp) = (op, lp);
+            }
+            // Out of `eb_tail`, back to the stream.
+            st.br_p = lim.br_end.sub((br_end as usize) - (br_p as usize));
+        }
+    }
+}
+
 /// Decodes one UL v7 block's token/literal/offset streams into `[*out_p, blk_end_p)`.
 ///
 /// Specialized at compile time by `LIT_MODE` (`0..=7`), `HAS_ALIGN4` (`0` = false, `1` = true,
@@ -5144,7 +4935,7 @@ unsafe fn decode_lit_only_ctx_prefix(
 /// - `dst <= *out_p <= blk_end_p` lie in one writable allocation, and `dst..*out_p` is
 ///   initialized (match sources never precede `dst`).
 /// - Padding: `lits.len() >= n_lits + 528` when `LIT_MODE <= 1`; `off_slots[i].len() >=
-///   n_offs[i] + 32`; `align4.len() >= n_a4 + 32` when `has_align4`; `extra_ll.len() >=
+///   n_offs[i] + 34` when `n_seqs > 0`; `align4.len() >= n_a4 + 32` when `has_align4`; `extra_ll.len() >=
 ///   ell_sz + 32`; `extra_ml.len() >= eml_sz + 32`; `tok_slices[c].len() == n_tok_ctx[c] + 33`
 ///   for the active contexts when `TOK_MODE != 0`; all padding bytes but the last of each
 ///   `tok_slices[c]` are zero.
@@ -5293,12 +5084,10 @@ unsafe fn decode_block_loop<
             let e = *cluts.add(row + (cs0 & cmask) as usize);
             let x = (e >> 20) * (cs0 >> CTX_PB) + ((e >> 8) & 0xFFF);
             // Branchless renormalization: the state is next used two symbols later, so the
-            // shift/mask select stays off the critical path, while a branch on `x < RANS_L`
+            // select stays off the critical path, while a branch on `x < RANS_L`
             // mispredicts on a large share of the symbols.
-            let m = (x < RANS_L) as u32;
-            let w = load_u16_le(csp) as u32;
-            let x = (x << (m << 4)) | (w & m.wrapping_neg());
-            csp = csp.add((m as usize) << 1);
+            let (x, used) = rans::renorm(x, load_u16_le(csp));
+            csp = csp.add(2 * used);
             cs0 = cs1;
             cs1 = x;
             e
@@ -5364,7 +5153,7 @@ unsafe fn decode_block_loop<
         ($ll:expr) => {{
             let mut ll: usize = $ll as usize;
             if (blk_end_p as usize) - (op as usize) < ll {
-                return Err("literal overrun".into());
+                return dec_err("literal overrun");
             }
             // A prefix decode holds only the literals up to `stop_p`: a run that reaches it is
             // cut there and decoding stops.
@@ -5374,7 +5163,7 @@ unsafe fn decode_block_loop<
                     ll = avail;
                     stopped = true;
                 } else {
-                    return Err("literal overrun".into());
+                    return dec_err("literal overrun");
                 }
             }
             if LIT_MODE == 0 {
@@ -5571,11 +5360,14 @@ unsafe fn decode_block_loop<
     // SAFETY: relies on the function's `# Safety` contract plus the in-loop checks:
     // - Batch loops require >= 32 tokens, >= 304 extra-bit bytes (32 tokens x <= 9 bytes plus
     //   an 8-byte load) and >= 1088 (mode 0) / 64 (ctx modes) bytes of output slack; a batch
-    //   consumes <= 32 entries per side stream, covered by the 32-byte zero padding (padding
-    //   symbols are 0, valid table indices), and <= 528 literal bytes in mode 0 (16-byte
+    //   consumes <= 32 entries per side stream, covered by the 32-byte zero padding, or 34 bytes
+    //   for the offset slots, which the context loop reads up to two ahead (padding symbols are
+    //   0, valid table indices), and <= 528 literal bytes in mode 0 (16-byte
     //   over-copies), covered by the 528-byte literal padding. When `TOK_MODE != 0`, each active
     //   `tok_slices[c]` is likewise padded with 32 zero bytes, keeping any 32-token batch in
     //   bounds. Stream overruns are detected by the end-pointer checks after each batch.
+    // - `seq_batch::advance` starts at the beginning of the block, with every position at or
+    //   before its end, and leaves them so.
     // - Every match/short-rep checks `1 <= off <= op - dst` and `ml <= blk_end_p - op` (or
     //   the batch slack) before copying; over-copies stay within the slack checks.
     // - Table lookups use decoded symbols below their alphabets (TOK_LUT: 244 tokens < 256
@@ -5591,6 +5383,16 @@ unsafe fn decode_block_loop<
         //   by 32B and `lits` by 528B, so normal tokens (ll<=16, ml<=16, off>=16) execute with
         //   ZERO stream-end checks, ZERO output-bounds checks, and ZERO out-of-line calls!
         if LIT_MODE == 0 {
+            #[cfg(target_arch = "x86_64")]
+            if TOK_MODE == 0 && HAS_ALIGN4 == 0 && !prefix_stop && seqs_rem >= seq_batch::BATCH {
+                let lim = seq_batch::Limits {
+                    dst, blk_end: blk_end_p, lp_end, ell_end, eml_end, osp_end, br_end,
+                };
+                r0 = seq_batch::advance(
+                    &lim, &mut seqs_rem, &mut tp, &mut lp, &mut ell_p, &mut eml_p, &mut osp,
+                    &mut br_p, &mut bit_pos, &mut op, r0, &mut r1, &mut r2, &mut r3,
+                );
+            }
             'batch: while !prefix_stop && seqs_rem >= 32
                 && (blk_end_p as usize) - (op as usize) >= 1088
                 && (br_end as usize) - (br_p as usize) >= 304
@@ -5688,7 +5490,7 @@ unsafe fn decode_block_loop<
 
                     let off: u32;
                     if otype == 4 {
-                        let ls = (te >> 10) as usize;
+                        let ls = (te >> 16) as usize;
                         let slot = *osp[ls] as usize;
                         osp[ls] = osp[ls].add(1);
                         if bit_pos >= 32 {
@@ -5846,24 +5648,41 @@ unsafe fn decode_block_loop<
             // Fast 32-token batched loop for context-modelled literal modes (LIT_MODE 1..=7,
             // covering both standard pb=10 and high-precision pb=11/12).
             //
-            // `tok_prev`: `te8[c]` holds the token-table entry of the next token of context `c`,
-            // so the token after a byte costs two dependent loads (map, entry) instead of four
-            // (map, stream pointer, token, entry); the refill runs off that chain. A refill reads
-            // the byte after a token, at most 33 bytes past a stream's count within a batch:
+            // Keep each context's next token-table entry ready. Once the output position
+            // or previous byte gives the context, the stream pointer, token and table entry
+            // for the refill are off the dependency chain to the next sequence. The refill
+            // reads one past the last token, at most 33 bytes past the count in one batch:
             // `tok_slices` carry 33 bytes past each count, of which the first 32 are zero.
             let mut te8 = [0u32; 8];
-            if TOK_MODE == 2 {
+            if TOK_MODE != 0 {
                 for c in 0..8 {
                     if !tok_slices[c].is_empty() {
                         te8[c] = *TOK_LUT.get_unchecked(*tp8[c] as usize);
                     }
                 }
             }
-            macro_rules! next_tok_prev_te {
+            // `next_off[ls]`: the table entry of the next slot of offset stream `ls`, kept ahead for
+            // the same reason. A batch takes at most 32 slots of a stream, and the two slots after
+            // them are read too, here and for the guesses below: `off_slots` carry 34 zero bytes
+            // past each count.
+            let mut next_off = [OffEntry { base: 0, ebits: 0 }; 4];
+            if seqs_rem > 0 {
+                next_off = osp.map(|p| *OFF_TABLES.get_unchecked(*p as usize));
+            }
+            // The source of a far match is often in no cache, and with `tok_prev` or context
+            // literals all that follows waits for its last bytes. Its offset can be guessed
+            // while the match before it is copied: a new offset of the last stream (length 5 or
+            // more), after lengths without extra bits. Worth it where most tokens are like that.
+            let guess_next = 5 * n_offs[3] >= 3 * n_seqs;
+            macro_rules! next_token {
                 () => {{
-                    // `tok_prev_map` values are below the context count (`unpack_tok_prev_map`
-                    // and the fixed maps), and those contexts have non-empty `tok_slices`.
-                    let tc = *tok_prev_map.get_unchecked(last_b as usize) as usize;
+                    // Position mode has four active streams. In previous-byte mode the
+                    // fixed and unpacked maps give indices below the active count.
+                    let tc = if TOK_MODE == 1 {
+                        ((op as usize) - (dst as usize)) & 3
+                    } else {
+                        *tok_prev_map.get_unchecked(last_b as usize) as usize
+                    };
                     let te = *te8.get_unchecked(tc);
                     let np = tp8.get_unchecked(tc).add(1);
                     *tp8.get_unchecked_mut(tc) = np;
@@ -5878,13 +5697,8 @@ unsafe fn decode_block_loop<
                 let mut done = 0usize;
                 while done < 32 {
                     let mut br_acc = load_u64_le(br_p) >> bit_pos;
-                    let te = if TOK_MODE == 1 {
-                        let p4 = ((op as usize) - (dst as usize)) & 3;
-                        let t = *tp8[p4];
-                        tp8[p4] = tp8[p4].add(1);
-                        *TOK_LUT.get_unchecked(t as usize)
-                    } else if TOK_MODE == 2 {
-                        next_tok_prev_te!()
+                    let te = if TOK_MODE != 0 {
+                        next_token!()
                     } else {
                         let t = *tp;
                         tp = tp.add(1);
@@ -5902,134 +5716,119 @@ unsafe fn decode_block_loop<
                         bit_pos += eb;
                         ll = 3 + *LEN_TABLES.base.get_unchecked(ls) + ev;
                     }
-                    if ll != 0 {
-                        emit_lits!(ll);
-                    }
 
-                    if (te & (1u32 << 9)) != 0 {
-                        br_p = br_p.add((bit_pos >> 3) as usize);
-                        bit_pos &= 7;
-                        if r0 == 0
-                            || (op as usize) - (dst as usize) < r0 as usize
-                            || op >= blk_end_p
-                        {
-                            return dec_err("short-rep out of bounds");
-                        }
-                        let b = *op.sub(r0 as usize);
-                        *op = b;
-                        op = op.add(1);
-                        if track_b2 {
-                            last_b2 = last_b;
-                        }
-                        if track_b1 {
-                            last_b = b;
-                        }
-                        if (blk_end_p as usize) - (op as usize) < 64 {
-                            break;
-                        }
-                        continue;
-                    }
-
+                    // A short repeat is a repeat of `r0` of one byte. New offsets, repeats and the
+                    // history take selects: which one a token has is close to random, and a
+                    // branch on it mispredicts on a large share of the tokens.
                     let otype = (te >> 6) & 7;
-                    let mlc = (te >> 2) & 15;
-                    let mut ml = mlc + 2;
-                    if mlc == 11 {
+                    let mut ml_u = ((te >> 10) & 15) as usize;
+                    if ml_u == 13 {
                         let ms = *eml_p as usize;
                         eml_p = eml_p.add(1);
                         let eb = *LEN_TABLES.ebits.get_unchecked(ms) as u32;
                         let ev = bzhi_u64(br_acc, eb) as u32;
                         br_acc >>= eb;
                         bit_pos += eb;
-                        ml = 13 + *LEN_TABLES.base.get_unchecked(ms) + ev;
+                        ml_u = (13 + *LEN_TABLES.base.get_unchecked(ms) + ev) as usize;
+                    }
+                    if bit_pos >= 32 {
+                        br_p = br_p.add((bit_pos >> 3) as usize);
+                        bit_pos &= 7;
+                        br_acc = load_u64_le(br_p) >> bit_pos;
                     }
 
-                    let off: u32;
-                    if otype == 4 {
-                        let ls = (te >> 10) as usize;
-                        let slot = *osp[ls] as usize;
-                        osp[ls] = osp[ls].add(1);
-                        if bit_pos >= 32 {
-                            br_p = br_p.add((bit_pos >> 3) as usize);
-                            bit_pos &= 7;
-                            br_acc = load_u64_le(br_p) >> bit_pos;
-                        }
-                        let oe = *OFF_TABLES.get_unchecked(slot);
-                        let eb = oe.ebits;
-                        let ev = if use_align4 {
-                            if eb >= 4 {
-                                let a4 = *a4p as u32;
-                                a4p = a4p.add(1);
-                                let hi_eb = eb - 4;
-                                let hi = (bzhi_u64(br_acc, hi_eb) as u32) << 4;
-                                bit_pos += hi_eb;
-                                hi | a4
-                            } else {
-                                let v = bzhi_u64(br_acc, eb) as u32;
-                                bit_pos += eb;
-                                v
-                            }
-                        } else {
-                            let v = bzhi_u64(br_acc, eb) as u32;
-                            bit_pos += eb;
-                            v
-                        };
-                        let off64 = oe.base as u64 + ev as u64;
-                        if off64 > ((op as usize) - (dst as usize)) as u64
-                            || off64 > u32::MAX as u64
-                        {
-                            return dec_err("match out of bounds");
-                        }
-                        off = off64 as u32;
-                        r3 = r2;
-                        r2 = r1;
-                        r1 = r0;
-                        r0 = off;
+                    // Bit 8 is the high bit of otype (0..=4). Use it directly so that
+                    // masking the extra bits does not introduce a branch on repeat vs new.
+                    let is_new = (te >> 8) & 1;
+                    let ls = (te >> 16) as usize;
+                    let oe = *next_off.get_unchecked(ls);
+                    let slot_p = osp.get_unchecked(ls).add(is_new as usize);
+                    *osp.get_unchecked_mut(ls) = slot_p;
+                    *next_off.get_unchecked_mut(ls) = *OFF_TABLES.get_unchecked(*slot_p as usize);
+                    // No extra bits for a repeat.
+                    let eb = oe.ebits & is_new.wrapping_neg();
+                    let ev = if use_align4 {
+                        let low = u32::from(eb >= 4);
+                        let a4 = u32::from(*a4p) & low.wrapping_neg();
+                        a4p = a4p.add(low as usize);
+                        let hi_eb = eb - 4 * low;
+                        bit_pos += hi_eb;
+                        ((bzhi_u64(br_acc, hi_eb) as u32) << (4 * low)) | a4
                     } else {
-                        rep_offset!(otype, off);
-                        if off == 0 || (op as usize) - (dst as usize) < off as usize {
-                            return dec_err("match out of bounds");
-                        }
-                    }
-
+                        bit_pos += eb;
+                        bzhi_u64(br_acc, eb) as u32
+                    };
                     br_p = br_p.add((bit_pos >> 3) as usize);
                     bit_pos &= 7;
 
-                    let ml_u = ml as usize;
+                    let older = select_unpredictable(otype == 2, r2, r3);
+                    let repeat = select_unpredictable(otype == 0, r0, r1);
+                    let repeat = select_unpredictable(otype >= 2, older, repeat);
+                    // `1 << 32`, the end of slot 63, wraps to 0: refused below as 0 is.
+                    let off = select_unpredictable(is_new != 0, oe.base.wrapping_add(ev), repeat);
+                    // Start fetching the source before the dependent literal lookups. The hint
+                    // never dereferences this address. Validate the match after emitting
+                    // the literals, which still need the old repeat history.
+                    prefetch_t0(op.wrapping_add(ll as usize).wrapping_sub(off as usize));
+                    if ll != 0 {
+                        emit_lits!(ll);
+                    }
+                    r3 = select_unpredictable(otype >= 3, r2, r3);
+                    r2 = select_unpredictable(otype >= 2, r1, r2);
+                    r1 = select_unpredictable(otype >= 1, r0, r1);
+                    r0 = off;
+
                     let avail = (blk_end_p as usize) - (op as usize);
-                    if avail < ml_u {
+                    if (off as usize).wrapping_sub(1) >= (op as usize) - (dst as usize)
+                        || avail < ml_u
+                    {
                         return dec_err("match out of bounds");
                     }
                     let src = op.sub(off as usize);
-                    if off >= 16 && ml_u <= 16 && avail >= 16 {
+                    let before = last_b;
+                    if off >= 16 && ml_u <= 32 && avail >= 32 {
                         core::ptr::copy_nonoverlapping(src, op, 16);
-                        if track_b2 {
-                            let w = load_u16_le(src.add(ml_u - 2));
-                            last_b2 = w as u8;
-                            last_b = (w >> 8) as u8;
-                        } else if track_b1 {
+                        core::ptr::copy_nonoverlapping(src.add(16), op.add(16), 16);
+                        // From the source, even where the match overlaps itself: its last bytes
+                        // are then in the first half, written above.
+                        if track_b1 {
                             last_b = *src.add(ml_u - 1);
                         }
-                        op = op.add(ml_u);
-                    } else if (off as usize) >= ml_u {
                         if track_b2 {
-                            let w = load_u16_le(src.add(ml_u - 2));
-                            last_b2 = w as u8;
-                            last_b = (w >> 8) as u8;
-                        } else if track_b1 {
-                            last_b = *src.add(ml_u - 1);
+                            let two = usize::from(ml_u >= 2);
+                            last_b2 = select_unpredictable(ml_u >= 2, *src.add(ml_u - 1 - two), before);
                         }
-                        copy_match(op, off as usize, ml_u, blk_end_p, dst);
                         op = op.add(ml_u);
+                    } else if ml_u == 1 {
+                        last_b = *src;
+                        *op = last_b;
+                        last_b2 = before;
+                        op = op.add(1);
                     } else {
+                        let ahead = off as usize >= ml_u;
+                        if track_b1 && ahead {
+                            last_b = *src.add(ml_u - 1);
+                            last_b2 = *src.add(ml_u - 2);
+                        }
                         copy_match(op, off as usize, ml_u, blk_end_p, dst);
                         op = op.add(ml_u);
-                        if track_b2 {
-                            let w = load_u16_le(op.sub(2));
-                            last_b2 = w as u8;
-                            last_b = (w >> 8) as u8;
-                        } else if track_b1 {
+                        if track_b1 && !ahead {
                             last_b = *op.sub(1);
+                            last_b2 = *op.sub(2);
                         }
+                    }
+                    if guess_next {
+                        let low = if use_align4 { next_off[3].ebits.min(4) } else { 0 };
+                        let acc = load_u64_le(br_p) >> bit_pos;
+                        let guess = |acc: u64, oe: OffEntry| {
+                            let bits = bzhi_u64(acc, oe.ebits - oe.ebits.min(low)) as u32;
+                            oe.base.wrapping_add(bits << low) as usize
+                        };
+                        prefetch_t0(op.wrapping_sub(guess(acc, next_off[3])));
+                        // And the one after it, some 8 bytes further.
+                        let after = *OFF_TABLES.get_unchecked(*osp[3].add(1) as usize);
+                        let acc = acc >> (next_off[3].ebits - low);
+                        prefetch_t0(op.wrapping_add(8).wrapping_sub(guess(acc, after)));
                     }
                     if (blk_end_p as usize) - (op as usize) < 64 {
                         break;
@@ -6137,7 +5936,7 @@ unsafe fn decode_block_loop<
             let mut ll = llc;
             if llc == 3 {
                 if ell_p >= ell_end {
-                    return Err("corrupt extra ll".into());
+                    return dec_err("corrupt extra ll");
                 }
                 let ls = *ell_p as usize;
                 ell_p = ell_p.add(1);
@@ -6154,7 +5953,7 @@ unsafe fn decode_block_loop<
 
             if (te & (1u32 << 9)) != 0 {
                 if r0 == 0 || (op as usize) - (dst as usize) < r0 as usize || op >= blk_end_p {
-                    return Err("short-rep out of bounds".into());
+                    return dec_err("short-rep out of bounds");
                 }
                 let b = *op.sub(r0 as usize);
                 *op = b;
@@ -6173,7 +5972,7 @@ unsafe fn decode_block_loop<
             let mut ml = mlc + 2;
             if mlc == 11 {
                 if eml_p >= eml_end {
-                    return Err("corrupt extra ml".into());
+                    return dec_err("corrupt extra ml");
                 }
                 let ms = *eml_p as usize;
                 eml_p = eml_p.add(1);
@@ -6183,7 +5982,7 @@ unsafe fn decode_block_loop<
 
             let off: u32;
             if otype == 4 {
-                let ls = (te >> 10) as usize;
+                let ls = (te >> 16) as usize;
                 if osp[ls] >= osp_end[ls] {
                     return dec_err("offset slot underrun");
                 }
@@ -6331,6 +6130,8 @@ struct DecompressScratch {
     table_hist: Box<TableHistory>,
     ctx_lut_synced: [bool; 64],
     ctx_lut_pb: u8,
+    /// Tables of the fast blocks, from the first one on.
+    fast: Option<Box<fast_block::Decoder>>,
     /// Bytes the stream buffers above may still grow by.
     room: usize,
 }
@@ -6360,22 +6161,77 @@ impl DecompressScratch {
             table_hist: TableHistory::new(),
             ctx_lut_synced: [false; 64],
             ctx_lut_pb: 0,
+            fast: None,
+        }
+    }
+
+    /// Bytes currently retained (by capacity) across the stream buffers.
+    fn held_bytes(&self) -> usize {
+        self.lits.capacity()
+            + self.tokens.capacity()
+            + self.off_slots.iter().map(Vec::capacity).sum::<usize>()
+            + self.align4.capacity()
+            + self.extra_ll.capacity()
+            + self.extra_ml.capacity()
+    }
+
+    /// Re-bases `room` for a new chunk while keeping faulted-in stream buffers and the
+    /// fast-block decoder when retained capacities fit within `max_room`.
+    fn reset_room(&mut self, max_room: usize) {
+        let held = self.held_bytes();
+        if held > max_room {
+            self.lits = Vec::new();
+            self.tokens = Vec::new();
+            self.off_slots = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+            self.align4 = Vec::new();
+            self.extra_ll = Vec::new();
+            self.extra_ml = Vec::new();
+            self.room = max_room;
+        } else {
+            self.room = max_room - held;
         }
     }
 }
 
-/// Grows a stream buffer to `needed` bytes and charges the growth to `room`.
+/// Reusable Turbo decoder scratch held per worker across segments.
+pub struct ClDecodeScratch(DecompressScratch);
+
+impl ClDecodeScratch {
+    pub fn new() -> Self {
+        Self(DecompressScratch::new())
+    }
+}
+
+impl Default for ClDecodeScratch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Reusable Turbo encoder tables and buffers, kept by one thread from segment to segment.
+///
+/// A used scratch codes the same bytes as a new one. Another level starts from new tables.
+#[derive(Default)]
+pub struct ClEncodeScratch {
+    state: Option<(i32, WorkerEncState)>,
+    bcj_tmp: Vec<u8>,
+}
+
+/// Grows a stream buffer to `needed` bytes and charges only capacity growth to `room`.
 #[inline(always)]
 fn ensure_len(buf: &mut Vec<u8>, needed: usize, room: &mut usize) -> Result<()> {
     if buf.len() < needed {
-        let extra = needed - buf.len();
-        if extra > *room {
-            return Err(Error::InvalidInput("UL block exceeds the memory plan".into()));
+        let cap = buf.capacity();
+        if needed > cap {
+            let grow = needed - cap;
+            if grow > *room {
+                return Err(Error::InvalidInput("UL block exceeds the memory plan".into()));
+            }
+            buf.try_reserve_exact(needed - buf.len())
+                .map_err(|_| Error::CorruptStream("UL scratch allocation failed".into()))?;
+            *room = room.saturating_sub(buf.capacity().saturating_sub(cap));
         }
-        buf.try_reserve_exact(extra)
-            .map_err(|_| Error::CorruptStream("UL scratch allocation failed".into()))?;
         buf.resize(needed, 0);
-        *room -= extra;
     }
     Ok(())
 }
@@ -6450,7 +6306,16 @@ fn decompress_chunk(
     sc: &mut DecompressScratch,
 ) -> Result<()> {
     let n = dst.len();
-    decompress_chunk_upto(src, dst, sc, n, n)
+    decompress_chunk_upto(src, dst, sc, n, n, None)
+}
+
+/// [`decompress_chunk`], which also returns the CRC-32 of `dst`. It takes that of each block right
+/// behind the block, while its bytes are in the cache.
+fn decompress_chunk_crc(src: &[u8], dst: &mut [MaybeUninit<u8>], sc: &mut DecompressScratch) -> Result<u32> {
+    let n = dst.len();
+    let mut crc = 0;
+    decompress_chunk_upto(src, dst, sc, n, n, Some(&mut crc))?;
+    Ok(crc)
 }
 
 /// Decodes a chunk of `full_len` bytes into `dst`, or only its start: with `stop < full_len`,
@@ -6458,14 +6323,18 @@ fn decompress_chunk(
 /// once `stop` bytes are out, and `dst[stop..]` may stay uninitialized. In the block that holds
 /// `stop`, every stream is decoded only as far as `stop` can need it (a token, an offset, a
 /// length or a literal makes at least one byte), and the block loop takes its checked path
-/// and returns at `stop`. The parts of the chunk past `stop` are not read, so they are not
-/// checked either, except by the header walk of [`scan_chunk`].
+/// and returns at `stop`. A fast block, 128 KiB at most, is decoded whole instead. The parts of
+/// the chunk past `stop` that this leaves are not read, so they are not checked either, except
+/// by the header walk of [`scan_chunk`].
+///
+/// Continues `crc`, if there is one, with the bytes of the chunk. A prefix has none.
 fn decompress_chunk_upto(
     src: &[u8],
     dst: &mut [MaybeUninit<u8>],
     sc: &mut DecompressScratch,
     stop: usize,
     full_len: usize,
+    mut crc: Option<&mut u32>,
 ) -> Result<()> {
     // A prefix decode. `dst` may then still end with the last block of the chunk.
     let truncated = stop < full_len;
@@ -6513,8 +6382,25 @@ fn decompress_chunk_upto(
     sc.table_hist.clear();
     sc.ctx_lut_synced.fill(false);
     sc.ctx_lut_pb = 0;
+    if let Some(fast) = &mut sc.fast {
+        fast.forget();
+    }
+
+    // The filter comes behind all blocks, and the CRC-32 behind the filter.
+    let mut block_crc = crc.take_if(|_| bcj_nsegs == 0);
+    // Where the bytes begin that the CRC-32 does not have yet.
+    let mut fresh = 0;
+    let mut sum_up = |out_p: *mut u8| {
+        if let Some(crc) = &mut block_crc {
+            let from = core::mem::replace(&mut fresh, out_p as usize - dst_base as usize);
+            // SAFETY: the blocks up to `out_p` are decoded, and no later one changes them. Nothing
+            // else refers to `dst` during the call.
+            **crc = crc32_update(**crc, unsafe { core::slice::from_raw_parts(dst_base.add(from), fresh - from) });
+        }
+    };
 
     while out_p < out_end {
+        sum_up(out_p);
         if end - p < 5 {
             return dec_err("truncated block header");
         }
@@ -6537,7 +6423,7 @@ fn decompress_chunk_upto(
             p += blk_len;
             continue;
         }
-        if mode != 1 {
+        if mode != 1 && mode != fast_block::MODE {
             return dec_err("unknown block mode");
         }
         if end - p < 4 {
@@ -6550,6 +6436,24 @@ fn decompress_chunk_upto(
         }
         let blk_slice = &src[p..p + csize];
         p += csize;
+
+        if mode == fast_block::MODE {
+            let at = (out_p as usize) - (dst_base as usize);
+            let fast = sc.fast.get_or_insert_with(fast_block::Decoder::new);
+            // SAFETY: `dst` has `orig_len` bytes, the first `at` of which are decoded, and the
+            // block fits in the rest (checked above).
+            unsafe {
+                fast.decode(
+                    src, p - csize..p, dst_base, orig_len, at..at + blk_len, &mut rep, &mut sc.lits,
+                    &mut sc.room,
+                )?;
+                out_p = out_p.add(blk_len);
+            }
+            if truncated && at + blk_len >= stop {
+                break;
+            }
+            continue;
+        }
 
         if blk_slice.is_empty() {
             return dec_err("truncated block subheader");
@@ -6964,7 +6868,7 @@ fn decompress_chunk_upto(
             for ls in 0..4 {
                 let full = n_offs[ls];
                 n_offs[ls] = full.min(need);
-                ensure_len(&mut sc.off_slots[ls], full + 32, &mut sc.room)?;
+                ensure_len(&mut sc.off_slots[ls], full + 34, &mut sc.room)?;
                 if !rans4_decode_prefix_with_hist::<10>(
                     blk_slice,
                     &mut bp,
@@ -6977,7 +6881,7 @@ fn decompress_chunk_upto(
                 ) {
                     return dec_err("corrupt offset stream");
                 }
-                sc.off_slots[ls][n_offs[ls]..n_offs[ls] + 32].fill(0);
+                sc.off_slots[ls][n_offs[ls]..n_offs[ls] + 34].fill(0);
             }
             if has_align4 {
                 let full = n_a4;
@@ -7076,10 +6980,10 @@ fn decompress_chunk_upto(
         };
         let off_slices: [&[u8]; 4] = if n_seqs > 0 {
             [
-                &sc.off_slots[0][..n_offs[0] + 32],
-                &sc.off_slots[1][..n_offs[1] + 32],
-                &sc.off_slots[2][..n_offs[2] + 32],
-                &sc.off_slots[3][..n_offs[3] + 32],
+                &sc.off_slots[0][..n_offs[0] + 34],
+                &sc.off_slots[1][..n_offs[1] + 34],
+                &sc.off_slots[2][..n_offs[2] + 34],
+                &sc.off_slots[3][..n_offs[3] + 34],
             ]
         } else {
             [&[], &[], &[], &[]]
@@ -7100,27 +7004,30 @@ fn decompress_chunk_upto(
             &[]
         };
 
+        macro_rules! run_loop {
+            ($lm:expr, $a4:expr, $tok:expr, $pb:expr) => {
+                decode_block_loop::<$lm, $a4, $tok, $pb>(
+                    has_align4, dst_base, &mut out_p, blk_end_p, stop_p, &mut rep, n_seqs_dec, tokens_s,
+                    &tok_slices, n_tok_ctx, &sc.tok_prev_map, lits_s, n_lits_dec, &sc.ctx_dec,
+                    blk_slice, &sc.prev_to_ctx, &sc.o2_to_ctx, class_shift, &off_slices,
+                    n_offs, align4_s, n_a4, ell_s, ell_sz, eml_s, eml_sz, eb_slice, last_ll,
+                )?
+            };
+        }
         macro_rules! dispatch_loop_pb {
+            // Flag bit 5 belongs to `lit_sub_cfg` in mode 4, so `has_tok_prev` is never set there.
+            (4, $a4:expr, $pb:expr) => {{
+                match tok_mode {
+                    0 => run_loop!(4, $a4, 0, $pb),
+                    1 => run_loop!(4, $a4, 1, $pb),
+                    _ => return dec_err("invalid block mode key"),
+                }
+            }};
             ($lm:expr, $a4:expr, $pb:expr) => {{
                 match tok_mode {
-                    0 => decode_block_loop::<$lm, $a4, 0, $pb>(
-                        has_align4, dst_base, &mut out_p, blk_end_p, stop_p, &mut rep, n_seqs_dec, tokens_s,
-                        &tok_slices, n_tok_ctx, &sc.tok_prev_map, lits_s, n_lits_dec, &sc.ctx_dec,
-                        blk_slice, &sc.prev_to_ctx, &sc.o2_to_ctx, class_shift, &off_slices,
-                        n_offs, align4_s, n_a4, ell_s, ell_sz, eml_s, eml_sz, eb_slice, last_ll,
-                    )?,
-                    1 => decode_block_loop::<$lm, $a4, 1, $pb>(
-                        has_align4, dst_base, &mut out_p, blk_end_p, stop_p, &mut rep, n_seqs_dec, tokens_s,
-                        &tok_slices, n_tok_ctx, &sc.tok_prev_map, lits_s, n_lits_dec, &sc.ctx_dec,
-                        blk_slice, &sc.prev_to_ctx, &sc.o2_to_ctx, class_shift, &off_slices,
-                        n_offs, align4_s, n_a4, ell_s, ell_sz, eml_s, eml_sz, eb_slice, last_ll,
-                    )?,
-                    _ => decode_block_loop::<$lm, $a4, 2, $pb>(
-                        has_align4, dst_base, &mut out_p, blk_end_p, stop_p, &mut rep, n_seqs_dec, tokens_s,
-                        &tok_slices, n_tok_ctx, &sc.tok_prev_map, lits_s, n_lits_dec, &sc.ctx_dec,
-                        blk_slice, &sc.prev_to_ctx, &sc.o2_to_ctx, class_shift, &off_slices,
-                        n_offs, align4_s, n_a4, ell_s, ell_sz, eml_s, eml_sz, eb_slice, last_ll,
-                    )?,
+                    0 => run_loop!($lm, $a4, 0, $pb),
+                    1 => run_loop!($lm, $a4, 1, $pb),
+                    _ => run_loop!($lm, $a4, 2, $pb),
                 }
             }};
         }
@@ -7217,6 +7124,8 @@ fn decompress_chunk_upto(
         }
     }
 
+    sum_up(out_p);
+
     // Bytes known to be initialized: all of `dst`, or at least `stop` for a prefix.
     let done_len = if truncated {
         if (out_p as usize) - (dst_base as usize) < stop {
@@ -7235,13 +7144,12 @@ fn decompress_chunk_upto(
         // SAFETY: the block loop has ended with `out_p == out_end` (`orig_len` bytes
         // initialized), or, for a prefix, with `out_p - dst_base >= stop` (checked above).
         let init_dst = unsafe { core::slice::from_raw_parts_mut(dst_base, done_len) };
-        for s in 0..bcj_nsegs {
-            if (bcj_mask[s >> 3] & (1u8 << (s & 7))) != 0 {
-                let off = s * BCJ_SEG_SIZE;
-                if off < done_len {
-                    let len = BCJ_SEG_SIZE.min(done_len - off);
-                    bcj_x86_decode(&mut init_dst[off..off + len]);
-                }
+        for (s, seg) in init_dst.chunks_mut(BCJ_SEG_SIZE).enumerate() {
+            if s < bcj_nsegs && (bcj_mask[s >> 3] & (1u8 << (s & 7))) != 0 {
+                bcj_x86_decode(seg);
+            }
+            if let Some(crc) = &mut crc {
+                **crc = crc32_update(**crc, seg);
             }
         }
     }
@@ -7302,7 +7210,7 @@ fn scan_chunk(src: &[u8]) -> Result<ChunkLayout> {
         }
         let body = match mode {
             0 => blk_len,
-            1 => {
+            1 | fast_block::MODE => {
                 if end - p < 4 {
                     return dec_err("truncated compressed block size");
                 }
@@ -7364,7 +7272,7 @@ fn decode_chunk_prefix(
     let blk = layout.blk_ends.partition_point(|&e| e < stop);
     let dst_len = layout.blk_ends[blk];
     let mut out = Vec::with_capacity(dst_len);
-    decompress_chunk_upto(src, &mut out.spare_capacity_mut()[..dst_len], &mut sc, stop, layout.total)?;
+    decompress_chunk_upto(src, &mut out.spare_capacity_mut()[..dst_len], &mut sc, stop, layout.total, None)?;
     // SAFETY: `decompress_chunk_upto` initialized at least `stop >= prefix_len` bytes.
     unsafe { out.set_len(prefix_len) };
     Ok(out)
@@ -7389,7 +7297,7 @@ fn chunk_size_for_level(level: i32) -> usize {
 
 enum WorkerEncState {
     Fast(FastWorkerState),
-    Hc4(Hc4WorkerState),
+    FastOpt(FastOptState),
     Opt(Box<OptWorkerState>),
 }
 
@@ -7397,8 +7305,8 @@ impl WorkerEncState {
     fn for_level(level: i32) -> Self {
         if level <= 3 {
             Self::Fast(FastWorkerState::new())
-        } else if level == 4 {
-            Self::Hc4(Hc4WorkerState::new())
+        } else if matches!(level, 4 | 5) {
+            Self::FastOpt(FastOptState::new())
         } else {
             Self::Opt(Box::new(OptWorkerState::new()))
         }
@@ -7412,9 +7320,8 @@ struct ChunkOpts {
     allow_replay: bool,
     /// Levels 5..=9: try the x86 filter on each 256 KiB piece.
     bcj: bool,
-    /// Level 4: the input is text, where a distant four-byte match rarely pays.
-    text: bool,
-    /// Levels 5..=9: largest block.
+    /// Levels 6..=9: largest block. Level 5 has blocks of 128 KiB: less than that says that the plan
+    /// is tight, and its tables are smaller instead.
     opt_blk: usize,
 }
 
@@ -7430,7 +7337,6 @@ fn compress_chunk_dispatch(
         level,
         allow_replay,
         bcj: true,
-        text: false,
         opt_blk: opt_params(level).blk_sz,
     };
     compress_chunk(src, opts, out, state, bcj_tmp);
@@ -7501,12 +7407,8 @@ fn compress_chunk_with_spare(
                 compress_chunk_l3(work, out, st);
             }
         }
-        WorkerEncState::Hc4(st) => {
-            if opts.text {
-                compress_chunk_l4::<true>(work, out, st);
-            } else {
-                compress_chunk_l4::<false>(work, out, st);
-            }
+        WorkerEncState::FastOpt(st) => {
+            fast_opt::compress_chunk(work, level, opts.opt_blk < fast_block::MAX_BLOCK, out, st);
         }
         WorkerEncState::Opt(st) => {
             compress_chunk_opt_with_spare(work, level, opts.opt_blk, opts.allow_replay, spare, out, st);
@@ -7700,7 +7602,24 @@ struct ChunkInfo<'a> {
     raw: usize,
 }
 
+/// What the ceiling errors call the archive.
+const UL_ARCHIVE: &str = "this UL archive";
+
+/// [`decompress_with_limit`] without a ceiling.
 pub fn decompress(data: &[u8], threads: usize) -> Result<Vec<u8>> {
+    decompress_with_limit(data, threads, usize::MAX)
+}
+
+/// Decodes a UL archive on `threads` workers, or on fewer when that is what keeps the heap
+/// of the call, `data` included, within `max_mem_bytes`.
+///
+/// # Errors
+/// [`Error::InvalidInput`] when a single worker needs more. The message names the size.
+pub fn decompress_with_limit(
+    data: &[u8],
+    threads: usize,
+    max_mem_bytes: usize,
+) -> Result<Vec<u8>> {
     let threads = crate::worker_count(threads);
     let n = data.len();
     if n < UL_HEADER || data[0] != b'U' || data[1] != b'L' {
@@ -7720,6 +7639,7 @@ pub fn decompress(data: &[u8], threads: usize) -> Result<Vec<u8>> {
         if (n - UL_HEADER) as u64 != orig_size {
             return Err(Error::CorruptStream("corrupt stored UL".into()));
         }
+        crate::check_ceiling(UL_ARCHIVE, n.saturating_add(n - UL_HEADER), max_mem_bytes)?;
         let out = data[UL_HEADER..].to_vec();
         if crc32(&out) != crc {
             return Err(Error::CorruptStream("UL CRC mismatch".into()));
@@ -7733,28 +7653,31 @@ pub fn decompress(data: &[u8], threads: usize) -> Result<Vec<u8>> {
     if nchunks > (n - UL_HEADER) / 8 {
         return Err(Error::CorruptStream("corrupt UL chunk count".into()));
     }
-    let mut chunks = Vec::with_capacity(nchunks);
-    let mut cur = UL_HEADER;
-    let mut staged_size: usize = 0;
-    for _ in 0..nchunks {
+    // The chunk whose header starts at `cur`, and where the next one starts.
+    let chunk_at = |cur: usize| -> Result<(ChunkInfo<'_>, usize)> {
         if n - cur < 8 {
             return Err(Error::CorruptStream("truncated UL chunk header".into()));
         }
-        let clen_orig = get_u32(&data[cur..]) as usize;
-        let clen_comp = get_u32(&data[cur + 4..]) as usize;
-        cur += 8;
-        if n - cur < clen_comp || (clen_orig > 0 && clen_comp == 0) {
+        let raw = get_u32(&data[cur..]) as usize;
+        let comp = get_u32(&data[cur + 4..]) as usize;
+        let cur = cur + 8;
+        if n - cur < comp || (raw > 0 && comp == 0) {
             return Err(Error::CorruptStream("corrupt UL chunk bounds".into()));
         }
+        Ok((ChunkInfo { src: &data[cur..cur + comp], raw }, cur + comp))
+    };
+    // Read every chunk header first: the largest chunk says what a worker needs.
+    let mut cur = UL_HEADER;
+    let mut staged_size: usize = 0;
+    let mut max_raw: usize = 0;
+    for _ in 0..nchunks {
+        let (chunk, next) = chunk_at(cur)?;
         staged_size = staged_size
-            .checked_add(clen_orig)
+            .checked_add(chunk.raw)
             .filter(|&s| s <= isize::MAX as usize)
             .ok_or_else(|| Error::CorruptStream("corrupt UL chunk bounds".into()))?;
-        chunks.push(ChunkInfo {
-            src: &data[cur..cur + clen_comp],
-            raw: clen_orig,
-        });
-        cur += clen_comp;
+        max_raw = max_raw.max(chunk.raw);
+        cur = next;
     }
     if cur != n {
         return Err(Error::CorruptStream("UL trailing bytes".into()));
@@ -7763,22 +7686,39 @@ pub fn decompress(data: &[u8], threads: usize) -> Result<Vec<u8>> {
         return Err(Error::CorruptStream("UL size mismatch".into()));
     }
 
+    type Job<'a> = (&'a [u8], &'a mut [MaybeUninit<u8>]);
+    let table = nchunks.saturating_mul(size_of::<ChunkInfo>() + size_of::<Job>());
+    let streams = stream_bytes(grown(max_raw));
+    let need = |workers: usize| {
+        let decode = (FIXED_BYTES + streams).saturating_mul(workers);
+        // Undoing the transform holds its input and its output, once the workers are gone.
+        let undo = if repr_id != 0 { orig_size as usize } else { 0 };
+        // The archive, its two chunk tables and its output.
+        n.saturating_add(table).saturating_add(staged_size).saturating_add(decode.max(undo))
+    };
+    let nthreads = crate::workers_within(UL_ARCHIVE, threads.min(nchunks), max_mem_bytes, need)?;
+    // The stream buffers of a crafted chunk may take what the plan leaves, and no more.
+    let room = streams + (max_mem_bytes - need(nthreads)) / nthreads;
+
+    let mut chunks = Vec::with_capacity(nchunks);
+    let mut cur = UL_HEADER;
+    for _ in 0..nchunks {
+        let (chunk, next) = chunk_at(cur)?;
+        chunks.push(chunk);
+        cur = next;
+    }
+
     // Allocate uninitialized output buffer to avoid a redundant 100 MB zero-fill pass;
     // every byte is verified written (`out_p == out_end`) by `decompress_chunk` before `set_len`.
     let mut out: Vec<u8> = Vec::new();
     out.try_reserve_exact(staged_size)
         .map_err(|_| Error::CorruptStream("UL output allocation failed".into()))?;
-    let nthreads = if threads > 1 && nchunks > 1 {
-        threads.min(nchunks)
-    } else {
-        1
-    };
 
     let mut fused_crc: Option<u32> = None;
     {
         let spare = &mut out.spare_capacity_mut()[..staged_size];
         if nthreads <= 1 {
-            let mut scratch = DecompressScratch::new();
+            let mut scratch = DecompressScratch::with_room(room);
             let mut dst_off = 0;
             let mut crc_acc = 0u32;
             for ch in &chunks {
@@ -7797,7 +7737,7 @@ pub fn decompress(data: &[u8], threads: usize) -> Result<Vec<u8>> {
                 fused_crc = Some(crc_acc);
             }
         } else {
-            let mut jobs: Vec<(&[u8], &mut [MaybeUninit<u8>])> = Vec::with_capacity(nchunks);
+            let mut jobs: Vec<Job> = Vec::with_capacity(nchunks);
             let mut rest = spare;
             for ch in &chunks {
                 let (head, tail) = rest.split_at_mut(ch.raw);
@@ -7811,7 +7751,7 @@ pub fn decompress(data: &[u8], threads: usize) -> Result<Vec<u8>> {
             std::thread::scope(|scope| {
                 for _ in 0..nthreads {
                     scope.spawn(|| {
-                        let mut scratch = DecompressScratch::new();
+                        let mut scratch = DecompressScratch::with_room(room);
                         loop {
                             if !ok_all.load(Ordering::Relaxed) {
                                 break;
@@ -7849,7 +7789,7 @@ pub fn decompress(data: &[u8], threads: usize) -> Result<Vec<u8>> {
     }
 
     let out = if repr_id != 0 {
-        let dec = repr::auto_repr_decode_owned(repr_id, out)?;
+        let dec = repr::auto_repr_decode_bounded(repr_id, out, orig_size as usize)?;
         if dec.len() as u64 != orig_size {
             return Err(Error::CorruptStream("UL repr size mismatch".into()));
         }
@@ -7980,10 +7920,18 @@ pub fn compress_file_streaming(
         let cv_out = Condvar::new();
 
         let reader_totals = Mutex::new((0u64, 0u32));
+        let stop = || {
+            lock_pipe(&pipe).aborted = true;
+            cv_space.notify_all();
+            cv_work.notify_all();
+            cv_out.notify_all();
+        };
 
         std::thread::scope(|scope| {
+            let _end = crate::EndOnPanic(&stop);
             // Reader thread: reads chunks, updates CRC, enforces bounded nw + 2 in-flight queue.
             scope.spawn(|| {
+                let _end = crate::EndOnPanic(&stop);
                 let mut reader = BufReader::with_capacity(1 << 20, in_file);
                 let mut idx = 0usize;
                 let mut local_orig = 0u64;
@@ -8040,6 +7988,7 @@ pub fn compress_file_streaming(
             // Worker threads: compress chunks independently and drop raw input immediately.
             for _ in 0..nw {
                 scope.spawn(|| {
+                    let _end = crate::EndOnPanic(&stop);
                     let mut state = WorkerEncState::for_level(level);
                     let mut bcj_tmp = Vec::new();
                     loop {
@@ -8057,6 +8006,8 @@ pub fn compress_file_streaming(
                             }
                         };
                         let (idx, raw) = item;
+                        #[cfg(test)]
+                        crate::pipeline_tests::hit(in_path, idx);
                         let rlen = raw.len() as u32;
                         let mut comp = Vec::with_capacity((raw.len() / 3).max(1024));
                         compress_chunk_dispatch(
@@ -8196,16 +8147,98 @@ pub fn compress_file_streaming(
     Ok((orig_size, comp_total))
 }
 
-/// Streaming UL v7 (`repr_id == 0`) file decompressor.
-/// Reads the 20-byte UL header; returns `Ok(None)` if `repr_id != 0` so the caller can
-/// fall back to in-memory `decompress`. Otherwise streams chunks through a bounded
-/// `nw + 2` pipeline with incremental CRC32 and `BufWriter<File>`, verifying final CRC
-/// and exact size. Returns `Ok(Some((in_bytes, orig_bytes)))`.
+/// Walks the chunk headers of a UL file.
+#[derive(Clone, Copy)]
+struct ChunkWalk {
+    /// Bytes of the file after the last chunk read.
+    rem_in: u64,
+    /// Bytes of the declared original size that the chunks read so far do not cover.
+    rem_out: u64,
+}
+
+impl ChunkWalk {
+    /// Raw and coded size of the next chunk, whose body follows in `reader`.
+    fn next(&mut self, reader: &mut impl Read) -> Result<(usize, usize)> {
+        if self.rem_in < 8 {
+            return dec_err("truncated UL chunk header");
+        }
+        let mut chdr = [0u8; 8];
+        read_exact_or_err(reader, &mut chdr, "truncated UL chunk header")?;
+        let (raw, comp) = (get_u32(&chdr[0..]), get_u32(&chdr[4..]));
+        self.rem_in = match (self.rem_in - 8).checked_sub(u64::from(comp)) {
+            Some(rem) if raw == 0 || comp > 0 => rem,
+            _ => return dec_err("corrupt UL chunk bounds"),
+        };
+        let Some(rem_out) = self.rem_out.checked_sub(u64::from(raw)) else {
+            return dec_err("UL size mismatch");
+        };
+        self.rem_out = rem_out;
+        Ok((raw as usize, comp as usize))
+    }
+
+    /// Checks that the chunks read account for the whole file and the whole output.
+    fn end(self) -> Result<()> {
+        match self {
+            Self { rem_in: 0, rem_out: 0 } => Ok(()),
+            Self { rem_in: 0, .. } => dec_err("UL size mismatch"),
+            _ => dec_err("UL trailing bytes"),
+        }
+    }
+}
+
+/// [`decompress_file_streaming_with_limit`] without a ceiling.
 pub fn decompress_file_streaming(
     in_path: &str,
     out_path: &str,
     threads: usize,
 ) -> Result<Option<(u64, u64)>> {
+    decompress_file_streaming_with_limit(in_path, out_path, threads, usize::MAX)
+}
+
+/// Streaming UL v7 (`repr_id == 0`) file decompressor.
+/// Reads the 20-byte UL header; returns `Ok(None)` if `repr_id != 0` so the caller can
+/// fall back to in-memory `decompress_with_limit`. Otherwise streams chunks through a bounded
+/// `nw + 2` pipeline with incremental CRC32 and `BufWriter<File>`, verifying final CRC
+/// and exact size. Returns `Ok(Some((in_bytes, orig_bytes)))`.
+///
+/// It takes fewer workers than `threads` when that is what keeps its heap within
+/// `max_mem_bytes`. All the chunk headers are read before `out_path` is created.
+///
+/// # Errors
+/// [`Error::InvalidInput`] when a single worker needs more. The message names the size.
+pub fn decompress_file_streaming_with_limit(
+    in_path: &str,
+    out_path: &str,
+    threads: usize,
+    max_mem_bytes: usize,
+) -> Result<Option<(u64, u64)>> {
+    let mut created = false;
+    let create = || {
+        let file = File::create(out_path).map_err(|e| io_err(format_args!("create {out_path}"), e))?;
+        created = true;
+        Ok(file)
+    };
+    let done = decompress_file_streaming_into(in_path, create, threads, max_mem_bytes);
+    // Nothing of a failed archive stays.
+    if done.is_err() && created {
+        let _ = std::fs::remove_file(out_path);
+    }
+    done
+}
+
+/// [`decompress_file_streaming_with_limit`] into what `create` returns, which is called only once
+/// there is something to write: for a caller that has its output file open. What was written stays
+/// in it after an error.
+///
+/// # Errors
+/// As [`decompress_file_streaming_with_limit`].
+pub fn decompress_file_streaming_into<W: Write>(
+    in_path: &str,
+    create: impl FnOnce() -> Result<W>,
+    threads: usize,
+    max_mem_bytes: usize,
+) -> Result<Option<(u64, u64)>> {
+    const IO_BUFS: usize = 2 << 20; // The reader's and the writer's.
     let nw = crate::worker_count(threads);
     let in_file = File::open(in_path).map_err(|e| io_err(format_args!("open {in_path}"), e))?;
     let in_bytes = in_file
@@ -8236,9 +8269,8 @@ pub fn decompress_file_streaming(
         if in_bytes - UL_HEADER as u64 != orig_size {
             return Err(Error::CorruptStream("corrupt stored UL".into()));
         }
-        let out_file =
-            File::create(out_path).map_err(|e| io_err(format_args!("create {out_path}"), e))?;
-        let mut writer = BufWriter::with_capacity(1 << 20, out_file);
+        crate::check_ceiling(UL_ARCHIVE, IO_BUFS + 256 * 1024, max_mem_bytes)?;
+        let mut writer = BufWriter::with_capacity(1 << 20, create()?);
         let mut buf = vec![0u8; 256 * 1024];
         let mut rem = orig_size;
         let mut crc_acc = 0u32;
@@ -8246,21 +8278,13 @@ pub fn decompress_file_streaming(
             let want = (buf.len() as u64).min(rem) as usize;
             let got = read_chunk_into(&mut reader, &mut buf[..want])?;
             if got == 0 {
-                drop(writer);
-                let _ = std::fs::remove_file(out_path);
                 return Err(Error::CorruptStream("corrupt stored UL".into()));
             }
             crc_acc = crc32_update(crc_acc, &buf[..got]);
-            if let Err(e) = writer.write_all(&buf[..got]) {
-                drop(writer);
-                let _ = std::fs::remove_file(out_path);
-                return Err(io_err("write output", e));
-            }
+            writer.write_all(&buf[..got]).map_err(|e| io_err("write output", e))?;
             rem -= got as u64;
         }
         if crc_acc != expected_crc {
-            drop(writer);
-            let _ = std::fs::remove_file(out_path);
             return Err(Error::CorruptStream("UL CRC mismatch".into()));
         }
         writer.flush().map_err(|e| io_err("flush output", e))?;
@@ -8276,51 +8300,66 @@ pub fn decompress_file_streaming(
         return Err(Error::CorruptStream("corrupt UL chunk count".into()));
     }
 
-    let out_file =
-        File::create(out_path).map_err(|e| io_err(format_args!("create {out_path}"), e))?;
-    let mut writer = BufWriter::with_capacity(1 << 20, out_file);
+    // Read every chunk header first: the largest chunk says what a worker needs. A small
+    // buffer of its own hops over the bodies.
+    let mut walk = ChunkWalk { rem_in: in_bytes - UL_HEADER as u64, rem_out: orig_size };
+    let (mut max_raw, mut max_comp) = (0usize, 0usize);
+    {
+        let mut ahead = walk;
+        let mut headers = BufReader::with_capacity(4 << 10, reader.get_ref());
+        headers
+            .seek(SeekFrom::Start(UL_HEADER as u64))
+            .map_err(|e| io_err("seek input", e))?;
+        for _ in 0..nchunks {
+            let (raw, comp) = ahead.next(&mut headers)?;
+            headers.seek_relative(comp as i64).map_err(|e| io_err("seek input", e))?;
+            max_raw = max_raw.max(raw);
+            max_comp = max_comp.max(comp);
+        }
+        ahead.end()?;
+    }
+    reader.seek(SeekFrom::Start(UL_HEADER as u64)).map_err(|e| io_err("seek input", e))?;
+
+    let streams = stream_bytes(grown(max_raw));
+    let need = |workers: usize| {
+        // Each worker holds a chunk, coded and decoded. Of the `workers + 2` in flight, two
+        // more wait on either side.
+        let waiting = if workers > 1 { max_raw.max(max_comp).saturating_mul(2) } else { 0 };
+        (FIXED_BYTES + streams)
+            .saturating_add(max_raw)
+            .saturating_add(max_comp)
+            .saturating_mul(workers)
+            .saturating_add(waiting)
+            .saturating_add(IO_BUFS)
+    };
+    let nw = crate::workers_within(UL_ARCHIVE, nw.min(nchunks), max_mem_bytes, need)?;
+    let room = streams + (max_mem_bytes - need(nw)) / nw;
+    // The headers are read twice: refuse a file that changed in between.
+    let mut next_chunk = |reader: &mut BufReader<File>| match walk.next(reader)? {
+        (raw, comp) if raw <= max_raw && comp <= max_comp => Ok((raw, comp)),
+        _ => dec_err("corrupt UL chunk bounds"),
+    };
+
+    let mut writer = BufWriter::with_capacity(1 << 20, create()?);
     let mut total_written: u64 = 0;
     let mut crc_acc: u32 = 0;
 
-    let res: Result<()> = if nw <= 1 || nchunks <= 1 {
-        let mut scratch = DecompressScratch::new();
+    let res: Result<()> = if nw <= 1 {
+        let mut scratch = DecompressScratch::with_room(room);
         let mut comp_buf: Vec<u8> = Vec::new();
         let mut raw_buf: Vec<u8> = Vec::new();
-        let mut rem_in = in_bytes - UL_HEADER as u64;
         let mut run = || -> Result<()> {
+            comp_buf
+                .try_reserve_exact(max_comp)
+                .map_err(|_| Error::CorruptStream("UL chunk allocation failed".into()))?;
+            raw_buf
+                .try_reserve_exact(max_raw)
+                .map_err(|_| Error::CorruptStream("UL output allocation failed".into()))?;
             for _ in 0..nchunks {
-                if rem_in < 8 {
-                    return dec_err("truncated UL chunk header");
-                }
-                let mut chdr = [0u8; 8];
-                read_exact_or_err(&mut reader, &mut chdr, "truncated UL chunk header")?;
-                rem_in -= 8;
-                let clen_orig = get_u32(&chdr[0..]) as usize;
-                let clen_comp = get_u32(&chdr[4..]) as usize;
-                if (clen_comp as u64) > rem_in || (clen_orig > 0 && clen_comp == 0) {
-                    return dec_err("corrupt UL chunk bounds");
-                }
-                let next_written = total_written
-                    .checked_add(clen_orig as u64)
-                    .ok_or_else(|| Error::CorruptStream("corrupt UL chunk bounds".into()))?;
-                if next_written > orig_size {
-                    return dec_err("UL size mismatch");
-                }
-                if comp_buf.len() < clen_comp {
-                    comp_buf
-                        .try_reserve(clen_comp - comp_buf.len())
-                        .map_err(|_| Error::CorruptStream("UL chunk allocation failed".into()))?;
-                }
+                let (clen_orig, clen_comp) = next_chunk(&mut reader)?;
                 comp_buf.resize(clen_comp, 0);
                 read_exact_or_err(&mut reader, &mut comp_buf, "truncated UL chunk body")?;
-                rem_in -= clen_comp as u64;
-
                 raw_buf.clear();
-                if raw_buf.capacity() < clen_orig {
-                    raw_buf
-                        .try_reserve_exact(clen_orig)
-                        .map_err(|_| Error::CorruptStream("UL output allocation failed".into()))?;
-                }
                 decompress_chunk(
                     &comp_buf[..clen_comp],
                     &mut raw_buf.spare_capacity_mut()[..clen_orig],
@@ -8334,10 +8373,7 @@ pub fn decompress_file_streaming(
                 writer
                     .write_all(&raw_buf)
                     .map_err(|e| io_err("write output", e))?;
-                total_written = next_written;
-            }
-            if rem_in != 0 {
-                return dec_err("UL trailing bytes");
+                total_written += clen_orig as u64;
             }
             Ok(())
         };
@@ -8365,7 +8401,6 @@ pub fn decompress_file_streaming(
         let cv_space = Condvar::new();
         let cv_work = Condvar::new();
         let cv_out = Condvar::new();
-        let rem_in_init = in_bytes - UL_HEADER as u64;
 
         let fail_pipe = |pipe: &Mutex<DecPipe>, e: Error| {
             let mut g = lock_pipe(pipe);
@@ -8377,12 +8412,13 @@ pub fn decompress_file_streaming(
             cv_work.notify_all();
             cv_out.notify_all();
         };
+        let stop = || fail_pipe(&pipe, Error::CorruptStream("a UL decoder thread panicked".into()));
 
         std::thread::scope(|scope| {
+            let _end = crate::EndOnPanic(&stop);
             // Reader thread: reads chunk headers & compressed bodies with bounded nw + 2 permits.
             scope.spawn(|| {
-                let mut rem_in = rem_in_init;
-                let mut sum_orig = 0u64;
+                let _end = crate::EndOnPanic(&stop);
                 for idx in 0..nchunks {
                     {
                         let mut g = lock_pipe(&pipe);
@@ -8393,31 +8429,13 @@ pub fn decompress_file_streaming(
                             return;
                         }
                     }
-                    if rem_in < 8 {
-                        fail_pipe(&pipe, Error::CorruptStream("truncated UL chunk header".into()));
-                        return;
-                    }
-                    let mut chdr = [0u8; 8];
-                    if let Err(e) =
-                        read_exact_or_err(&mut reader, &mut chdr, "truncated UL chunk header")
-                    {
-                        fail_pipe(&pipe, e);
-                        return;
-                    }
-                    rem_in -= 8;
-                    let clen_orig = get_u32(&chdr[0..]) as usize;
-                    let clen_comp = get_u32(&chdr[4..]) as usize;
-                    if (clen_comp as u64) > rem_in || (clen_orig > 0 && clen_comp == 0) {
-                        fail_pipe(&pipe, Error::CorruptStream("corrupt UL chunk bounds".into()));
-                        return;
-                    }
-                    match sum_orig.checked_add(clen_orig as u64) {
-                        Some(v) if v <= orig_size => sum_orig = v,
-                        _ => {
-                            fail_pipe(&pipe, Error::CorruptStream("UL size mismatch".into()));
+                    let (clen_orig, clen_comp) = match next_chunk(&mut reader) {
+                        Ok(sizes) => sizes,
+                        Err(e) => {
+                            fail_pipe(&pipe, e);
                             return;
                         }
-                    }
+                    };
                     let mut comp = Vec::new();
                     if comp.try_reserve_exact(clen_comp).is_err() {
                         fail_pipe(&pipe, Error::CorruptStream("UL chunk allocation failed".into()));
@@ -8430,7 +8448,6 @@ pub fn decompress_file_streaming(
                         fail_pipe(&pipe, e);
                         return;
                     }
-                    rem_in -= clen_comp as u64;
                     let mut g = lock_pipe(&pipe);
                     if g.aborted {
                         return;
@@ -8438,10 +8455,6 @@ pub fn decompress_file_streaming(
                     g.in_queue.push_back((idx, clen_orig, comp));
                     g.in_flight += 1;
                     cv_work.notify_one();
-                }
-                if rem_in != 0 {
-                    fail_pipe(&pipe, Error::CorruptStream("UL trailing bytes".into()));
-                    return;
                 }
                 let mut g = lock_pipe(&pipe);
                 g.in_eof = true;
@@ -8452,7 +8465,8 @@ pub fn decompress_file_streaming(
             // Worker threads: decompress chunks independently.
             for _ in 0..nw {
                 scope.spawn(|| {
-                    let mut scratch = DecompressScratch::new();
+                    let _end = crate::EndOnPanic(&stop);
+                    let mut scratch = DecompressScratch::with_room(room);
                     loop {
                         let item = {
                             let mut g = lock_pipe(&pipe);
@@ -8468,6 +8482,8 @@ pub fn decompress_file_streaming(
                             }
                         };
                         let (idx, clen_orig, comp) = item;
+                        #[cfg(test)]
+                        crate::pipeline_tests::hit(in_path, idx);
                         let mut raw = Vec::new();
                         if raw.try_reserve_exact(clen_orig).is_err() {
                             fail_pipe(&pipe, Error::CorruptStream("UL output allocation failed".into()));
@@ -8537,19 +8553,11 @@ pub fn decompress_file_streaming(
         }
     };
 
-    if let Err(e) = res {
-        drop(writer);
-        let _ = std::fs::remove_file(out_path);
-        return Err(e);
-    }
+    res?;
     if total_written != orig_size {
-        drop(writer);
-        let _ = std::fs::remove_file(out_path);
         return Err(Error::CorruptStream("UL size mismatch".into()));
     }
     if crc_acc != expected_crc {
-        drop(writer);
-        let _ = std::fs::remove_file(out_path);
         return Err(Error::CorruptStream("UL CRC mismatch".into()));
     }
     writer.flush().map_err(|e| io_err("flush output", e))?;
@@ -8566,7 +8574,7 @@ pub fn decompress_file_streaming(
 /// grows with the segment.
 const FIXED_BYTES: usize = 2 << 20;
 /// Smallest block the optimal parser takes to fit a plan. Smaller blocks cost ratio,
-/// far less than the fall to level 4 they avoid.
+/// far less than the fall to a lower level they avoid.
 const OPT_MIN_BLOCK: usize = 64 * 1024;
 /// Largest block any level codes.
 const MAX_BLOCK: usize = 2048 * 1024;
@@ -8574,21 +8582,17 @@ const MAX_BLOCK: usize = 2048 * 1024;
 /// Bytes of the match-finder tables for a `len`-byte segment.
 #[cfg(test)]
 fn match_table_bytes(level: i32, len: usize) -> usize {
-    match_table_bytes_with(level, len, false)
+    match_table_bytes_with(level, len, false, false)
 }
 
-/// `match_table_bytes`, with `full_dense` trees at levels 5..=7.
-fn match_table_bytes_with(level: i32, len: usize, full_dense: bool) -> usize {
+/// `match_table_bytes`, with `full_dense` trees at levels 6, 7 and 9, and what level 5 takes when
+/// the plan is `tight`.
+fn match_table_bytes_with(level: i32, len: usize, full_dense: bool, tight: bool) -> usize {
     match level {
-        ..=1 if len <= 16 * 1024 => 0,
-        ..=1 => 4 << small_hash_bits(len, 16),
-        2 => (4 << small_hash_bits(len, 16)) + (4 << small_hash_bits(len, 17)),
-        3 => (core::mem::size_of::<Bucket4>() + 4) << small_hash_bits(len, 17),
-        4 => {
-            (core::mem::size_of::<Hc4Bucket>() << small_hash_bits(len, 18))
-                + (8 << small_hash_bits(len, 17))
-                + (4 << hc4_long_bits(len))
-        }
+        ..=1 => 4 << small_hash_bits(len, L1_BITS),
+        2 => (4 << small_hash_bits(len, LONG_BITS)) + (4 << small_hash_bits(len, SHORT_BITS)),
+        3 => (4 << small_hash_bits(len, LONG_BITS)) + (16 << small_hash_bits(len, SHORT_BITS)),
+        4 | 5 => FastOptState::table_bytes(level, len, tight),
         _ => {
             let p = opt_params(level);
             BTMatchFinder::table_bytes_with(len, p.max_win, p.ldm, full_dense)
@@ -8609,16 +8613,17 @@ fn encode_bytes(level: i32, len: usize, opt_blk: usize) -> usize {
     encode_bytes_with(level, len, opt_blk, false)
 }
 
-/// `encode_bytes`, with `full_dense` trees at levels 5..=7.
+/// `encode_bytes`, with `full_dense` trees at levels 6, 7 and 9.
 fn encode_bytes_with(level: i32, len: usize, opt_blk: usize, full_dense: bool) -> usize {
     let block = match level {
-        ..=3 => BlockLimits::fast(FAST_BLOCK_SIZE.min(len)).bytes(),
-        4 => BlockLimits::hc4(L4_BLOCK_SIZE.min(len)).bytes(),
+        ..=3 => fast_block::Encoder::bytes(fast_block::MAX_BLOCK.min(len)),
+        4 | 5 => FastOptState::block_bytes(fast_block::MAX_BLOCK.min(len)),
         _ => opt_block_bytes(opt_blk.min(len)),
     };
     // Levels 5..=9 filter x86 code in a copy of the segment.
     let filtered = if level >= 5 && len >= 32768 { len } else { 0 };
-    [coded_room(len), filtered, match_table_bytes_with(level, len, full_dense), block, FIXED_BYTES]
+    let tables = match_table_bytes_with(level, len, full_dense, opt_blk < fast_block::MAX_BLOCK);
+    [coded_room(len), filtered, tables, block, FIXED_BYTES]
         .into_iter()
         .fold(len, usize::saturating_add)
 }
@@ -8627,6 +8632,12 @@ fn encode_bytes_with(level: i32, len: usize, opt_blk: usize, full_dense: bool) -
 /// the payload, the output and the decode tables.
 const fn decode_floor(len: usize) -> usize {
     len.saturating_mul(2).saturating_add(FIXED_BYTES)
+}
+
+/// Bound of the stream buffers a worker keeps over the blocks of a `len`-byte segment. See
+/// [`decode_worker_bytes`].
+fn stream_bytes(len: usize) -> usize {
+    5 * MAX_BLOCK.min(len) + 1024
 }
 
 /// A transform may add a header or a few escapes to a segment: 6 to 611 bytes on the
@@ -8659,13 +8670,12 @@ fn encode_worker_bytes_with(level: i32, segment_bytes: usize, full_dense: bool) 
 /// not depend on `threads`, so that every thread count codes the same archive.
 const DENSE_WORKER_CAP: usize = 16;
 
-/// Turbo plan budget for `level` and `segment_bytes` under `max_mem_bytes`. Levels 5..=7
+/// Turbo plan budget for `level` and `segment_bytes` under `max_mem_bytes`. Levels 6, 7 and 9
 /// get the budget of one dense tree over their window when it keeps as many workers (up to
 /// `DENSE_WORKER_CAP`) as the tiered finder: smaller and faster archives for more memory.
-/// Otherwise (a tight ceiling) the budget of the tiered finder, as before.
 pub fn turbo_worker_budget(level: i32, segment_bytes: usize, max_mem_bytes: usize) -> usize {
     let tiered = encode_worker_bytes(level, segment_bytes);
-    if !(5..=7).contains(&level) {
+    if !matches!(level, 6 | 7 | 9) {
         return tiered;
     }
     let dense = encode_worker_bytes_with(level, segment_bytes, true);
@@ -8693,7 +8703,7 @@ pub fn turbo_worker_budget(level: i32, segment_bytes: usize, max_mem_bytes: usiz
 pub fn decode_worker_bytes(segment_bytes: usize, transformed_len: usize) -> usize {
     let len = grown(segment_bytes).max(transformed_len);
     decode_floor(len)
-        .saturating_add(5 * MAX_BLOCK.min(len) + 1024)
+        .saturating_add(stream_bytes(len))
         .max(plan_floor(len))
 }
 
@@ -8704,12 +8714,13 @@ impl ClCodec {
     /// Decodes only the first `prefix_len` bytes of a chunk made by this codec
     /// ([`crate::traits::Block::encode`] or `encode_into`), and stops there: blocks past the
     /// one that holds the prefix are not decoded, and in that block each stream is decoded
-    /// only as far as the prefix needs it. The result equals
-    /// `&decode(src, len, level)?[..prefix_len]`.
+    /// only as far as the prefix needs it (mode 2 has blocks of 128 KiB at most, which
+    /// are decoded whole). The result equals `&decode(src, len, level)?[..prefix_len]`.
     ///
     /// When the chunk used the x86 filter, decoding runs to the end of the 256 KiB filter
     /// segment that holds the last prefix byte. All the block headers are checked, but the
-    /// coded data past the prefix is not read: a chunk damaged there still yields its prefix.
+    /// coded data past what is decoded is not read: a chunk damaged there still yields its
+    /// prefix.
     ///
     /// # Errors
     /// [`Error::InvalidInput`] when `prefix_len` exceeds the decoded length of the chunk, and
@@ -8754,6 +8765,34 @@ impl crate::traits::Block for ClCodec {
         spare: &SpareThreads,
         out: &mut Vec<u8>,
     ) {
+        Self::encode_into_reusing(data, level, plan, spare, out, &mut ClEncodeScratch::default());
+    }
+    fn decode(data: &[u8], len: usize, _: i32) -> Result<Vec<u8>> {
+        decode_chunk(data, len, DecompressScratch::new())
+    }
+    fn decode_with_plan(
+        data: &[u8],
+        len: usize,
+        _: i32,
+        plan: &uz_kernels::MemoryPlan,
+    ) -> Result<Vec<u8>> {
+        let mut out = Vec::new();
+        let mut scratch = ClDecodeScratch::new();
+        Self::decode_with_plan_into(data, len, plan, &mut out, &mut scratch)?;
+        Ok(out)
+    }
+}
+
+impl ClCodec {
+    /// `encode_into_mt` with the tables and buffers of `scratch`.
+    pub(crate) fn encode_into_reusing(
+        data: &[u8],
+        level: i32,
+        plan: &uz_kernels::MemoryPlan,
+        spare: &SpareThreads,
+        out: &mut Vec<u8>,
+        scratch: &mut ClEncodeScratch,
+    ) {
         use uz_kernels::StreamKind;
         // `fits` accepted the smallest block: take the largest one the plan allows.
         let mut opt_blk = opt_params(level).blk_sz;
@@ -8766,28 +8805,57 @@ impl crate::traits::Block for ClCodec {
             allow_replay: false,
             // The container already filtered a segment it classified as code.
             bcj: plan.stream_kind != StreamKind::ExecCode,
-            text: matches!(plan.stream_kind, StreamKind::Text | StreamKind::Markup),
             opt_blk,
         };
         out.reserve_exact(coded_room(data.len()));
-        let mut state = WorkerEncState::for_level(level);
-        if let WorkerEncState::Opt(st) = &mut state {
+        let ClEncodeScratch { state, bcj_tmp } = scratch;
+        if state.as_ref().is_some_and(|(l, _)| *l != level) {
+            *state = None;
+        }
+        let (_, state) = state.get_or_insert_with(|| (level, WorkerEncState::for_level(level)));
+        if let WorkerEncState::Opt(st) = state {
             // A function of the plan alone, like the block size: every thread count agrees.
             st.full_dense = encode_bytes_with(level, data.len(), opt_blk, true) <= plan.budget.max_bytes;
         }
-        compress_chunk_with_spare(data, opts, Some(spare), out, &mut state, &mut Vec::new());
+        compress_chunk_with_spare(data, opts, Some(spare), out, state, bcj_tmp);
     }
-    fn decode(data: &[u8], len: usize, _: i32) -> Result<Vec<u8>> {
-        decode_chunk(data, len, DecompressScratch::new())
+
+    /// [`ClCodec::decode_with_plan_into`] straight into the memory of the caller. On an error `out`
+    /// holds part of the segment.
+    pub(crate) fn decode_with_plan_to_slice(
+        data: &[u8],
+        plan: &uz_kernels::MemoryPlan,
+        out: &mut [u8],
+        scratch: &mut ClDecodeScratch,
+    ) -> Result<u32> {
+        scratch.0.reset_room(plan.budget.max_bytes.saturating_sub(decode_floor(out.len())));
+        // SAFETY: same length and layout, and the borrow lasts as long. The chunk decoder only
+        // writes bytes it has decoded, so `out` stays initialized whether it succeeds or not.
+        let dst = unsafe {
+            core::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<MaybeUninit<u8>>(), out.len())
+        };
+        decompress_chunk_crc(data, dst, &mut scratch.0)
     }
-    fn decode_with_plan(
+
+    /// [`Block::decode_with_plan`] writing into `out` and reusing per-worker stream buffers.
+    pub(crate) fn decode_with_plan_into(
         data: &[u8],
         len: usize,
-        _: i32,
         plan: &uz_kernels::MemoryPlan,
-    ) -> Result<Vec<u8>> {
-        let room = plan.budget.max_bytes.saturating_sub(decode_floor(len));
-        decode_chunk(data, len, DecompressScratch::with_room(room))
+        out: &mut Vec<u8>,
+        scratch: &mut ClDecodeScratch,
+    ) -> Result<u32> {
+        let max_room = plan.budget.max_bytes.saturating_sub(decode_floor(len));
+        scratch.0.reset_room(max_room);
+        out.clear();
+        if out.capacity() < len {
+            out.try_reserve_exact(len)
+                .map_err(|_| Error::CorruptStream("UL output allocation failed".into()))?;
+        }
+        let crc = decompress_chunk_crc(data, &mut out.spare_capacity_mut()[..len], &mut scratch.0)?;
+        // SAFETY: successful chunk decoding initialized the entire destination.
+        unsafe { out.set_len(len) };
+        Ok(crc)
     }
 }
 
@@ -8804,7 +8872,7 @@ mod tests {
     use super::*;
 
     /// Deterministic bytes drawn from the `symbols` lowest values (0 for all 256).
-    fn noise(len: usize, mut seed: u64, symbols: u32) -> Vec<u8> {
+    pub(super) fn noise(len: usize, mut seed: u64, symbols: u32) -> Vec<u8> {
         (0..len)
             .map(|_| {
                 seed ^= seed << 13;
@@ -8817,7 +8885,7 @@ mod tests {
     }
 
     /// Words drawn from a small dictionary: short matches at short distances.
-    fn words(len: usize, seed: u64) -> Vec<u8> {
+    pub(super) fn words(len: usize, seed: u64) -> Vec<u8> {
         let dict = noise(4096 + 16, seed, 26);
         let picks = noise(len / 2 + 16, !seed, 0);
         let mut out = Vec::with_capacity(len + 16);
@@ -8864,33 +8932,125 @@ mod tests {
         bp
     }
 
-    fn chunk(src: &[u8], level: i32, state: &mut WorkerEncState) -> Vec<u8> {
+    pub(super) fn chunk(src: &[u8], level: i32, state: &mut WorkerEncState) -> Vec<u8> {
         let mut out = Vec::new();
         compress_chunk_dispatch(src, level, false, &mut out, state, &mut Vec::new());
         out
     }
 
     #[test]
-    fn levels_3_and_4_slide_past_their_position_field() {
+    fn level_4_slides_past_its_position_field() {
         use crate::traits::Block;
-        // Level 3 keeps 22-bit positions and level 4 23-bit ones, and both used to assert
-        // on a longer chunk. A zero run as long as the field leaves the entries of the
-        // random prefix in the tables, where they alias to other distances. The text that
+        // Level 4 keeps 24 bits of a position. A zero run as long as that leaves the entries of
+        // the random prefix in the tables, where they alias to other distances. The text that
         // follows lies wholly past the wrap and must still find its matches.
-        for (level, field_bits) in [(3, 22), (4, 23)] {
-            let prefix = noise(64 << 10, 7, 0);
-            let text = words(1 << 20, 11);
-            let mut src = prefix.clone();
-            src.resize(src.len() + (1 << field_bits), 0);
-            src.extend_from_slice(&prefix);
-            let cut = src.len();
-            src.extend_from_slice(&text);
+        let prefix = noise(64 << 10, 7, 0);
+        let text = words(1 << 20, 11);
+        let mut src = prefix.clone();
+        src.resize(src.len() + (1 << 24), 0);
+        src.extend_from_slice(&prefix);
+        let cut = src.len();
+        src.extend_from_slice(&text);
 
-            let enc = ClCodec::encode(&src, level);
-            assert_eq!(ClCodec::decode(&enc, src.len(), level).unwrap(), src, "level {level}");
-            let apart = ClCodec::encode(&src[..cut], level).len() + ClCodec::encode(&text, level).len();
-            assert!(enc.len() <= apart + src.len() / 100, "level {level}: {} > {apart}", enc.len());
+        let enc = ClCodec::encode(&src, 4);
+        assert_eq!(ClCodec::decode(&enc, src.len(), 4).unwrap(), src);
+        let apart = ClCodec::encode(&src[..cut], 4).len() + ClCodec::encode(&text, 4).len();
+        assert!(enc.len() <= apart + src.len() / 100, "{} > {apart}", enc.len());
+    }
+
+    #[test]
+    fn levels_1_to_3_forget_every_position_at_their_reach() {
+        use crate::traits::Block;
+        const REACH: usize = 2 * FAST_BLOCK_SIZE;
+        let coded = |src: &[u8], level: i32, reach: usize| {
+            let st = FastWorkerState { reach, ..FastWorkerState::new() };
+            let enc = chunk(src, level, &mut WorkerEncState::Fast(st));
+            assert!(ClCodec::decode(&enc, src.len(), level).unwrap() == src, "level {level}, reach {reach}");
+            enc.len()
+        };
+        // Bytes that only match their copy, half a reach behind and then a reach behind.
+        let (a, b) = (noise(REACH / 2, 1, 0), noise(REACH / 2, 2, 0));
+        let near = [&a[..], &a, &b, &b].concat();
+        let far = [&a[..], &b, &a, &b].concat();
+        // Text and runs go on over three starts of the tables.
+        let mut text = words(3 * REACH + 1000, 3);
+        text[REACH - 50_000..REACH + 50_000].fill(b' ');
+        for level in 1..=3 {
+            for src in [&near, &far] {
+                assert!(coded(src, level, FAST_REACH) < src.len() * 6 / 10, "level {level}");
+            }
+            assert!(coded(&near, level, REACH) < near.len() * 6 / 10, "level {level}");
+            assert!(coded(&far, level, REACH) >= far.len(), "level {level}");
+            let (whole, cut) = (coded(&text, level, FAST_REACH), coded(&text, level, REACH));
+            assert!(cut != whole && cut < whole + whole / 20, "level {level}: {whole}, {cut}");
         }
+    }
+
+    #[test]
+    fn level_1_finds_what_a_match_covered() {
+        use crate::traits::Block;
+        // Records that take more positions than the table has, each time from another of their
+        // first bytes on. A match is not searched byte by byte, but it leaves its third position,
+        // which keeps its bytes in the table for the next time.
+        const LEN: usize = 64;
+        let records = noise(2048 * LEN, 5, 0);
+        let mut src = Vec::new();
+        for pick in noise(3 * 40_000, 6, 0).as_chunks::<3>().0 {
+            let start = LEN * (usize::from(u16::from_le_bytes([pick[0], pick[1]])) % 2048);
+            src.extend_from_slice(&records[start + usize::from(pick[2] % 8)..start + LEN]);
+        }
+        let enc = ClCodec::encode(&src, 1);
+        assert_eq!(ClCodec::decode(&enc, src.len(), 1).unwrap(), src);
+        // Without that position: 307,592 bytes of 2,420,181.
+        assert!(enc.len() < src.len() / 8, "{} of {}", enc.len(), src.len());
+    }
+
+    #[test]
+    fn a_used_state_codes_as_a_new_one() {
+        // The state of a thread goes from chunk to chunk, and the bytes must not tell which
+        // chunks it coded before. These share their text, so an old position would match.
+        let text = words(600_000, 1);
+        let sizes = [600_000, 3_000, 300_000, 0, 40_000, 600_000, 140_000, 17];
+        for level in 1..=4 {
+            let mut used = WorkerEncState::for_level(level);
+            for (i, size) in sizes.into_iter().enumerate() {
+                let src = &text[..size];
+                let new = chunk(src, level, &mut WorkerEncState::for_level(level));
+                assert!(chunk(src, level, &mut used) == new, "level {level}, chunk {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn level_five_fast_blocks_reject_damaged_payloads() {
+        use crate::traits::Block;
+        // A long match, a block crossing, and a tail shorter than a sink's wide copy.
+        let mut src = words(70_000, 42);
+        src.resize(fast_block::MAX_BLOCK, b'a');
+        src.extend_from_within(..);
+        src.extend_from_slice(b"trailing bytes");
+        let mut enc = ClCodec::encode(&src, 5);
+        assert_eq!(enc[0], 0);
+        assert_eq!(enc[5], fast_block::MODE);
+        assert!(block_lens(&enc).iter().all(|&n| n <= fast_block::MAX_BLOCK));
+        assert_eq!(ClCodec::decode(&enc, src.len(), 5).unwrap(), src);
+        for n in [1, 16, fast_block::MAX_BLOCK - 1, fast_block::MAX_BLOCK + 1] {
+            assert_eq!(ClCodec::decompress_chunk_prefix(&enc, n).unwrap(), src[..n]);
+        }
+        let end = 10 + get_u32(&enc[6..]) as usize;
+        for cut in [5, 9, 10, end - 1, enc.len() - 1] {
+            assert!(ClCodec::decode(&enc[..cut], src.len(), 5).is_err());
+        }
+        // Damage anywhere is an error or other bytes, never a panic or more of them.
+        for at in (0..enc.len()).step_by(enc.len() / 400) {
+            let mut bad = enc.clone();
+            bad[at] ^= 1 << (at % 8);
+            if let Ok(out) = ClCodec::decode(&bad, src.len(), 5) {
+                assert_eq!(out.len(), src.len());
+            }
+        }
+        enc[10] |= 0x80; // Reserved flags in the first fast block.
+        assert!(ClCodec::decode(&enc, src.len(), 5).is_err());
     }
 
     #[test]
@@ -8919,16 +9079,19 @@ mod tests {
         for (i, src) in inputs.iter().enumerate() {
             for level in [1, 2, 3, 4, 5, 9] {
                 // The optimal parser is slow without optimization: half the input will do.
-                let src = if level >= 5 { &src[..src.len() / 2] } else { &src[..] };
+                let src = if level >= 6 { &src[..src.len() / 2] } else { &src[..] };
                 let mut state = WorkerEncState::for_level(level);
                 let out = chunk(src, level, &mut state);
                 assert!(out.len() <= coded_room(src.len()), "input {i}, level {level}");
                 let (held, limit) = match &state {
                     WorkerEncState::Fast(st) => {
-                        (held(&st.seqs, &st.bb), BlockLimits::fast(FAST_BLOCK_SIZE.min(src.len())).bytes())
+                        let (own, bb) = st.coder.held();
+                        (own + held(&Vec::new(), bb), fast_block::Encoder::bytes(fast_block::MAX_BLOCK.min(src.len())))
                     }
-                    WorkerEncState::Hc4(st) => {
-                        (held(&st.seqs, &st.bb), BlockLimits::hc4(L4_BLOCK_SIZE.min(src.len())).bytes())
+                    WorkerEncState::FastOpt(st) => {
+                        let (own, bb) = st.coder.held();
+                        let limit = FastOptState::block_bytes(fast_block::MAX_BLOCK.min(src.len()));
+                        (FastOptState::FIXED_BYTES + own + held(&Vec::new(), bb), limit)
                     }
                     WorkerEncState::Opt(st) => {
                         let dp = (st.m_start.capacity() + st.dp_price.capacity()) * 4
@@ -8949,7 +9112,7 @@ mod tests {
         let mut src = words(600_000, 42);
         src.extend_from_slice(&noise(400_000, 99, 16));
         src.extend_from_slice(&vec![b'a'; 300_000]);
-        for level in [5, 6, 7, 8, 9] {
+        for level in [6, 7, 8, 9] {
             let blk_sz = if level == 9 { 256 * 1024 } else { opt_params(level).blk_sz };
             let mut seq_out = Vec::new();
             let mut seq_st = WorkerEncState::for_level(level);
@@ -8957,7 +9120,6 @@ mod tests {
                 level,
                 allow_replay: false,
                 bcj: false,
-                text: false,
                 opt_blk: blk_sz,
             };
             compress_chunk_with_spare(&src, opts, None, &mut seq_out, &mut seq_st, &mut Vec::new());
@@ -9013,7 +9175,8 @@ mod tests {
         // Two symbols give the finder a match at every length, far more per position
         // than the buffer holds for a whole block: the block must end early, and whole.
         let src = noise(120_000, 9, 2);
-        for level in [5, 9] {
+        // The shallow level-5 tree skips most of these matches.
+        for level in [6, 9] {
             let out = chunk(&src, level, &mut WorkerEncState::for_level(level));
             let lens = block_lens(&out);
             let max_blk = opt_params(level).blk_sz.min(src.len());
@@ -9034,11 +9197,17 @@ mod tests {
         // match is a coincidence that costs more than the literals it covers. The parsers
         // took them all the same, up to 48 % above the entropy of the bytes at level 1 and
         // 17 % at level 6.
-        let gens: [(&str, fn(u64) -> u8); 2] = [
-            ("geometric", |r| ((r >> 16) as u32 | 0x8000).trailing_zeros() as u8),
-            ("smaller of two nibbles", |r| ((r >> 20) as u8 & 15).min((r >> 40) as u8 & 15)),
+        type Source = (&'static str, &'static [i32], fn(u64) -> u8);
+        let gens: [Source; 4] = [
+            ("geometric", &[1, 2, 3, 4, 6, 9], |r| ((r >> 16) as u32 | 0x8000).trailing_zeros() as u8),
+            ("smaller of two nibbles", &[1, 2, 3, 4, 6, 9], |r| {
+                ((r >> 20) as u8 & 15).min((r >> 40) as u8 & 15)
+            }),
+            // Between the matches, more literals are left here than elsewhere.
+            ("half zeros", &[1, 2, 3], |r| if (r >> 16) & 1 == 0 { 0 } else { (r >> 40) as u8 }),
+            ("mostly zeros", &[1, 2, 3], |r| if (r >> 16) & 3 != 0 { 0 } else { (r >> 40) as u8 }),
         ];
-        for (name, byte) in gens {
+        for (name, levels, byte) in gens {
             let mut seed = 0x9E37_79B9_7F4A_7C15u64;
             let src: Vec<u8> = (0..300_000)
                 .map(|_| {
@@ -9055,7 +9224,7 @@ mod tests {
             let n = src.len() as f64;
             let bits: f64 =
                 counts.iter().filter(|&&c| c != 0).map(|&c| c as f64 * (n / c as f64).log2()).sum();
-            for level in [1, 3, 4, 6, 9] {
+            for &level in levels {
                 let enc = ClCodec::encode(&src, level);
                 assert_eq!(ClCodec::decode(&enc, src.len(), level).unwrap(), src, "{name}, level {level}");
                 let ratio = enc.len() as f64 / (bits / 8.0);
@@ -9081,6 +9250,185 @@ mod tests {
             enc.len()
         });
         assert!(sizes[1] <= sizes[0] + sizes[0] / 100, "level 6 and 9: {sizes:?}");
+    }
+
+    #[test]
+    fn fast_levels_round_trip_short_inputs_and_block_ends() {
+        use crate::traits::Block;
+        // Blocks with matches, without any use for them, and of few symbols.
+        let mut src = words(FAST_BLOCK_SIZE, 3);
+        src.extend(noise(FAST_BLOCK_SIZE, 4, 0));
+        src.extend(noise(FAST_BLOCK_SIZE, 5, 4));
+        src.resize(src.len() + 1000, 7);
+        let ends = (1..=6).map(|blocks| blocks * fast_block::MAX_BLOCK);
+        let lens = (0..70).chain(ends.flat_map(|end| [end - 1, end, end + 1, end + 40]));
+        let check = |src: &[u8]| {
+            for level in 1..=4 {
+                let enc = ClCodec::encode(src, level);
+                let dec = ClCodec::decode(&enc, src.len(), level).unwrap();
+                assert!(dec == src, "level {level}, {} bytes", src.len());
+            }
+        };
+        for len in lens {
+            check(&src[..len]);
+        }
+        // Short noise, and short runs of one byte.
+        for len in 0..70 {
+            check(&src[FAST_BLOCK_SIZE..][..len]);
+            check(&src[src.len() - len..]);
+        }
+    }
+
+    #[test]
+    fn fast_levels_round_trip_the_ends_of_a_chunk() {
+        for level in 1..=4 {
+            // Text, noise and a run that crosses the end of the first chunk.
+            let len = chunk_size_for_level(level);
+            let mut src = words(len / 2, 6);
+            src.extend(noise(len / 4, 7, 0));
+            src.resize(len + 100, 0);
+            for n in [len - 1, len, len + 1, len + 100] {
+                let enc = compress(&src[..n], level, 1);
+                assert!(decompress(&enc, 1).unwrap() == src[..n], "level {level}, {n} bytes");
+                assert!(n <= len || compress(&src[..n], level, 2) == enc, "level {level}, {n} bytes");
+            }
+        }
+    }
+
+    #[test]
+    fn fast_levels_round_trip_any_mix_of_copies() {
+        use crate::traits::Block;
+        // Fresh bytes, runs, and copies of all lengths from any distance, each of them cut short
+        // by the next one. Few symbols make matches that nobody planned.
+        for case in 0..600u64 {
+            let mut dice = noise(40_000, 77 + case, 0).into_iter().map(usize::from);
+            let mut roll = |n: usize| (dice.next().unwrap() << 8 | dice.next().unwrap()) % n;
+            let symbols = [0, 2, 3, 20][roll(4)];
+            let len = if case % 100 == 0 { FAST_BLOCK_SIZE + 5_000 } else { 1 + roll(6_000) };
+            let longest = [6, 20, 90, 3_000][roll(4)];
+            let fresh = noise(len + longest, !case, symbols);
+            let mut src = fresh[..1 + roll(30)].to_vec();
+            while src.len() < len {
+                // The dice are few: a long input takes its last pieces at once.
+                if len > 10_000 && src.len() > 9_000 {
+                    src.extend_from_within(..src.len().min(len - src.len()));
+                    continue;
+                }
+                let n = 1 + roll(longest);
+                match roll(5) {
+                    0 => src.extend_from_slice(&fresh[src.len()..][..n]),
+                    1 => src.resize(src.len() + n, fresh[src.len()]),
+                    near => {
+                        let dist = 1 + roll(if near == 2 { src.len() } else { src.len().min(64) });
+                        for _ in 0..n {
+                            src.push(src[src.len() - dist]);
+                        }
+                    }
+                }
+            }
+            src.truncate(len);
+            for level in 1..=4 {
+                let enc = ClCodec::encode(&src, level);
+                assert!(ClCodec::decode(&enc, len, level).unwrap() == src, "case {case}, level {level}");
+            }
+        }
+    }
+
+    #[test]
+    fn fast_levels_do_not_depend_on_what_follows_a_chunk() {
+        // Long pieces of one text with a few loose letters between them. Several matches reach
+        // the end, which cuts the last piece. Behind it the piece goes on, or something else does.
+        let book = noise(512, 1, 4);
+        for case in 1..=500 {
+            let mut dice = noise(1_000, case, 0).into_iter().map(usize::from);
+            let mut text = Vec::new();
+            while text.len() < 4_000 {
+                let mut piece = |len: usize| {
+                    let from = dice.next().unwrap() * 2 % (book.len() - 80);
+                    text.extend_from_slice(&book[from..][..len + dice.next().unwrap() % len]);
+                };
+                piece(2);
+                piece(40);
+            }
+            let len = text.len() - 1 - dice.next().unwrap() % 16;
+            let other = [&text[..len], &[0; 16]].concat();
+            for level in 1..=4 {
+                let [a, b] = [&text, &other]
+                    .map(|buf| chunk(&buf[..len], level, &mut WorkerEncState::for_level(level)));
+                assert!(a == b, "level {level}, case {case}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_block_of_mode_1_without_its_matches_leaves_the_repeated_offsets_alone() {
+        use crate::traits::Block;
+        // Lines of four letters, as in DNA: 2.05 bits each, where a prefix code takes 2.25. Matches
+        // do not pay in the first block, so that the decoder does not see the offsets the parse
+        // went through. The next block starts with more of these lines, which one of these offsets
+        // fits now and then.
+        for seed in 1..=12 {
+            let mut src = noise(fast_block::MAX_BLOCK + 3_000, seed, 4);
+            src.iter_mut().skip(60).step_by(61).for_each(|b| *b = b'\n');
+            src.extend(words(20_000, seed));
+            for level in 1..=4 {
+                let enc = chunk(&src, level, &mut WorkerEncState::for_level(level));
+                // Flags of the chunk, length, mode and size of the block, its flags, its literals.
+                let mut at = 11;
+                assert_eq!(get_varint_u32(&enc, &mut at), Some(fast_block::MAX_BLOCK as u32));
+                assert_eq!(get_varint_u32(&enc, &mut at), Some(0), "level {level}: sequences");
+                let next = 10 + get_u32(&enc[6..]) as usize;
+                assert_eq!([enc[5], enc[next + 4]], [1, fast_block::MODE], "level {level}: modes");
+                let dec = ClCodec::decode(&enc, src.len(), level).unwrap();
+                assert!(dec == src, "level {level}, seed {seed}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_stored_block_leaves_the_repeated_offsets_alone() {
+        use crate::traits::Block;
+        // The one copy of the first block saves too little to code it. The next block starts with
+        // a copy from as far, which is new to the decoder.
+        const DIST: usize = 1_000;
+        let mut src = noise(DIST, 1, 0);
+        src.extend_from_within(..200);
+        src.extend(noise(fast_block::MAX_BLOCK + 10 - src.len(), 2, 0));
+        src.extend_from_within(src.len() - DIST..src.len() - DIST + 100);
+        src.extend(words(50_000, 3));
+        for level in 1..=4 {
+            let enc = chunk(&src, level, &mut WorkerEncState::for_level(level));
+            let modes = [enc[5], enc[5 + fast_block::MAX_BLOCK + 5]];
+            assert_eq!(modes, [0, fast_block::MODE], "level {level}: one block stored, one coded");
+            assert!(ClCodec::decode(&enc, src.len(), level).unwrap() == src, "level {level}");
+        }
+    }
+
+    #[test]
+    fn match_lengths_count_the_equal_bytes() {
+        // Two copies of 80 bytes that differ in one, before or after the middle.
+        const MID: usize = 40;
+        let one = noise(2 * MID, 5, 0);
+        for differs in 0..2 * MID {
+            let mut two = one.clone();
+            two[differs] ^= 0x10;
+            let (a, b) = (one[MID..].as_ptr(), two[MID..].as_ptr());
+            let ahead = if differs < MID { MID } else { differs - MID };
+            let behind = if differs < MID { MID - 1 - differs } else { MID };
+            // SAFETY: `MID` bytes lie on both sides of `a` and `b`.
+            unsafe {
+                assert_eq!(same16(a, b), ahead.min(16), "{differs}");
+                for left in 16..=MID {
+                    assert_eq!(match_len16(a, b, b.add(left)), ahead.min(left), "{differs}, {left}");
+                }
+                for room in 0..=MID {
+                    for max in 0..=MID {
+                        let want = behind.min(max).min(room);
+                        assert_eq!(match_len_back(a, b, max, room), want, "{differs}, {max}, {room}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -9116,23 +9464,24 @@ mod tests {
         for level in 1..=9 {
             let enc = ClCodec::encode(&src, level);
             assert_eq!(ClCodec::decode(&enc, src.len(), level).unwrap(), src, "level {level}");
-            assert_eq!(enc[FLAGS] & 7, 7, "level {level}: literal mode");
+            let by_class = if enc[5] == fast_block::MODE { enc[FLAGS] & 3 == 3 } else { enc[FLAGS] & 7 == 7 };
+            assert!(by_class, "level {level}: literal mode");
             let ratio = enc.len() as f64 / order0;
             assert!(ratio < 0.75, "level {level}: {ratio:.4} times the order-0 entropy");
         }
-        // The decoder takes 2 to 64 classes and refuses any other shift.
-        let enc = ClCodec::encode(&src, 4);
+        // The decoder of mode 1 takes 2 to 64 classes and refuses any other shift.
+        let enc = ClCodec::encode(&src, 6);
         let shift_at = FLAGS + lit_payload_offset(&enc[FLAGS..]);
         assert!((3..=5).contains(&enc[shift_at]), "shift {}", enc[shift_at]);
         for bad in [0, 1, 8, 255] {
             let mut broken = enc.clone();
             broken[shift_at] = bad;
-            assert!(ClCodec::decode(&broken, src.len(), 4).is_err(), "shift {bad}");
+            assert!(ClCodec::decode(&broken, src.len(), 6).is_err(), "shift {bad}");
         }
         // Another valid shift means other tables: the stream no longer matches them.
         let mut other = enc.clone();
         other[shift_at] = if enc[shift_at] == 3 { 4 } else { 3 };
-        assert!(ClCodec::decode(&other, src.len(), 4).map_or(true, |d| d != src));
+        assert!(ClCodec::decode(&other, src.len(), 6).map_or(true, |d| d != src));
     }
 
     #[test]
@@ -9178,9 +9527,8 @@ mod tests {
         for level in 5..=7 {
             assert_eq!(turbo_workers(level, 16 * MIB, 256 * MIB), 2, "level {level}");
         }
-        // 64 MiB segments: every level codes them under 512 MiB (levels 8 and 9 needed
-        // 1 GiB), and levels 5 to 7 under 256 MiB (none did), with smaller blocks when the
-        // plan is tight.
+        // 64 MiB segments: every level codes them under 512 MiB and levels 5 to 7
+        // under 256 MiB, with smaller blocks when the plan is tight.
         for (max_mem, levels) in [(512 * MIB, 5..=9), (256 * MIB, 5..=7)] {
             for level in levels {
                 let budget = encode_worker_bytes(level, 64 * MIB).min(max_mem);
@@ -9190,7 +9538,7 @@ mod tests {
             }
         }
         // 4 MiB segments keep their former budget: the tree covers the segment, no tier.
-        for level in 5..=9 {
+        for level in 6..=9 {
             let p = opt_params(level);
             let len = grown(4 * MIB);
             assert_eq!(match_table_bytes(level, len), BTMatchFinder::table_bytes(len, p.max_win, false));
@@ -9229,21 +9577,33 @@ mod tests {
     }
 
     #[test]
-    fn a_roomy_plan_codes_levels_5_to_7_with_one_dense_tree() {
+    fn a_dense_level_nine_tree_needs_a_full_worker_budget() {
+        const SEG: usize = 64 << 20;
+        let tiered = encode_worker_bytes(9, SEG);
+        let dense = encode_worker_bytes_with(9, SEG, true);
+        assert!(dense > tiered);
+        assert_eq!(turbo_worker_budget(9, SEG, dense - 1), tiered);
+        assert_eq!(turbo_worker_budget(9, SEG, dense), dense);
+        assert_eq!(turbo_worker_budget(9, SEG, 512 << 20), tiered);
+        assert_eq!(opt_params(9).max_win, 1 << DIST_BITS);
+    }
+
+    #[test]
+    fn a_roomy_plan_codes_levels_6_and_7_with_one_dense_tree() {
         use crate::traits::Block;
         use uz_kernels::{MemoryPlan, StreamKind, Tier};
         const MIB: usize = 1 << 20;
         // A tight ceiling keeps the tiered budget (as many workers as before), a roomy one
         // takes the dense tree; level 8 never does.
-        for level in 5..=7 {
+        for level in 6..=7 {
             assert_eq!(turbo_worker_budget(level, 16 * MIB, 256 * MIB), encode_worker_bytes(level, 16 * MIB));
             let roomy = turbo_worker_budget(level, 64 * MIB, 16000 * MIB);
             assert!(roomy > encode_worker_bytes(level, 64 * MIB), "level {level}");
             assert_eq!(roomy, encode_worker_bytes_with(level, 64 * MIB, true));
         }
         assert_eq!(turbo_worker_budget(8, 64 * MIB, 16000 * MIB), encode_worker_bytes(8, 64 * MIB));
-        // A 6 MiB-back copy in a 12 MiB segment at level 5 (8 MiB window): the dense tree
-        // finds it as the tiers do, and the segment decodes.
+        // A 6 MiB-back copy in a 12 MiB segment at level 6: the dense tree finds it as the tiers
+        // do, and the segment decodes.
         let len = 12 * MIB;
         let mut src = words(len, 5);
         for i in 0..16 {
@@ -9255,12 +9615,12 @@ mod tests {
         let code = |budget: usize| {
             let plan = MemoryPlan::compute(budget, len, StreamKind::Generic, Tier::Turbo);
             let mut out = Vec::new();
-            ClCodec::encode_into(&src, 5, &plan, &mut out);
-            assert_eq!(ClCodec::decode(&out, len, 5).unwrap(), src);
+            ClCodec::encode_into(&src, 6, &plan, &mut out);
+            assert_eq!(ClCodec::decode(&out, len, 6).unwrap(), src);
             out.len()
         };
-        let tiered = code(encode_worker_bytes(5, len));
-        let dense = code(encode_worker_bytes_with(5, len, true));
+        let tiered = code(encode_worker_bytes(6, len));
+        let dense = code(encode_worker_bytes_with(6, len, true));
         assert!(dense <= tiered, "dense {dense} vs tiered {tiered}");
     }
 
@@ -9361,21 +9721,6 @@ mod tests {
             decode_worker_bytes(64 * MIB, len64),
             decode_floor(len64) + 5 * MAX_BLOCK + 1024
         );
-    }
-
-    #[test]
-    fn hc4_tag_mask_matches_scalar_search() {
-        let bucket = Hc4Bucket {
-            entries: core::array::from_fn(|i| ((i as u32 % 5) << 23) | i as u32),
-        };
-        for depth in 1..=16 {
-            for tag in (0..512).map(|t| t << 23) {
-                let expected = (0..depth).fold(0, |mask, i| {
-                    mask | (u32::from(bucket.entries[i] & Hc4Bucket::TAG_MASK == tag) << i)
-                });
-                assert_eq!(bucket.candidates(tag, depth), expected);
-            }
-        }
     }
 
     #[test]
@@ -9671,7 +10016,7 @@ mod tests {
             let hist = TableHistory::new();
             let mut hs = LitModeHistScratch::new();
             update_prices_from_parse(
-                src, 0, &first.seqs, first.last_ll, &DP_TEST_REP, &hist, &mut fitted, &mut hs,
+                src, 0, &first.seqs, first.last_ll, &DP_TEST_REP, &hist, &mut fitted, &mut hs, false,
             );
             let matches = dp_test_matches(src);
             for pm in [&*PriceModel::new_default(true), &*fitted] {
@@ -9715,7 +10060,7 @@ mod tests {
             let mut hs = LitModeHistScratch::new();
             let hist = TableHistory::new();
             update_prices_from_parse(
-                src, 0, &first.seqs, first.last_ll, &DP_TEST_REP, &hist, &mut fitted, &mut hs,
+                src, 0, &first.seqs, first.last_ll, &DP_TEST_REP, &hist, &mut fitted, &mut hs, false,
             );
             let matches = dp_test_matches(src);
             for pm in [&*PriceModel::new_default(true), &*fitted] {
@@ -9791,7 +10136,7 @@ mod tests {
     fn multi_state_chunks_roundtrip_and_reuse_buffers() {
         let inputs = dp_edge_inputs();
         let mixed: Vec<u8> = inputs.concat();
-        for level in [5, 6, 9] {
+        for level in [6, 9] {
             for states in [
                 DpStates { slots: 2, last_only: false },
                 DpStates { slots: 4, last_only: false },
@@ -9940,7 +10285,6 @@ mod tests {
             level: 9,
             allow_replay: false,
             bcj: false,
-            text: false,
             opt_blk: OPT_MIN_BLOCK,
         };
         let mut st = WorkerEncState::for_level(9);
@@ -10010,12 +10354,12 @@ mod tests {
     }
 
     #[test]
-    fn levels_below_9_code_the_same_bytes_as_before_adaptive_states() {
-        // Levels 5..=8 keep one state: the adaptive path must equal their fixed states.
+    fn levels_below_8_code_the_same_bytes_as_before_adaptive_states() {
+        // Levels 6 and 7 keep one state: the adaptive path must equal their fixed states.
         let mut src = record_copies(OPT_MIN_BLOCK, 200, 80);
         src.extend(words(OPT_MIN_BLOCK, 81));
         src.extend(long_runs(OPT_MIN_BLOCK, 82));
-        for level in 5..=8 {
+        for level in 6..=7 {
             let code = |cfg: Option<DpStates>| {
                 let mut st = WorkerEncState::for_level(level);
                 let WorkerEncState::Opt(opt) = &mut st else { unreachable!() };
@@ -10841,7 +11185,7 @@ mod tests {
             }
         }
 
-        for level in [4, 6] {
+        for level in [6, 7] {
             let mut chunk = Vec::new();
             let mut st = WorkerEncState::for_level(level);
             compress_chunk_dispatch(&src, level, false, &mut chunk, &mut st, &mut Vec::new());
@@ -10979,7 +11323,7 @@ mod tests {
             src.extend_from_slice(&w1[..5]);
         }
 
-        for level in [4, 6] {
+        for level in [6, 7] {
             let mut chunk = Vec::new();
             let mut st = WorkerEncState::for_level(level);
             compress_chunk_dispatch(&src, level, false, &mut chunk, &mut st, &mut Vec::new());
@@ -11137,7 +11481,7 @@ mod tests {
             }
         }
 
-        for level in [4, 6] {
+        for level in [6, 7] {
             let comp = compress(&src, level, 1);
             assert_eq!(&comp[..2], b"UL");
             assert_eq!(comp[3] & 1, 0, "expected compressed UL (not stored) at level {level}");
@@ -11279,9 +11623,9 @@ mod tests {
             (a4_on, a4_off)
         };
 
-        // 1. Non-aligned text (~300 KiB): L4 & L6 roundtrip and disable align4 (`has_align4 == false`).
+        // 1. Non-aligned text (~300 KiB): L6 & L7 roundtrip and disable align4 (`has_align4 == false`).
         let text_src = words(300 * 1024, 99);
-        for level in [4, 6] {
+        for level in [6, 7] {
             let mut chunk = Vec::new();
             let mut st = WorkerEncState::for_level(level);
             compress_chunk_dispatch(&text_src, level, false, &mut chunk, &mut st, &mut Vec::new());
@@ -11294,7 +11638,7 @@ mod tests {
         }
 
         // 2. Strongly 16-byte-aligned records (>= 128 new-offset matches with `off % 16 == 0`
-        //    and `off >= 32`): L4 & L6 roundtrip and enable `has_align4 == true`.
+        //    and `off >= 32`): L6 & L7 roundtrip and enable `has_align4 == true`.
         let mut aligned = Vec::with_capacity(200 * 1024);
         let mut s = 0x1357_2468_ABCD_EF01u64;
         let mut next_u8 = || -> u8 {
@@ -11321,7 +11665,7 @@ mod tests {
             let rec = pool[(step * 17 + (step / N_POOL) * 5) % N_POOL];
             aligned.extend_from_slice(&rec);
         }
-        for level in [4, 6] {
+        for level in [6, 7] {
             let mut chunk = Vec::new();
             let mut st = WorkerEncState::for_level(level);
             compress_chunk_dispatch(&aligned, level, false, &mut chunk, &mut st, &mut Vec::new());
@@ -11401,27 +11745,6 @@ mod tests {
     }
 
     #[test]
-    fn prefetch_window_hints_each_position_once() {
-        let mut hinted = 0;
-        assert_eq!(prefetch_window(&mut hinted, 0, 100), 0..12);
-        assert_eq!(prefetch_window(&mut hinted, 1, 100), 12..13);
-        // A jump past the hinted positions restarts at the new position.
-        assert_eq!(prefetch_window(&mut hinted, 40, 100), 40..52);
-        // A position behind them adds nothing and keeps the mark.
-        assert!(prefetch_window(&mut hinted, 39, 100).is_empty());
-        assert_eq!(hinted, 52);
-        // Only positions with 8 readable bytes: the last one is n - 8.
-        assert_eq!(prefetch_window(&mut hinted, 90, 100), 90..93);
-        assert!(prefetch_window(&mut hinted, 95, 100).is_empty());
-        assert!(prefetch_window(&mut hinted, 100, 100).is_empty());
-        // Chunks shorter than a hash load have no position to hint.
-        for n in 0..8 {
-            assert!(prefetch_window(&mut 0, 0, n).is_empty(), "n = {n}");
-        }
-        assert_eq!(prefetch_window(&mut 0, 0, 8), 0..1);
-    }
-
-    #[test]
     fn small_hash_tables_roundtrip() {
         let motif = b"small block with repeated text and a changing suffix ";
         for len in [8, 9, 10, 15, 16, 16_383, 16_384, 16_385, 65_536, 262_144] {
@@ -11448,11 +11771,17 @@ mod tests {
         let mut buf = vec![0x90u8; 65536];
         for i in (0..65000).step_by(17) {
             buf[i] = if (i & 1) == 0 { 0xE8 } else { 0xE9 };
-            let target = ((i as i32) * 3) & 0x000F_FFFF;
-            let bytes = target.to_le_bytes();
-            buf[i + 1..i + 5].copy_from_slice(&bytes);
+            let rel = (i * i % 512) as i32 * 64 - i as i32;
+            buf[i + 1..i + 5].copy_from_slice(&rel.to_le_bytes());
         }
         assert!(should_use_bcj_x86(&buf));
+        assert!(!should_use_bcj_x86(&buf[..32767]), "too short");
+        // The calls of an object file wait for the linker: a filter only breaks their repeats.
+        let mut object = buf.clone();
+        for i in (0..65000).step_by(17) {
+            object[i + 1..i + 5].fill(0);
+        }
+        assert!(!should_use_bcj_x86(&object));
         let orig = buf.clone();
         bcj_x86_encode(&mut buf);
         assert_ne!(buf, orig);
@@ -11541,6 +11870,768 @@ mod tests {
             );
             assert_eq!(pos, enc.len());
             assert_eq!(dst, src);
+        }
+    }
+
+    /// Hand-made blocks with raw literals and order-0 tokens, against a byte-by-byte model.
+    mod seq_blocks {
+        use super::*;
+
+        #[derive(Clone, Copy, Debug)]
+        enum Kind {
+            /// Offset, length.
+            New(u32, u32),
+            /// Repeat index, length.
+            Rep(usize, u32),
+            Short,
+        }
+        use Kind::{New, Rep, Short};
+
+        /// The streams of one block, which follows `start` stored bytes in its chunk, and the
+        /// output they stand for.
+        struct Streams {
+            start: usize,
+            out: Vec<u8>,
+            rep: [u32; 4],
+            toks: Vec<u8>,
+            lits: Vec<u8>,
+            offs: [Vec<u8>; 4],
+            ell: Vec<u8>,
+            eml: Vec<u8>,
+            eb: Vec<u8>,
+            eb_bits: usize,
+            last_ll: u32,
+            rng: u64,
+            /// Where each literal and each token stands in the output.
+            lit_at: Vec<usize>,
+            tok_at: Vec<usize>,
+            /// The newest offset at each literal.
+            lit_rep0: Vec<u32>,
+            /// Extra bits in order: value, width, whether they belong to an offset.
+            fields: Vec<(u32, u32, bool)>,
+        }
+
+        /// How a block codes its literals and tokens.
+        #[derive(Clone, Copy, Debug)]
+        struct Layout {
+            lit_mode: u8,
+            /// Sub-configuration of mode 4; in mode 2, 1 for order-2 clusters.
+            sub: u8,
+            high_prec: bool,
+            /// 0: order 0, 1: by position, 2: by the previous byte.
+            tok_mode: u8,
+            align4: bool,
+        }
+
+        /// The layouts of [`decode_block_loop`] but those with raw literals and those with
+        /// 11-bit tables.
+        fn layouts() -> Vec<Layout> {
+            let mut all = Vec::new();
+            for (lit_mode, sub, high_prec) in [
+                (1, 0, false), (2, 0, false), (2, 0, true), (2, 1, false), (2, 1, true),
+                (3, 0, false), (3, 0, true), (4, 0, false), (4, 0, true), (4, 1, false),
+                (4, 2, false), (4, 3, false), (5, 0, false), (6, 0, false), (6, 0, true),
+            ] {
+                for tok_mode in 0..if lit_mode == 4 { 2 } else { 3 } {
+                    for align4 in [false, true] {
+                        all.push(Layout { lit_mode, sub, high_prec, tok_mode, align4 });
+                    }
+                }
+            }
+            all
+        }
+
+        impl Streams {
+            fn new(start: usize, seed: u64) -> Self {
+                Self {
+                    start,
+                    out: noise(start, seed | 1, 0),
+                    rep: [1, 4, 8, 16],
+                    toks: Vec::new(),
+                    lits: Vec::new(),
+                    offs: [const { Vec::new() }; 4],
+                    ell: Vec::new(),
+                    eml: Vec::new(),
+                    eb: Vec::new(),
+                    eb_bits: 0,
+                    last_ll: 0,
+                    rng: seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1,
+                    lit_at: Vec::new(),
+                    tok_at: Vec::new(),
+                    lit_rep0: Vec::new(),
+                    fields: Vec::new(),
+                }
+            }
+
+            /// Uniform in `0..n`.
+            fn below(&mut self, n: u32) -> u32 {
+                self.rng ^= self.rng << 13;
+                self.rng ^= self.rng >> 7;
+                self.rng ^= self.rng << 17;
+                (((self.rng >> 32) * u64::from(n)) >> 32) as u32
+            }
+
+            /// Mostly small, sometimes up to `1 << max_bits`.
+            fn skewed(&mut self, max_bits: u32) -> u32 {
+                let bits = self.below(max_bits + 1).min(self.below(max_bits + 1));
+                self.below(1 << bits)
+            }
+
+            fn bits(&mut self, v: u32, n: u32) {
+                self.fields.push((v, n, false));
+                for i in 0..n {
+                    if self.eb_bits.is_multiple_of(8) {
+                        self.eb.push(0);
+                    }
+                    *self.eb.last_mut().unwrap() |= ((v >> i & 1) as u8) << (self.eb_bits % 8);
+                    self.eb_bits += 1;
+                }
+            }
+
+            fn literals(&mut self, n: u32) {
+                for _ in 0..n {
+                    let b = self.below(256) as u8;
+                    self.lit_at.push(self.out.len());
+                    self.lit_rep0.push(self.rep[0]);
+                    self.lits.push(b);
+                    self.out.push(b);
+                }
+            }
+
+            /// The slot of an escaped length; its extra bits go to the stream.
+            fn length_slot(&mut self, v: u32) -> u8 {
+                let s = (0..48).rfind(|&s| LEN_TABLES.base[s] <= v).unwrap();
+                self.bits(v - LEN_TABLES.base[s], u32::from(LEN_TABLES.ebits[s]));
+                s as u8
+            }
+
+            /// One sequence. A match from outside the output stands for zeros.
+            fn push(&mut self, ll: u32, m: Kind) {
+                self.tok_at.push(self.out.len());
+                self.literals(ll);
+                let llc = ll.min(3) as u8;
+                if ll >= 3 {
+                    let s = self.length_slot(ll - 3);
+                    self.ell.push(s);
+                }
+                let (otype, ml) = match m {
+                    Short => {
+                        self.toks.push(240 + llc);
+                        self.copy(1);
+                        return;
+                    }
+                    New(_, ml) => (4, ml),
+                    Rep(t, ml) => (t as u8, ml),
+                };
+                let mlc = (ml - 2).min(11) as u8;
+                self.toks.push(otype * 48 + mlc * 4 + llc);
+                if mlc == 11 {
+                    let s = self.length_slot(ml - 13);
+                    self.eml.push(s);
+                }
+                match m {
+                    New(off, _) => {
+                        // Offset 0 is `1 << 32`: slot 63 with all its bits set.
+                        let v = off.wrapping_sub(1);
+                        let s = (0..64).rfind(|&s| OFF_TABLES[s].base - 1 <= v).unwrap();
+                        self.offs[usize::from(mlc.min(3))].push(s as u8);
+                        self.bits(off.wrapping_sub(OFF_TABLES[s].base), OFF_TABLES[s].ebits);
+                        self.fields.last_mut().unwrap().2 = true;
+                        self.rep = [off, self.rep[0], self.rep[1], self.rep[2]];
+                    }
+                    Rep(t, _) => self.rep[..=t].rotate_right(1),
+                    Short => {}
+                }
+                self.copy(ml);
+            }
+
+            fn copy(&mut self, len: u32) {
+                for _ in 0..len {
+                    let from = self.out.len().checked_sub(self.rep[0] as usize);
+                    self.out.push(from.and_then(|i| self.out.get(i).copied()).unwrap_or(0));
+                }
+            }
+
+            /// A sequence of random shape, valid here, with offsets up to `max_off`.
+            fn push_random(&mut self, max_off: usize) {
+                let mut ll = self.skewed(9);
+                if self.out.is_empty() {
+                    ll += 1;
+                }
+                let at = self.out.len() + ll as usize;
+                let ml = 2 + self.skewed(9);
+                let t = self.below(4) as usize;
+                let m = match self.below(8) {
+                    0 if self.rep[0] as usize <= at => Short,
+                    1 | 2 if self.rep[t] as usize <= at => Rep(t, ml),
+                    _ => {
+                        let max = at.min(max_off) as u32;
+                        let bits = self.below(max.ilog2() + 1);
+                        New(1 + self.below(max.min(2 << bits)), ml)
+                    }
+                };
+                self.push(ll, m);
+            }
+
+            fn finish(&mut self, last_ll: u32) {
+                self.literals(last_ll);
+                self.last_ll = last_ll;
+            }
+
+            /// The block as a chunk; `len` is the length its header claims.
+            fn chunk_claiming(&self, len: usize) -> Vec<u8> {
+                let mut blk = vec![0u8];
+                let [o0, o1, o2, o3] = &self.offs;
+                for n in [&self.lits, &self.toks, o0, o1, o2, o3] {
+                    put_varint_u32(&mut blk, n.len() as u32);
+                }
+                put_varint_u32(&mut blk, self.last_ll);
+                for n in [&self.ell, &self.eml, &self.eb] {
+                    put_varint_u32(&mut blk, n.len() as u32);
+                }
+                let mut tmp = Vec::new();
+                rans4_encode::<11>(&self.lits, 256, &mut blk, &mut tmp);
+                rans4_encode::<12>(&self.toks, 244, &mut blk, &mut tmp);
+                for slots in &self.offs {
+                    rans4_encode::<10>(slots, 64, &mut blk, &mut tmp);
+                }
+                rans4_encode::<10>(&self.ell, 48, &mut blk, &mut tmp);
+                rans4_encode::<10>(&self.eml, 48, &mut blk, &mut tmp);
+                blk.extend_from_slice(&self.eb);
+                self.framed(&blk, len)
+            }
+
+            /// The chunk of the stored bytes and the block `blk`, whose header claims `len`.
+            fn framed(&self, blk: &[u8], len: usize) -> Vec<u8> {
+                let mut chunk = vec![0u8];
+                if self.start > 0 {
+                    put_u32(&mut chunk, self.start as u32);
+                    chunk.push(0);
+                    chunk.extend_from_slice(&self.out[..self.start]);
+                }
+                put_u32(&mut chunk, len as u32);
+                chunk.push(1);
+                put_u32(&mut chunk, blk.len() as u32);
+                chunk.extend_from_slice(blk);
+                chunk
+            }
+
+            fn chunk(&self) -> Vec<u8> {
+                self.chunk_claiming(self.out.len() - self.start)
+            }
+
+            /// The output byte `k` before position `at`, 0 from before the start.
+            fn before(&self, at: usize, k: usize) -> u8 {
+                at.checked_sub(k).map_or(0, |i| self.out[i])
+            }
+
+            /// The literals coded in the context mode of `l`: map, tables and payload.
+            fn put_literals(&self, l: Layout, blk: &mut Vec<u8>) {
+                let is_sub = matches!(l.lit_mode, 1 | 3 | 4);
+                let places = self.lits.iter().zip(&self.lit_at).zip(&self.lit_rep0);
+                let syms: Vec<u8> = places
+                    .map(|((&b, &at), &r0)| {
+                        b.wrapping_sub(if is_sub { self.before(at, r0 as usize) } else { 0 })
+                    })
+                    .collect();
+                let mut tmp = Vec::new();
+                if l.lit_mode == 1 {
+                    return rans4_encode::<11>(&syms, 256, blk, &mut tmp);
+                }
+                const TOP: [u8; 3] = [200, 7, 90];
+                let o2: [u8; 1024] = core::array::from_fn(|i| ((i * 7) >> 3) as u8 & 15);
+                let nctx = match (l.lit_mode, l.sub) {
+                    (2 | 3, 0) => {
+                        blk.push(3);
+                        blk.extend_from_slice(&TOP);
+                        4
+                    }
+                    (2, _) => {
+                        blk.push(0xC2);
+                        pack_kl_o2_map(&o2, 16, blk);
+                        16
+                    }
+                    (4, cfg) => pos_sub_params(cfg).0,
+                    (5, _) => 32,
+                    _ => {
+                        blk.push(5);
+                        8
+                    }
+                };
+                let ctx_of = |&at: &usize| {
+                    let (prev, prev2) = (self.before(at, 1), self.before(at, 2));
+                    match (l.lit_mode, l.sub) {
+                        (2 | 3, 0) => TOP.iter().position(|&b| b == prev).unwrap_or(3) as u8,
+                        (2, _) => {
+                            let class = usize::from(PREV2_CLS4[usize::from(prev2)]);
+                            o2[(class << 8) | usize::from(prev)]
+                        }
+                        (4, cfg) => {
+                            let (_, mask, sh, prev_sh) = pos_sub_params(cfg);
+                            ((at & mask) << sh) as u8 | (prev >> prev_sh)
+                        }
+                        (5, _) => ((at & 3) << 3) as u8 | (prev >> 5),
+                        _ => prev >> 5,
+                    }
+                };
+                let ctxs: Vec<u8> = self.lit_at.iter().map(ctx_of).collect();
+                let mut cs = rans::Rans2CtxScratch::new();
+                if l.high_prec {
+                    rans::rans2_ctx_encode::<12>(&syms, &ctxs, nctx, blk, &mut tmp, &mut cs);
+                } else {
+                    rans::rans2_ctx_encode::<10>(&syms, &ctxs, nctx, blk, &mut tmp, &mut cs);
+                }
+            }
+
+            /// The block coded as `l` says, in its chunk.
+            fn chunk_as(&self, l: Layout) -> Vec<u8> {
+                // With `align4`, the low bits of the offsets have their own stream.
+                let (mut a4, mut eb) = (Vec::new(), BitWriter::new());
+                for &(v, n, of_offset) in &self.fields {
+                    if l.align4 && of_offset && n >= 4 {
+                        a4.push((v & 15) as u8);
+                        eb.put(v >> 4, n - 4);
+                    } else {
+                        eb.put(v, n);
+                    }
+                }
+                eb.flush();
+
+                let mut blk = vec![
+                    l.lit_mode
+                        | (u8::from(l.align4) << 3)
+                        | (u8::from(l.tok_mode == 1) << 4)
+                        | (u8::from(l.tok_mode == 2) << 5)
+                        | if l.lit_mode == 4 { l.sub << 5 } else { 0 }
+                        | (u8::from(l.high_prec) << 7),
+                ];
+                let [o0, o1, o2, o3] = &self.offs;
+                for n in [&self.lits, &self.toks, o0, o1, o2, o3] {
+                    put_varint_u32(&mut blk, n.len() as u32);
+                }
+                if l.align4 {
+                    put_varint_u32(&mut blk, a4.len() as u32);
+                }
+                put_varint_u32(&mut blk, self.last_ll);
+                for n in [&self.ell, &self.eml, &eb.buf] {
+                    put_varint_u32(&mut blk, n.len() as u32);
+                }
+
+                self.put_literals(l, &mut blk);
+                let mut tmp = Vec::new();
+                if l.tok_mode == 0 {
+                    rans4_encode::<12>(&self.toks, 244, &mut blk, &mut tmp);
+                } else {
+                    let mut by_ctx = [const { Vec::new() }; 4];
+                    for (&t, &at) in self.toks.iter().zip(&self.tok_at) {
+                        let prev = usize::from(self.before(at, 1) >> 6);
+                        by_ctx[if l.tok_mode == 1 { at & 3 } else { prev }].push(t);
+                    }
+                    if l.tok_mode == 2 {
+                        blk.push(0);
+                    }
+                    for toks in &by_ctx[..3] {
+                        put_varint_u32(&mut blk, toks.len() as u32);
+                    }
+                    for toks in &by_ctx {
+                        rans4_encode::<12>(toks, 244, &mut blk, &mut tmp);
+                    }
+                }
+                for slots in &self.offs {
+                    rans4_encode::<10>(slots, 64, &mut blk, &mut tmp);
+                }
+                if l.align4 {
+                    rans4_encode::<10>(&a4, 16, &mut blk, &mut tmp);
+                }
+                rans4_encode::<10>(&self.ell, 48, &mut blk, &mut tmp);
+                rans4_encode::<10>(&self.eml, 48, &mut blk, &mut tmp);
+                blk.extend_from_slice(&eb.buf);
+                self.framed(&blk, self.out.len() - self.start)
+            }
+
+            fn decode_as(&self, l: Layout) -> Result<Vec<u8>> {
+                decode_chunk(&self.chunk_as(l), self.out.len(), DecompressScratch::new())
+            }
+
+            fn decode(&self) -> Result<Vec<u8>> {
+                decode_chunk(&self.chunk(), self.out.len(), DecompressScratch::new())
+            }
+
+            /// Checks the decoder against the model, and that the batch loop alone, given
+            /// streams with exactly the padding it may read, takes every whole batch. That
+            /// holds when the block ends with at least 64 bytes of literals.
+            fn check(&self, what: &str) {
+                assert!(self.decode().unwrap() == self.out, "{what}: output differs");
+                #[cfg(target_arch = "x86_64")]
+                {
+                    let padded = |s: &[u8], pad: usize| [s, &vec![0u8; pad]].concat();
+                    let lits = padded(&self.lits, 528);
+                    let offs = self.offs.each_ref().map(|s| padded(s, 32));
+                    let (ell, eml) = (padded(&self.ell, 32), padded(&self.eml, 32));
+                    let mut dst = padded(&self.out[..self.start], self.out.len() - self.start);
+                    let range = dst.as_mut_ptr_range();
+                    let mut st = seq_batch::State {
+                        seqs_rem: self.toks.len(),
+                        tp: self.toks.as_ptr(),
+                        lp: lits.as_ptr(),
+                        ell_p: ell.as_ptr(),
+                        eml_p: eml.as_ptr(),
+                        osp: offs.each_ref().map(|s| s.as_ptr()),
+                        br_p: self.eb.as_ptr(),
+                        bit_pos: 0,
+                        op: range.start.wrapping_add(self.start),
+                        rep: [1, 4, 8, 16],
+                    };
+                    let lim = seq_batch::Limits {
+                        dst: range.start,
+                        blk_end: range.end,
+                        lp_end: lits[self.lits.len()..].as_ptr(),
+                        ell_end: ell[self.ell.len()..].as_ptr(),
+                        eml_end: eml[self.eml.len()..].as_ptr(),
+                        osp_end: core::array::from_fn(|i| offs[i][self.offs[i].len()..].as_ptr()),
+                        br_end: self.eb.as_ptr_range().end,
+                    };
+                    // SAFETY: the streams come from the model, padded as the contract asks.
+                    unsafe { seq_batch::decode(&mut st, &lim) };
+                    assert_eq!(st.seqs_rem, self.toks.len() % seq_batch::BATCH, "{what}");
+                    let done = st.op as usize - range.start as usize;
+                    assert!(dst[..done] == self.out[..done], "{what}: batches differ");
+                    if st.seqs_rem == 0 {
+                        assert_eq!(done, self.out.len() - self.last_ll as usize, "{what}");
+                        assert_eq!(st.rep, self.rep, "{what}");
+                        let ends = [st.ell_p, st.eml_p, st.osp[0], st.osp[1], st.osp[2], st.osp[3]];
+                        let [o0, o1, o2, o3] = lim.osp_end;
+                        assert_eq!(ends, [lim.ell_end, lim.eml_end, o0, o1, o2, o3], "{what}");
+                        let left = lim.br_end as usize - st.br_p as usize;
+                        let left = 8 * left - st.bit_pos as usize;
+                        assert_eq!(left, 8 * self.eb.len() - self.eb_bits, "{what}");
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn near_offsets_and_short_lengths() {
+            // Every offset below 40 with every match length up to 80 and a few long ones.
+            let mut s = Streams::new(4096, 1);
+            for off in 1..=40 {
+                for ml in (2..=80).chain([254, 255, 256, 257, 300, 1000]) {
+                    s.push((off + ml) % 21, New(off, ml));
+                }
+            }
+            s.finish(64);
+            s.check("off 1..=40");
+            // Every literal length up to 80 and a few long ones, before near and far matches.
+            let mut s = Streams::new(4096, 2);
+            for ll in (0..=80).chain([254, 255, 256, 257, 300, 5000]) {
+                for off in [1, 2, 3, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 4096] {
+                    s.push(ll, New(off, 2 + (ll * 7 + off) % 70));
+                }
+            }
+            s.finish(64);
+            s.check("ll 0..=80");
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        #[test]
+        fn near_copies_stay_in_their_range() {
+            for off in 1..16usize {
+                for len in 1..=200usize {
+                    let mut buf = noise(16 + 240, 7, 0);
+                    let mut want = buf.clone();
+                    for i in 16..16 + len {
+                        want[i] = want[i - off];
+                    }
+                    // SAFETY: 16 bytes before and 240 bytes after the destination.
+                    unsafe { copy_match_near(buf.as_mut_ptr().add(16), off, len) };
+                    assert_eq!(buf[..16 + len], want[..16 + len], "off {off} len {len}");
+                    let end = 16 + len.next_multiple_of(8).max(16);
+                    assert_eq!(buf[end..], want[end..], "off {off} len {len}: writes past");
+                }
+            }
+        }
+
+        #[test]
+        fn random_sequences() {
+            let rounds = if cfg!(miri) { 6 } else { 400 };
+            for seed in 0..rounds {
+                // Offsets back to the start of the chunk, often in the output of the batch.
+                let start = [0, 1, 20, 500, 3000][seed as usize % 5];
+                let mut s = Streams::new(start, seed);
+                let n = 1 + s.below(if seed % 2 == 0 { 700 } else { 130 });
+                for _ in 0..n {
+                    s.push_random(usize::MAX);
+                }
+                let last = 64 + s.below(100);
+                s.finish(last);
+                s.check(&format!("seed {seed}, start {start}"));
+                // A block that may end with a match.
+                let mut s = Streams::new(start, !seed);
+                for _ in 0..n {
+                    s.push_random(3000);
+                }
+                let last = s.skewed(7);
+                s.finish(last);
+                assert!(s.decode().unwrap() == s.out, "seed {seed}, start {start}: end");
+            }
+        }
+
+        #[test]
+        fn any_number_of_extra_bits() {
+            // Extra bits of (literal length, match length, offset): up to 61 in one sequence.
+            let mut widths = Vec::new();
+            for total in 0..=45u32 {
+                for (max_ml, max_off) in [(12, 21), (7, 9), (12, 15)] {
+                    let off = total.min(max_off);
+                    let ml = (total - off).min(max_ml);
+                    if total - off - ml <= 12 {
+                        widths.push((total - off - ml, ml, off));
+                    }
+                }
+            }
+            widths.extend([(18, 18, 20), (20, 20, 21), (20, 0, 9), (0, 20, 1)]);
+            if cfg!(miri) {
+                widths.retain(|&(ll, ml, off)| ll < 4 && ml < 7 && off < 10);
+            }
+            let mut s = Streams::new(if cfg!(miri) { 1 << 12 } else { 1 << 23 }, 3);
+            for (ll_bits, ml_bits, off_bits) in widths {
+                let slot = |bits: u32, first: u32| match bits {
+                    0 => 0,
+                    _ => (first + 2 * bits) as usize,
+                };
+                let ll = 3 + LEN_TABLES.base[slot(ll_bits, 6)];
+                let ml = 13 + LEN_TABLES.base[slot(ml_bits, 7)];
+                let off = OFF_TABLES[slot(off_bits, 2)].base;
+                // All extra bits set, then none, at changing bit positions.
+                let ones = |bits: u32| (1u32 << bits) - 1;
+                s.push(ll + ones(ll_bits), New(off + ones(off_bits), ml + ones(ml_bits)));
+                for _ in 0..s.below(9) {
+                    s.push_random(4000);
+                }
+                s.push(ll, New(off, ml));
+                let near = 1 + s.below(7);
+                s.push(near % 3, New(near, 2));
+            }
+            s.finish(64);
+            s.check("extra bits");
+        }
+
+        /// The loop for context literals, in every layout, against the byte-by-byte model.
+        #[test]
+        fn every_layout_matches_the_model() {
+            for seed in 0..if cfg!(miri) { 1 } else { 40 } {
+                let start = [0, 1, 20, 500, 3000][seed as usize % 5];
+                let mut s = Streams::new(start, 100 + seed);
+                for _ in 0..=s.below(600) {
+                    // Near offsets, far ones, records, and short repeats.
+                    match s.below(4) {
+                        0 => s.push_random(usize::MAX),
+                        1 => s.push_random(40),
+                        2 if s.out.len() >= 16 => {
+                            let (ll, off) = (s.below(3), 4 * (1 + s.below(4)));
+                            let ml = 2 + s.below(40);
+                            s.push(ll, New(off, ml));
+                        }
+                        _ => {
+                            let ll = 1 + s.below(4);
+                            let short = s.rep[0] as usize <= s.out.len();
+                            s.push(ll, if short { Short } else { New(1, 2) });
+                        }
+                    }
+                }
+                let last = if seed % 2 == 0 { 64 + s.below(100) } else { s.skewed(5) };
+                s.finish(last);
+                for l in layouts() {
+                    assert!(s.decode_as(l).unwrap() == s.out, "seed {seed}, start {start}: {l:?}");
+                }
+            }
+        }
+
+        /// Every offset up to 40 with every match length up to 80, then repeats of it.
+        #[test]
+        fn every_layout_copies_near_and_far() {
+            let mut s = Streams::new(4096, 21);
+            for off in 1..=if cfg!(miri) { 3 } else { 40 } {
+                for ml in (2..=80).chain([254, 255, 256, 257, 300]) {
+                    s.push((off + ml) % 5, New(off, ml));
+                    s.push(ml % 3, Rep(0, 2 + ml % 40));
+                    s.push(off % 3, Short);
+                    s.push(0, Rep((ml % 4) as usize, 2 + ml % 17));
+                }
+            }
+            s.finish(64);
+            for l in layouts() {
+                assert!(s.decode_as(l).unwrap() == s.out, "{l:?}");
+            }
+        }
+
+        /// All tokens select the same position context, including at a batch boundary.
+        /// The other three streams have just their padding. A short repeat must use the
+        /// offset from the previous token, including when its literals use that offset too.
+        #[test]
+        fn position_tokens_with_empty_neighbours() {
+            let mut s = Streams::new(8192, 35);
+            for i in 0..512 {
+                let ll = i % 4;
+                s.push(ll, New(4096 + i, 8 - ll));
+                s.push(3, Short);
+            }
+            s.finish(0);
+            for layout in layouts().into_iter().filter(|l| l.tok_mode == 1) {
+                let mut chunk = s.chunk_as(layout);
+                let decode = |bytes: &[u8]| decode_chunk(bytes, s.out.len(), DecompressScratch::new());
+                assert!(decode(&chunk).unwrap() == s.out, "{layout:?}");
+                // Cut one byte of extra bits and adjust the framing so the block is examined.
+                chunk.pop();
+                let size_at = 1 + 5 + s.start + 5;
+                let size = (chunk.len() - size_at - 4) as u32;
+                chunk[size_at..size_at + 4].copy_from_slice(&size.to_le_bytes());
+                assert!(decode(&chunk).is_err(), "{layout:?}");
+            }
+        }
+
+        #[test]
+        fn every_layout_rejects_bad_streams() {
+            for l in layouts() {
+                for at in [0usize, 1, 31, 32, 33, 200, 255, 256, 399] {
+                    for zero in [false, true] {
+                        let mut s = Streams::new(300, 11);
+                        for i in 0..400 {
+                            if i == at {
+                                // One past the start of the chunk, or 0, coded as `1 << 32`.
+                                let past = s.out.len() as u32 + 1;
+                                s.push(0, New(if zero { 0 } else { past }, 5));
+                            }
+                            s.push_random(300);
+                        }
+                        s.finish(100);
+                        let e = s.decode_as(l).err().map(|e| e.to_string());
+                        assert!(
+                            e.as_ref().is_some_and(|e| e.contains("match out of bounds")),
+                            "{l:?}, zero {zero} at {at}: {e:?}"
+                        );
+                    }
+                }
+                // Repeats, short or not, from before the start of the chunk.
+                for (ll, m) in [(0, Short), (3, Rep(1, 4)), (3, Rep(2, 4)), (3, Rep(3, 4))] {
+                    let mut s = Streams::new(0, 13);
+                    s.push(ll, m);
+                    for _ in 0..200 {
+                        s.push_random(3);
+                    }
+                    s.finish(100);
+                    assert!(s.decode_as(l).is_err(), "{l:?}: {m:?} from before the start");
+                }
+                // Streams that end one symbol, or half, too early.
+                for part in 0..6 {
+                    for half in [false, true] {
+                        let mut s = Streams::new(300, 17);
+                        for _ in 0..400 {
+                            s.push_random(300);
+                        }
+                        s.finish(100);
+                        let v = match part {
+                            0 => &mut s.ell,
+                            1 => &mut s.eml,
+                            i => &mut s.offs[i - 2],
+                        };
+                        v.truncate(if half { v.len() / 2 } else { v.len() - 1 });
+                        assert!(s.decode_as(l).is_err(), "{l:?}: short stream {part}, half {half}");
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn every_prefix() {
+            let mut s = Streams::new(100, 5);
+            for _ in 0..if cfg!(miri) { 70 } else { 330 } {
+                s.push_random(100);
+            }
+            s.finish(70);
+            let chunk = s.chunk();
+            let mut sc = DecompressScratch::new();
+            for stop in (1..=s.out.len()).step_by(if cfg!(miri) { 997 } else { 1 }) {
+                let mut dst = vec![MaybeUninit::new(0u8); s.out.len()];
+                let full = dst.len();
+                // The buffer ends with the block that holds the last byte asked for.
+                let dst = if stop <= s.start { &mut dst[..s.start] } else { &mut dst[..] };
+                decompress_chunk_upto(&chunk, dst, &mut sc, stop, full, None).unwrap();
+                // SAFETY: initialized above.
+                let got = dst[..stop].iter().map(|b| unsafe { b.assume_init() });
+                assert!(got.eq(s.out[..stop].iter().copied()), "prefix {stop}");
+            }
+        }
+
+        #[test]
+        fn bad_streams_are_rejected() {
+            let build = |bad_at: usize, bad: &dyn Fn(&mut Streams)| {
+                let mut s = Streams::new(300, 11);
+                for i in 0..400 {
+                    if i == bad_at {
+                        bad(&mut s);
+                    }
+                    s.push_random(300);
+                }
+                s.finish(100);
+                s
+            };
+            let ok = build(usize::MAX, &|_| ());
+            ok.check("valid");
+            let places = [0usize, 1, 31, 32, 63, 64, 65, 127, 128, 200, 383, 384, 399];
+            for at in places {
+                // An offset one past the start of the chunk, and slot 63 with all bits set,
+                // whose 32-bit sum is 0.
+                let past = build(at, &|s| s.push(0, New(s.out.len() as u32 + 1, 5)));
+                let wraps = build(at, &|s| s.push(1, New(0, 9)));
+                for (kind, s) in [("past the start", past), ("zero", wraps)] {
+                    let e = s.decode().err().map(|e| e.to_string());
+                    assert!(
+                        e.as_ref().is_some_and(|e| e.contains("match out of bounds")),
+                        "offset {kind} at {at}: {e:?}"
+                    );
+                }
+            }
+            // A repeat from before the start of the chunk.
+            for t in 1..4 {
+                let mut s = Streams::new(0, 13);
+                s.push(3, Rep(t, 4));
+                for _ in 0..200 {
+                    s.push_random(3);
+                }
+                s.finish(100);
+                assert!(s.decode().is_err(), "repeat {t} from before the start");
+            }
+            // Streams that end one symbol, or half, too early.
+            for part in 0..7 {
+                for half in [false, true] {
+                    let mut s = build(usize::MAX, &|_| ());
+                    let v = match part {
+                        0 => &mut s.lits,
+                        1 => &mut s.ell,
+                        2 => &mut s.eml,
+                        i => &mut s.offs[i - 3],
+                    };
+                    v.truncate(if half { v.len() / 2 } else { v.len() - 1 });
+                    assert!(s.decode().is_err(), "short stream {part}, half {half}");
+                }
+            }
+            // A block that claims another length than it has.
+            let len = ok.out.len();
+            for claim in [len - 101, len - 1, len + 1, len + 5000] {
+                let chunk = ok.chunk_claiming(claim - ok.start);
+                let r = decode_chunk(&chunk, claim, DecompressScratch::new());
+                assert!(r.is_err(), "length {claim} instead of {len}");
+            }
+            // Missing extra bits read as zeros.
+            for cut in [1, 2, 7, 8, 60, 300, 592, 593, ok.eb.len()] {
+                let mut short = build(usize::MAX, &|_| ());
+                let mut zeroed = build(usize::MAX, &|_| ());
+                let keep = short.eb.len().saturating_sub(cut);
+                short.eb.truncate(keep);
+                zeroed.eb[keep..].fill(0);
+                assert!(short.decode().ok() == zeroed.decode().ok(), "{cut} bytes cut");
+            }
         }
     }
 
@@ -11681,6 +12772,23 @@ mod tests {
     }
 
     #[test]
+    fn a_worker_that_panics_ends_the_file_pipelines() {
+        // Two workers keep four chunks in flight: with six, the reader waits for room.
+        let data = words(6 * chunk_size_for_level(1), 11);
+        let archive = compress(&data, 1, 4);
+        assert_eq!(archive[3], 0, "neither stored nor transformed");
+        crate::pipeline_tests::Pipelines {
+            name: "cl",
+            compress: compress_file_streaming,
+            decompress: decompress_file_streaming,
+        }
+        .check(2, (&data, 6), (&archive, 6), |arc| {
+            // The first chunk claims more x86 filter segments than it can have.
+            arc[UL_HEADER + 8..UL_HEADER + 13].copy_from_slice(&[1, 255, 255, 255, 255]);
+        });
+    }
+
+    #[test]
     fn streaming_file_io_parity_and_edge_cases() {
         let dir = std::env::temp_dir().join(format!(
             "ultrazip_cl_stream_test_{}",
@@ -11755,8 +12863,10 @@ mod tests {
             );
         }
         xml.extend_from_slice(b"</root>");
-        let repr_arc = compress(&xml, 5, 1);
-        assert_ne!((repr_arc[3] >> 1) & 0x0F, 0, "expected repr_id != 0 on XML cl 5");
+        let repr_arc5 = compress(&xml, 5, 1);
+        assert_eq!((repr_arc5[3] >> 1) & 0x0F, 0, "expected repr_id == 0 on XML cl 5");
+        let repr_arc = compress(&xml, 6, 1);
+        assert_ne!((repr_arc[3] >> 1) & 0x0F, 0, "expected repr_id != 0 on XML cl 6");
         let p_repr_dec = dir.join("repr_dec.bin");
         let _ = std::fs::remove_file(&p_repr_dec);
         std::fs::write(&p_arc, &repr_arc).unwrap();
@@ -11856,7 +12966,7 @@ mod tests {
     #[test]
     fn adaptive_lit_prec_roundtrip_and_corrupt() {
         // 1. Broad flat-tail distribution (~128 KiB, 90% over 16 symbols + 10% across all 256 values)
-        // triggers heavy P=10/P=11 floor clamping; verify lossless roundtrip across L1/L4/L6 and
+        // triggers heavy P=10/P=11 floor clamping; verify lossless roundtrip across L1/L4/L5/L6 and
         // that high_prec flag (0x80) is actually emitted.
         let n = 128 * 1024;
         let mut pcm = Vec::with_capacity(n);
@@ -11915,19 +13025,21 @@ mod tests {
             (hp, hp_ctx_with_seqs)
         };
 
-        for level in [1, 4, 6] {
+        for level in [1, 4, 5, 6] {
             let arc = compress(&pcm, level, 1);
             let dec = decompress(&arc, 1).expect("decompress failed");
             assert_eq!(dec, pcm, "roundtrip mismatch at L{level}");
-            assert!(
+            // Levels 1 to 5 want more of a gain for it.
+            assert_eq!(
                 count_hp_flags(&arc).0 > 0,
-                "expected blk_flags & 0x80 on broad-alphabet PCM at L{level}"
+                level >= 6,
+                "blk_flags & 0x80 on broad-alphabet PCM at L{level}"
             );
         }
 
         // 1b. Mixed block (`n_seqs > 0`) with 256-byte matches scattered every 4096 bytes inside
         // 128 KiB of class-conditional skewed-peak + uniform-tail bytes so the splitter keeps
-        // them together and `lit_mode >= 2` picks `high_prec` (`0x80`) at L4/L6.
+        // them together and `lit_mode >= 2` picks `high_prec` (`0x80`) at L6/L7.
         let mut mixed = Vec::with_capacity(128 * 1024);
         let mut mseed = 0x9E37_79B9_7F4A_7C15u64;
         let mut prev_b = 0u8;
@@ -11954,7 +13066,7 @@ mod tests {
             mixed.push(b);
             prev_b = b;
         }
-        for level in [4, 6] {
+        for level in [6, 7] {
             let arc = compress(&mixed, level, 1);
             let dec = decompress(&arc, 1).expect("mixed n_seqs>0 decompress failed");
             assert_eq!(dec, mixed, "mixed n_seqs>0 roundtrip mismatch at L{level}");
@@ -12004,7 +13116,7 @@ mod tests {
                     let mut next_row = hist.lit01;
                     let mut next_pb = hist.lit01_pb;
                     encode_lit01_adaptive(
-                        blk, hp, &mut lit_enc, &mut scratch,
+                        blk, &byte_counts(blk), TableEffort::Full, hp, &mut lit_enc, &mut scratch,
                         hist.lit01_pb, &hist.lit01, &mut next_pb, &mut next_row,
                     );
                     hist.lit01_pb = next_pb;
@@ -12071,7 +13183,8 @@ mod tests {
                     let mut next_pb = hist.lit_ctx_pb;
                     let mut next_rows = hist.lit_ctx;
                     rans4q_class_encode::<12>(
-                        blk, u32::from(cfg), &tree, &mut lit_enc, &mut scratch, &mut ctx_scratch,
+                        blk, u32::from(cfg), &tree, TableEffort::Full, &mut lit_enc, &mut scratch,
+                        &mut ctx_scratch,
                         Some((&hist.lit_ctx_pb, &hist.lit_ctx)),
                         Some((&mut next_pb, &mut next_rows)),
                     );
@@ -12134,7 +13247,7 @@ mod tests {
             (*state >> 24) as u8
         };
 
-        // 1. Stationary 512 KiB noise must not split at L6 (256K) or L8/L9 (512K).
+        // 1. Stationary 512 KiB noise must not split at either block size.
         let mut s = 0x1234_5678_9abc_def0u64;
         let noise: Vec<u8> = (0..512 * 1024).map(|_| next_rng(&mut s)).collect();
         assert_eq!(choose_adaptive_blk_len(&noise, 0, noise.len(), 256 * 1024, &mut hs), 256 * 1024);
@@ -12302,7 +13415,7 @@ mod tests {
         // Both speed-ups must have been at work, or the comparison proves nothing.
         let (mut wide, mut skipped) = (0, 0);
         for (n, src) in inputs.iter().enumerate() {
-            for level in [5, 7, 9] {
+            for level in [6, 7, 9] {
                 for states in [
                     None,
                     Some(DpStates { slots: 2, last_only: false }),
@@ -12336,7 +13449,7 @@ mod tests {
     /// `UZ_PROF_FILE=<path>[;<path>...] [UZ_PROF_LEVEL=9] [UZ_PROF_SEG_MB=4] [UZ_PROF_REPS=1]
     /// [UZ_PROF_FAST=3] [UZ_PROF_OPT=0:0:0] [UZ_PROF_WAIT_S=0] [UZ_PROF_OUT=<file to append
     /// to>] [UZ_PROF_MEM_MB=0]` (0: the level's own worker budget; a roomy one turns the dense
-    /// tree of levels 5..=7 on); levels,
+    /// tree of levels 6, 7 and 9 on); levels,
     /// `UZ_PROF_FAST` (the exact speed-ups switched on: 1 wide relaxation, 2 secondary
     /// repeat skip) and `UZ_PROF_OPT` (`passes:depth:nice` in place of the level's search
     /// effort, 0 keeps it) take comma lists. Equal `hash` values mean the same coded
@@ -12470,14 +13583,14 @@ mod tests {
         let mut buf = words(len, seed);
         for i in (0..len.saturating_sub(5)).step_by(13) {
             buf[i] = if (i & 1) == 0 { 0xE8 } else { 0xE9 };
-            let target = ((i as i32) * 3) & 0x000F_FFFF;
-            buf[i + 1..i + 5].copy_from_slice(&target.to_le_bytes());
+            let rel = (i * i % 512) as i32 * 64 - (i % BCJ_SEG_SIZE) as i32;
+            buf[i + 1..i + 5].copy_from_slice(&rel.to_le_bytes());
         }
         buf
     }
 
     /// Records whose leading byte predicts the token that follows (`tok_prev`).
-    fn token_records(len: usize, seed: u64) -> Vec<u8> {
+    pub(super) fn token_records(len: usize, seed: u64) -> Vec<u8> {
         let words: [&[u8]; 8] = [
             b"dictionary", b"encyclopedia", b"compression", b"entropy",
             b"transform", b"context", b"modeling", b"archive",
@@ -12506,7 +13619,7 @@ mod tests {
     }
 
     /// Little-endian u32 records with a small stride: aligned offsets (`align4`).
-    fn u32_records(len: usize, seed: u64) -> Vec<u8> {
+    pub(super) fn u32_records(len: usize, seed: u64) -> Vec<u8> {
         let mut s = seed | 1;
         let mut out = Vec::with_capacity(len + 4);
         let mut v = 0u32;
@@ -12523,7 +13636,7 @@ mod tests {
     }
 
     fn code_chunk(src: &[u8], level: i32, opt_blk: usize, bcj: bool) -> Vec<u8> {
-        let opts = ChunkOpts { level, allow_replay: false, bcj, text: false, opt_blk };
+        let opts = ChunkOpts { level, allow_replay: false, bcj, opt_blk };
         let mut out = Vec::new();
         compress_chunk(src, opts, &mut out, &mut WorkerEncState::for_level(level), &mut Vec::new());
         out
@@ -12560,7 +13673,7 @@ mod tests {
 
     /// Checks `decompress_chunk_prefix` against `src` at cuts on and around every block edge,
     /// 16 KiB into every block, and at pseudo-random places.
-    fn assert_prefixes(chunk: &[u8], src: &[u8], what: &str) {
+    pub(super) fn assert_prefixes(chunk: &[u8], src: &[u8], what: &str) {
         let mut cuts = vec![0usize, 1, src.len().saturating_sub(1), src.len()];
         let mut start = 0usize;
         for len in block_lens(chunk) {

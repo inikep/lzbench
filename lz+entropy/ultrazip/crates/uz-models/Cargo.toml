@@ -1,4 +1,3 @@
-# Trimmed for lzbench: Turbo (cl) only; optional libsais-rs and dev-dependency libbsc-rs removed.
 [package]
 name = "uz-models"
 version.workspace = true
@@ -8,17 +7,33 @@ license.workspace = true
 description = "Unified compression models (cl, cb, cc, cm) sharing MemoryPlan and SegmentCodec contracts for UltraZip v2"
 
 [features]
-default = ["cl"]
-all-codecs = ["cl"]
-cl = []
-cb = []
-cc = []
+default = ["all-codecs", "multi-thread", "uzdc", "legacy-encode", "test-kit"]
+all-codecs = ["cl", "cb", "cc", "cm"]
+cl = ["encode"]
+cb = ["dep:libsais-rs", "encode"]
+cc = ["encode"]
 cm = []
-cm-decode-1t = ["cm"]
+# UZ-DC byte models of the CM tiers. Of the programs, only `uz-sfx` can enable it. `uz` leaves it out on
+# purpose: it does not read archives made with these models.
 uzdc = []
 multi-thread = []
+# The encoders of `uz-transforms`. The old encoders of `cl`, `cb` and `cc` are in every build and call
+# them, so these three features ask for this one. `cm` does not: `uz-sfx` asks for it, and its
+# decode-only build has no encoder.
+encode = ["uz-transforms/encode"]
+# Encoders of the UL, UB, UC and UZ files made before UltraZip v2. The programs only decode them; the
+# tests need the encoders to make their input. Today only the `UZ` encoder (`cm`) needs this feature.
+legacy-encode = ["encode"]
+# Weight files made up for the tests of the `uzdc` models.
+test-kit = []
 debug-trace = ["uz-transforms/debug-trace"]
 
 [dependencies]
 uz-kernels = { path = "../uz-kernels" }
-uz-transforms = { path = "../uz-transforms" }
+uz-transforms = { path = "../uz-transforms", default-features = false }
+libsais-rs = { path = "../../libs/libsais-rs", optional = true }
+
+[dev-dependencies]
+libbsc-rs = { path = "../../../libs/libbsc-rs" }
+# The tests make files of the old formats, whatever codecs they are run with.
+uz-models = { path = ".", default-features = false, features = ["legacy-encode"] }

@@ -8,12 +8,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 use uz_kernels::crc32::{crc32, crc32_update};
-use uz_kernels::{Error, MemoryPlan, Result, SpareThreads, StreamDescriptor, StreamKind, Tier};
+use uz_kernels::{CorePreference, Error, MemoryPlan, Result, SpareThreads, StreamDescriptor, StreamKind, Tier};
 use uz_transforms::SharedPwDict;
 
 use crate::catalog::{
-    CatalogEntry, DirCatalog, Sha256, is_windows_safe_entry_path, normalize_lookup_path,
-    probe_catalog, sha256,
+    CatalogEntries, CatalogEntryRef, DEFAULT_CATALOG_DECODE_BYTES, DirCatalog, Sha256,
+    is_windows_safe_entry_path, normalize_lookup_path, probe_catalog, sanitize_display_path,
+    sha256,
 };
 use crate::format::{
     ARCHIVE_FLAG_HAS_INDEX, ARCHIVE_FLAG_SHARED_DICT, ARCHIVE_HEADER_LEN, ArchiveHeader,
@@ -23,12 +24,20 @@ use crate::format::{
     SEG_FLAG_BYPASS_STORE, SEG_FLAG_SHARED_WRT_DICT, SHARED_DICT_FLAG_RAW, SHARED_DICT_HEADER_LEN,
     SegmentHeader, SegmentSummary, SharedDictHeader, decode_footer_index_body,
     parse_index_eof_pointer, read_archive_header, read_end_trailer, read_exact_checked,
-    read_segment_header, read_shared_dict_header, try_alloc_vec,
+    read_segment_header, read_shared_dict_header, try_alloc_vec, try_reuse_vec,
 };
-use crate::scheduler::{cb_decode_schedule, clamp_workers, high_decode_schedule, worker_budget_for_tier};
+use crate::pipeline::EndOnPanic;
+use crate::scheduler::{
+    BufPool, DecodeScratch, cb_decode_schedule, clamp_workers, decode_one_segment_reusing,
+    decode_pool_caps, has_many_events, high_decode_schedule, worker_budget_for_tier,
+};
 
 /// Default byte capacity of [`ArchiveReader`]'s decoded-segment LRU cache (16 MiB).
 pub const DEFAULT_READER_CACHE_BYTES: usize = 16 << 20;
+
+/// Most segments that the cache holds. Its capacity counts their bytes alone, and tiny segments take
+/// more memory to manage than they contain.
+const MAX_CACHED_SEGMENTS: usize = 1 << 14;
 
 /// Tail prefetch size used during [`ArchiveReader::open`] so small/medium `UZ2I` indices and
 /// `EndTrailer` are parsed in a single positioned read.
@@ -369,10 +378,16 @@ pub struct SegmentSpan {
     pub slice_len: usize,
 }
 
+/// The decoded segments used last. Two maps, so that neither a lookup nor an eviction walks them all.
 struct SegmentLruCache {
     capacity_bytes: usize,
     used_bytes: usize,
-    entries: VecDeque<(usize, Arc<[u8]>)>,
+    /// Each segment by its index, with the time of its last use.
+    entries: BTreeMap<usize, (u64, Arc<[u8]>)>,
+    /// The same segments by the time of their last use, so the next one to evict comes first.
+    by_use: BTreeMap<u64, usize>,
+    /// Counts the uses.
+    clock: u64,
 }
 
 impl SegmentLruCache {
@@ -380,16 +395,19 @@ impl SegmentLruCache {
         Self {
             capacity_bytes,
             used_bytes: 0,
-            entries: VecDeque::new(),
+            entries: BTreeMap::new(),
+            by_use: BTreeMap::new(),
+            clock: 0,
         }
     }
 
     fn get(&mut self, seg_idx: usize) -> Option<Arc<[u8]>> {
-        let pos = self.entries.iter().position(|(idx, _)| *idx == seg_idx)?;
-        let (idx, buf) = self.entries.remove(pos)?;
-        let out = Arc::clone(&buf);
-        self.entries.push_back((idx, buf));
-        Some(out)
+        let (used_at, buf) = self.entries.get_mut(&seg_idx)?;
+        self.by_use.remove(used_at);
+        self.clock += 1;
+        *used_at = self.clock;
+        self.by_use.insert(self.clock, seg_idx);
+        Some(Arc::clone(buf))
     }
 
     fn insert(&mut self, seg_idx: usize, buf: Arc<[u8]>) {
@@ -397,24 +415,34 @@ impl SegmentLruCache {
         if len == 0 || len > self.capacity_bytes {
             return;
         }
-        if let Some(pos) = self.entries.iter().position(|(idx, _)| *idx == seg_idx) {
-            if let Some((_, old)) = self.entries.remove(pos) {
-                self.used_bytes = self.used_bytes.saturating_sub(old.len());
+        self.clock += 1;
+        if let Some((used_at, old)) = self.entries.insert(seg_idx, (self.clock, buf)) {
+            self.by_use.remove(&used_at);
+            self.used_bytes -= old.len();
+        }
+        self.by_use.insert(self.clock, seg_idx);
+        self.used_bytes += len;
+        self.evict();
+    }
+
+    fn set_capacity(&mut self, capacity_bytes: usize) {
+        self.capacity_bytes = capacity_bytes;
+        self.evict();
+    }
+
+    /// Lets the segments that waited longest go until the others fit.
+    fn evict(&mut self) {
+        while self.used_bytes > self.capacity_bytes || self.entries.len() > MAX_CACHED_SEGMENTS {
+            let Some((_, seg_idx)) = self.by_use.pop_first() else { break };
+            if let Some((_, evicted)) = self.entries.remove(&seg_idx) {
+                self.used_bytes -= evicted.len();
             }
         }
-        while self.used_bytes.saturating_add(len) > self.capacity_bytes {
-            let Some((_, evicted)) = self.entries.pop_front() else {
-                self.used_bytes = 0;
-                break;
-            };
-            self.used_bytes = self.used_bytes.saturating_sub(evicted.len());
-        }
-        self.used_bytes += len;
-        self.entries.push_back((seg_idx, buf));
     }
 
     fn clear(&mut self) {
         self.entries.clear();
+        self.by_use.clear();
         self.used_bytes = 0;
     }
 }
@@ -438,8 +466,13 @@ impl ArchiveReader<File> {
     /// Opens a `UZv2` archive file from disk using lock-free positioned OS reads (`seek_read` on
     /// Windows, `pread` on Unix).
     pub fn open_file(path: &Path) -> Result<Self> {
+        Self::open_file_with_catalog_budget(path, DEFAULT_CATALOG_DECODE_BYTES)
+    }
+
+    /// Opens a `UZv2` archive file from disk with an explicit `UZ2D` catalog decode memory budget.
+    pub fn open_file_with_catalog_budget(path: &Path, catalog_decode_bytes: usize) -> Result<Self> {
         let file = File::open(path)?;
-        Self::open(file)
+        Self::open_with_catalog_budget(file, catalog_decode_bytes)
     }
 }
 
@@ -459,18 +492,47 @@ impl<S: Read + Seek> ArchiveReader<SeekReadAdapter<S>> {
 }
 
 impl<R: PositionedRead> ArchiveReader<R> {
-    /// Opens a `UZv2` archive with the default 16 MiB decoded-segment LRU cache.
+    /// Opens a `UZv2` archive with the default 16 MiB decoded-segment LRU cache and
+    /// [`DEFAULT_CATALOG_DECODE_BYTES`] (`128 MiB`) catalog decode budget.
     ///
     /// Reads only the archive header, shared-dictionary framing (without decoding dictionary
     /// bytes), and the `UZ2I` footer index + `EndTrailer` (or scans segment headers without
     /// reading payloads when unindexed). Zero segment payloads are decompressed during `open`.
     pub fn open(reader: R) -> Result<Self> {
-        Self::open_with_cache(reader, DEFAULT_READER_CACHE_BYTES)
+        Self::open_with_cache_and_catalog_budget(
+            reader,
+            DEFAULT_READER_CACHE_BYTES,
+            DEFAULT_CATALOG_DECODE_BYTES,
+        )
+    }
+
+    /// Opens a `UZv2` archive with the default 16 MiB decoded-segment LRU cache and an explicit
+    /// `UZ2D` catalog decode memory budget.
+    pub fn open_with_catalog_budget(reader: R, catalog_decode_bytes: usize) -> Result<Self> {
+        Self::open_with_cache_and_catalog_budget(
+            reader,
+            DEFAULT_READER_CACHE_BYTES,
+            catalog_decode_bytes,
+        )
     }
 
     /// Opens a `UZv2` archive with an explicit decoded-segment LRU cache capacity in bytes
-    /// (`0` disables caching).
+    /// (`0` disables caching) and the default [`DEFAULT_CATALOG_DECODE_BYTES`] catalog budget.
     pub fn open_with_cache(reader: R, cache_capacity_bytes: usize) -> Result<Self> {
+        Self::open_with_cache_and_catalog_budget(
+            reader,
+            cache_capacity_bytes,
+            DEFAULT_CATALOG_DECODE_BYTES,
+        )
+    }
+
+    /// Opens a `UZv2` archive with explicit decoded-segment LRU cache capacity and `UZ2D` catalog
+    /// decode memory budget.
+    pub fn open_with_cache_and_catalog_budget(
+        reader: R,
+        cache_capacity_bytes: usize,
+        catalog_decode_bytes: usize,
+    ) -> Result<Self> {
         let file_len = reader.byte_len()?;
         let min_archive_len = (ARCHIVE_HEADER_LEN + 1 + END_TRAILER_LEN) as u64;
         if file_len < min_archive_len {
@@ -499,7 +561,11 @@ impl<R: PositionedRead> ArchiveReader<R> {
             cache_capacity_bytes,
         )?;
         if let Some((_, body)) = probed {
-            me.catalog = Some(Arc::new(DirCatalog::decode(&body, &me.info.segments)?));
+            me.catalog = Some(Arc::new(DirCatalog::decode_with_budget(
+                &body,
+                &me.info.segments,
+                catalog_decode_bytes,
+            )?));
         }
         me.physical_len = file_len;
         Ok(me)
@@ -512,7 +578,13 @@ impl<R: PositionedRead> ArchiveReader<R> {
     /// Returns [`Error::InvalidInput`] for a plain single-stream archive, or any [`Self::open`]
     /// error.
     pub fn open_catalog(reader: R) -> Result<Self> {
-        let me = Self::open(reader)?;
+        Self::open_catalog_with_budget(reader, DEFAULT_CATALOG_DECODE_BYTES)
+    }
+
+    /// Opens a `UZ2D` directory archive with an explicit catalog decode memory budget, failing if
+    /// it carries no catalog.
+    pub fn open_catalog_with_budget(reader: R, catalog_decode_bytes: usize) -> Result<Self> {
+        let me = Self::open_with_catalog_budget(reader, catalog_decode_bytes)?;
         if me.catalog.is_none() {
             return Err(Error::InvalidInput(
                 "archive has no UZ2D directory catalog (single-stream UZv2)".into(),
@@ -527,8 +599,10 @@ impl<R: PositionedRead> ArchiveReader<R> {
     }
 
     /// Catalog entries sorted by path (empty for a single-stream archive).
-    pub fn entries(&self) -> &[CatalogEntry] {
-        self.catalog.as_deref().map_or(&[], DirCatalog::entries)
+    pub fn entries(&self) -> CatalogEntries<'_> {
+        self.catalog
+            .as_deref()
+            .map_or(CatalogEntries::empty(), DirCatalog::entries)
     }
 
     /// Index of the entry at `path` (`/` or `\` separators accepted).
@@ -559,7 +633,7 @@ impl<R: PositionedRead> ArchiveReader<R> {
             ))
         })?;
         if entry.is_dir {
-            return Err(Error::InvalidInput(format!("'{}' is a directory", entry.path)));
+            return Err(Error::InvalidInput(format!("'{}' is a directory", sanitize_display_path(entry.path))));
         }
         opts.validate(entry.size)?;
         let spans: Vec<SegmentSpan> = entry
@@ -581,10 +655,7 @@ impl<R: PositionedRead> ArchiveReader<R> {
             self.extract_spans(&spans, entry.size, &mut hashing, opts)?
         };
         if hashing.hasher.finalize() != entry.sha256 {
-            return Err(Error::CorruptStream(format!(
-                "SHA-256 mismatch for entry '{}'",
-                entry.path
-            )));
+            return Err(sha256_mismatch(entry));
         }
         Ok(stats)
     }
@@ -612,8 +683,10 @@ impl<R: PositionedRead> ArchiveReader<R> {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::CorruptStream`] on any mismatch.
+    /// Returns [`Error::CorruptStream`] on any mismatch, and [`Error::InvalidInput`] before decoding
+    /// anything if the archive restores more than [`ExtractOptions::max_output_bytes`].
     pub fn verify_entries(&self, opts: &ExtractOptions) -> Result<ExtractStats> {
+        opts.validate(self.info.total_orig_bytes)?;
         let mut sink = NullEntrySink;
         self.stream_entries(opts, &mut sink)
     }
@@ -622,11 +695,19 @@ impl<R: PositionedRead> ArchiveReader<R> {
     /// segment once. Files are created with `create_new`, so nothing outside `dest` and nothing
     /// pre-existing is ever written; a file whose SHA-256 does not match is removed.
     ///
+    /// On Unix a file gets the permission bits of its entry that the umask allows, never setuid,
+    /// setgid or the sticky bit.
+    ///
+    /// Nobody else may write in `dest` meanwhile. The folders and files in it are created and opened by
+    /// their paths, so whoever puts a link in place of a folder decides where the next files go.
+    ///
     /// # Errors
     ///
-    /// Returns [`Error::InvalidInput`] without a catalog, for a non-empty `dest`, or for an entry
-    /// name Windows cannot represent (on Windows); I/O and integrity errors otherwise.
+    /// Returns [`Error::InvalidInput`] without a catalog, for a non-empty `dest`, for an entry name
+    /// Windows cannot represent (on Windows), or, before it creates anything, if the archive restores
+    /// more than [`ExtractOptions::max_output_bytes`]; I/O and integrity errors otherwise.
     pub fn unpack_to_dir(&self, dest: &Path, opts: &ExtractOptions) -> Result<UnpackReport> {
+        opts.validate(self.info.total_orig_bytes)?;
         let catalog = self
             .catalog()
             .ok_or_else(|| Error::InvalidInput("archive has no UZ2D directory catalog".into()))?;
@@ -638,16 +719,16 @@ impl<R: PositionedRead> ArchiveReader<R> {
             )));
         }
         for entry in catalog.entries() {
-            if cfg!(windows) && !is_windows_safe_entry_path(&entry.path) {
+            if cfg!(windows) && !is_windows_safe_entry_path(entry.path) {
                 return Err(Error::InvalidInput(format!(
                     "entry '{}' cannot be created on Windows",
-                    entry.path
+                    sanitize_display_path(entry.path)
                 )));
             }
         }
         let mut report = UnpackReport::default();
         for entry in catalog.entries() {
-            let target = entry_target(dest, &entry.path);
+            let target = entry_target(dest, entry.path);
             if entry.is_dir {
                 std::fs::create_dir_all(&target)?;
                 report.dirs += 1;
@@ -655,14 +736,11 @@ impl<R: PositionedRead> ArchiveReader<R> {
                 if let Some(parent) = target.parent() {
                     std::fs::create_dir_all(parent)?;
                 }
-                let file = File::create_new(&target)?;
+                let file = create_entry_file(&target, entry)?;
                 if entry.sha256 != sha256(&[]) {
                     drop(file);
                     let _ = std::fs::remove_file(&target);
-                    return Err(Error::CorruptStream(format!(
-                        "SHA-256 mismatch for entry '{}'",
-                        entry.path
-                    )));
+                    return Err(sha256_mismatch(entry));
                 }
                 apply_entry_metadata(&file, entry);
                 report.files += 1;
@@ -687,10 +765,10 @@ impl<R: PositionedRead> ArchiveReader<R> {
     /// Streams the whole logical stream through `sink`, routing each file's bytes and checking
     /// CRCs and SHA-256 digests.
     fn stream_entries<S: EntrySink>(&self, opts: &ExtractOptions, sink: &mut S) -> Result<ExtractStats> {
-        let empty: [usize; 0] = [];
-        let (entries, order): (&[CatalogEntry], &[usize]) = match self.catalog() {
+        let empty: [u32; 0] = [];
+        let (entries, order): (CatalogEntries<'_>, &[u32]) = match self.catalog() {
             Some(c) => (c.entries(), c.stream_order()),
-            None => (&[], &empty),
+            None => (CatalogEntries::empty(), &empty),
         };
         let mut router = EntryRouter {
             entries,
@@ -710,22 +788,13 @@ impl<R: PositionedRead> ArchiveReader<R> {
             ..opts.clone()
         };
         let mut stats = ExtractStats::default();
-        // Batches of up to 64 MiB, or of four segments per thread when that is more, so long
-        // segments (High windows reach 32 MiB) still fill the workers. The decode pipeline bounds
-        // its own memory (workers + 1 segments in flight), whatever the batch length.
-        let min_batch = clamp_workers(opts.threads).saturating_mul(4).max(1);
-        let segs = &self.info.segments;
-        let mut i = 0usize;
-        while i < segs.len() {
-            let mut j = i;
-            let mut bytes = 0u64;
-            while j < segs.len()
-                && (j - i < min_batch || bytes + u64::from(segs[j].orig_len) <= 64 << 20)
-            {
-                bytes += u64::from(segs[j].orig_len);
-                j += 1;
-            }
-            let indices: Vec<usize> = (i..j).collect();
+        // One call for each run of segments of one tier, hence a single one for what this program
+        // writes. A call sizes its workers from its first segment, and the decode pipeline bounds
+        // its own memory (workers + 1 segments in flight), whatever the length of the call.
+        let mut start = 0usize;
+        for run in self.info.segments.chunk_by(|a, b| a.tier == b.tier) {
+            let indices: Vec<usize> = (start..start + run.len()).collect();
+            start += run.len();
             let res = self.extract_segments(&indices, &mut router, &opts);
             if let Some(err) = router.err.take() {
                 return Err(err);
@@ -734,7 +803,6 @@ impl<R: PositionedRead> ArchiveReader<R> {
             stats.bytes_decoded += s.bytes_decoded;
             stats.segments_decoded += s.segments_decoded;
             stats.cache_hits += s.cache_hits;
-            i = j;
         }
         if router.crc != self.info.global_crc32 {
             return Err(Error::CorruptStream("archive global CRC-32 mismatch".into()));
@@ -1125,6 +1193,20 @@ impl<R: PositionedRead> ArchiveReader<R> {
         lock_unpoison(&self.cache).used_bytes
     }
 
+    /// Changes how many bytes of decoded segments the cache may hold, [`MAX_SEGMENT_BYTES`] at most,
+    /// and evicts what no longer fits. It starts at [`DEFAULT_READER_CACHE_BYTES`], or at what
+    /// [`Self::open_with_cache`] was given.
+    ///
+    /// The cache never holds a segment larger than itself. Whoever reads small parts of an archive one
+    /// after the other should make it as large as the largest `orig_len` of [`Self::segments`]: each
+    /// part would decode its segment again otherwise.
+    ///
+    /// These bytes come on top of [`ExtractOptions::max_mem_bytes`], except when a read decodes several
+    /// segments of a High or Balanced archive: it counts them, and may run fewer threads.
+    pub fn set_cache_capacity(&self, max_bytes: usize) {
+        lock_unpoison(&self.cache).set_capacity(max_bytes.min(MAX_SEGMENT_BYTES));
+    }
+
     /// Maps a logical uncompressed byte range `[orig_offset, orig_offset + len)` onto the exact
     /// sequence of intersecting physical segments in $O(\log S)$ time without performing any I/O.
     ///
@@ -1219,6 +1301,7 @@ impl<R: PositionedRead> ArchiveReader<R> {
             pool_mem
         };
         let spare = SpareThreads::new(clamp_workers(opts.threads));
+        let _cores = CorePreference::for_threads(opts.threads).worker();
         let decoded = decode_one_segment(seg_hdr, payload, budget, &spare, dict.as_deref())?;
         let arc_buf: Arc<[u8]> = Arc::from(decoded);
         if opts.populate_cache {
@@ -1325,11 +1408,11 @@ impl<R: PositionedRead> ArchiveReader<R> {
         Ok(n)
     }
 
-    fn extract_spans<W: Write>(
+    fn extract_spans(
         &self,
         spans: &[SegmentSpan],
         expected_bytes: u64,
-        out: &mut W,
+        out: &mut dyn Write,
         opts: &ExtractOptions,
     ) -> Result<ExtractStats> {
         if spans.len() == 1 {
@@ -1373,9 +1456,8 @@ impl<R: PositionedRead> ArchiveReader<R> {
             }
         }
 
-        if uncached_indices.is_empty() {
-            for (sp, buf_opt) in spans.iter().zip(&pre_resolved) {
-                let buf = buf_opt.as_ref().expect("all spans resolved from cache");
+        let Some(&first_seg_idx) = uncached_indices.first() else {
+            for (sp, buf) in spans.iter().zip(pre_resolved.iter().flatten()) {
                 out.write_all(&buf[sp.slice_start..sp.slice_start + sp.slice_len])?;
             }
             out.flush()?;
@@ -1385,18 +1467,14 @@ impl<R: PositionedRead> ArchiveReader<R> {
                 segments_decoded: 0,
                 cache_hits: cached_hits,
             });
-        }
-
-        let first_uncached_pos = pre_resolved
-            .iter()
-            .position(Option::is_none)
-            .expect("at least one uncached span");
-        let first_seg_idx = spans[first_uncached_pos].segment_index;
+        };
         let (first_hdr, first_payload) = self.read_validated_segment(first_seg_idx, pool_mem)?;
         let first_needed = decode_budget_for_segment(&first_hdr, &self.header, pool_mem)?;
 
         let requested_workers = clamp_workers(opts.threads);
         let spare = &SpareThreads::new(requested_workers);
+        let affinity = CorePreference::for_threads(opts.threads);
+        let _cores = affinity.worker();
         // A High archive sizes its workers from the profiles its header allows, as the streaming
         // decoder does; each segment then gets a slot only if it fits one, else decodes alone.
         // Beside the workers this reader holds the cache hits taken above (at most the cache
@@ -1455,37 +1533,74 @@ impl<R: PositionedRead> ArchiveReader<R> {
             cache_hits: cached_hits,
         };
 
+        let seg_default = self.header.default_seg_bytes as usize;
+        let recycle_cap = seg_default.saturating_add(seg_default / 64 + (128 << 10));
+        let is_turbo_dec = first_hdr.tier == Tier::Turbo;
+        let reuse_out = is_turbo_dec && !opts.populate_cache;
+        let (pool_cap, out_pool_cap) = if is_turbo_dec {
+            decode_pool_caps(active_workers, pool_mem, recycle_cap)
+        } else {
+            (0, 0)
+        };
+
         if active_workers <= 1 {
+            let mut dec_scratch = DecodeScratch::new();
+            let mut payload_pool = BufPool::new(pool_cap, recycle_cap);
+            let mut out_pool = BufPool::new(out_pool_cap, recycle_cap);
             let mut first_pending = Some((first_seg_idx, first_hdr, first_payload, first_needed));
-            let mut last_decoded: Option<(usize, Arc<[u8]>)> = None;
+            let mut last_decoded: Option<(usize, Vec<u8>)> = None;
 
             for (i, sp) in spans.iter().enumerate() {
-                let seg_buf: Arc<[u8]> = if let Some(hit) = &pre_resolved[i] {
-                    Arc::clone(hit)
-                } else if let Some((prev_idx, ref prev_buf)) = last_decoded
-                    && prev_idx == sp.segment_index
+                let seg_buf: &[u8] = if let Some(hit) = &pre_resolved[i] {
+                    hit
+                } else if let Some((prev_idx, prev_buf)) = &last_decoded
+                    && *prev_idx == sp.segment_index
                 {
                     stats.cache_hits += 1;
-                    Arc::clone(prev_buf)
+                    prev_buf
                 } else {
+                    // The buffer of the segment before this one serves again.
+                    if let Some((_, used)) = last_decoded.take() {
+                        out_pool.push(used);
+                    }
                     let (hdr, payload, needed) = match first_pending.take() {
                         Some((idx, h, p, n)) if idx == sp.segment_index => (h, p, n),
                         _ => {
-                            let (h, p) = self.read_validated_segment(sp.segment_index, pool_mem)?;
+                            let (h, p) = self.read_validated_segment_reusing(
+                                sp.segment_index,
+                                pool_mem,
+                                payload_pool.pop(),
+                            )?;
                             let n = decode_budget_for_segment(&h, &self.header, pool_mem)?;
                             (h, p, n)
                         }
                     };
                     let budget = if is_cm_tier(hdr.tier) { needed } else { pool_mem };
-                    let raw = decode_one_segment(hdr, payload, budget, spare, dict.as_deref())?;
+                    let transformed_reuse = pop_holding(&mut out_pool, hdr.transformed_len);
+                    let out_reuse = pop_holding(&mut out_pool, hdr.orig_len);
+                    let (raw, rec_p, rec_s) = decode_one_segment_reusing(
+                        hdr,
+                        payload,
+                        budget,
+                        spare,
+                        dict.as_deref(),
+                        &mut dec_scratch,
+                        transformed_reuse,
+                        out_reuse,
+                    )?;
+                    if let Some(p) = rec_p {
+                        payload_pool.push(p);
+                    }
+                    if let Some(s) = rec_s {
+                        out_pool.push(s);
+                    }
                     stats.bytes_decoded += raw.len() as u64;
                     stats.segments_decoded += 1;
-                    let arc_buf: Arc<[u8]> = Arc::from(raw);
                     if opts.populate_cache {
-                        lock_unpoison(&self.cache).insert(sp.segment_index, Arc::clone(&arc_buf));
+                        let shared: Arc<[u8]> = Arc::from(raw.as_slice());
+                        lock_unpoison(&self.cache).insert(sp.segment_index, shared);
                     }
-                    last_decoded = Some((sp.segment_index, Arc::clone(&arc_buf)));
-                    arc_buf
+                    &last_decoded.insert((sp.segment_index, raw)).1
                 };
                 out.write_all(&seg_buf[sp.slice_start..sp.slice_start + sp.slice_len])?;
                 stats.bytes_written += sp.slice_len as u64;
@@ -1509,6 +1624,8 @@ impl<R: PositionedRead> ArchiveReader<R> {
         struct DecodePipe {
             in_queue: VecDeque<DecodeJob>,
             ready: BTreeMap<usize, Vec<u8>>,
+            free_payload: BufPool,
+            free_out: BufPool,
             eof: bool,
             err: Option<Error>,
         }
@@ -1516,71 +1633,84 @@ impl<R: PositionedRead> ArchiveReader<R> {
         let pipe = Mutex::new(DecodePipe {
             in_queue: VecDeque::with_capacity(max_in_flight),
             ready: BTreeMap::new(),
+            free_payload: BufPool::new(pool_cap, recycle_cap),
+            free_out: BufPool::new(out_pool_cap, recycle_cap),
             eof: false,
             err: None,
         });
         let cv_work = Condvar::new();
         let cv_main = Condvar::new();
         let dict_ref = dict.as_deref();
+        let fail_pipe = |e: Error| {
+            let mut st = lock_unpoison(&pipe);
+            if st.err.is_none() {
+                st.err = Some(e);
+            }
+            st.eof = true;
+            cv_work.notify_all();
+            cv_main.notify_all();
+        };
+        let end_on_panic = || EndOnPanic(|| fail_pipe(Error::CorruptStream("a decoder thread panicked".into())));
 
         std::thread::scope(|scope| {
+            let _end = end_on_panic();
             for _ in 0..active_workers {
-                scope.spawn(|| loop {
-                    let job = {
-                        let mut st = lock_unpoison(&pipe);
-                        loop {
-                            if st.err.is_some() {
+                scope.spawn(|| {
+                    let _end = end_on_panic();
+                    let _cores = affinity.worker();
+                    let mut dec_scratch = DecodeScratch::new();
+                    loop {
+                        let (job, t_reuse, o_reuse) = {
+                            let mut st = lock_unpoison(&pipe);
+                            loop {
+                                if st.err.is_some() {
+                                    return;
+                                }
+                                if let Some(j) = st.in_queue.pop_front() {
+                                    let tr = st.free_out.pop();
+                                    let or = st.free_out.pop();
+                                    break (j, tr, or);
+                                }
+                                if st.eof {
+                                    return;
+                                }
+                                st = wait_unpoison(&cv_work, st);
+                            }
+                        };
+                        match decode_one_segment_reusing(
+                            job.header,
+                            job.payload,
+                            job.budget,
+                            spare,
+                            dict_ref,
+                            &mut dec_scratch,
+                            t_reuse,
+                            o_reuse,
+                        ) {
+                            Ok((raw, rec_p, rec_s)) => {
+                                let mut st = lock_unpoison(&pipe);
+                                if st.err.is_some() {
+                                    return;
+                                }
+                                if let Some(p) = rec_p {
+                                    st.free_payload.push(p);
+                                }
+                                if let Some(s) = rec_s {
+                                    st.free_out.push(s);
+                                }
+                                st.ready.insert(job.seq, raw);
+                                cv_main.notify_one();
+                            }
+                            Err(e) => {
+                                fail_pipe(e);
                                 return;
                             }
-                            if let Some(j) = st.in_queue.pop_front() {
-                                break Some(j);
-                            }
-                            if st.eof {
-                                break None;
-                            }
-                            st = wait_unpoison(&cv_work, st);
-                        }
-                    };
-                    let Some(job) = job else { break };
-                    match decode_one_segment(
-                        job.header,
-                        job.payload,
-                        job.budget,
-                        spare,
-                        dict_ref,
-                    ) {
-                        Ok(raw) => {
-                            let mut st = lock_unpoison(&pipe);
-                            if st.err.is_some() {
-                                return;
-                            }
-                            st.ready.insert(job.seq, raw);
-                            cv_main.notify_one();
-                        }
-                        Err(e) => {
-                            let mut st = lock_unpoison(&pipe);
-                            if st.err.is_none() {
-                                st.err = Some(e);
-                            }
-                            st.eof = true;
-                            cv_work.notify_all();
-                            cv_main.notify_all();
-                            return;
                         }
                     }
                 });
             }
 
-            let fail_pipe = |e: Error| {
-                let mut st = lock_unpoison(&pipe);
-                if st.err.is_none() {
-                    st.err = Some(e);
-                }
-                st.eof = true;
-                cv_work.notify_all();
-                cv_main.notify_all();
-            };
-
+            let _coordinator = affinity.coordinator();
             let mut first_pending = Some((first_seg_idx, first_hdr, first_payload, first_needed));
             let mut next_span_to_submit = 0usize;
             let mut next_span_to_write = 0usize;
@@ -1626,6 +1756,8 @@ impl<R: PositionedRead> ArchiveReader<R> {
                     }
                     if opts.populate_cache {
                         lock_unpoison(&self.cache).insert(sp.segment_index, Arc::from(raw));
+                    } else if reuse_out {
+                        lock_unpoison(&pipe).free_out.push(raw);
                     }
                     next_span_to_write += 1;
                 }
@@ -1644,10 +1776,12 @@ impl<R: PositionedRead> ArchiveReader<R> {
                         Some((idx, h, p, n)) if idx == seg_idx => Ok((h, p, n)),
                         other => {
                             first_pending = other;
-                            self.read_validated_segment(seg_idx, pool_mem).and_then(|(h, p)| {
-                                let n = decode_budget_for_segment(&h, &self.header, pool_mem)?;
-                                Ok((h, p, n))
-                            })
+                            let p_reuse = lock_unpoison(&pipe).free_payload.pop();
+                            self.read_validated_segment_reusing(seg_idx, pool_mem, p_reuse)
+                                .and_then(|(h, p)| {
+                                    let n = decode_budget_for_segment(&h, &self.header, pool_mem)?;
+                                    Ok((h, p, n))
+                                })
                         }
                     };
                     let (hdr, payload, needed) = match read_res {
@@ -1665,6 +1799,7 @@ impl<R: PositionedRead> ArchiveReader<R> {
                             hdr.tier == Tier::High
                                 || hdr.tier == Tier::Hutter1T
                                 || needed > worker_budget
+                                || has_many_events(&hdr, seg_default)
                         }
                     };
                     if heavy {
@@ -1701,6 +1836,8 @@ impl<R: PositionedRead> ArchiveReader<R> {
                                 if opts.populate_cache {
                                     lock_unpoison(&self.cache)
                                         .insert(sp.segment_index, Arc::from(raw));
+                                } else if reuse_out {
+                                    lock_unpoison(&pipe).free_out.push(raw);
                                 }
                                 next_span_to_write += 1;
                             }
@@ -1855,6 +1992,27 @@ impl<R: PositionedRead> ArchiveReader<R> {
         segment_index: usize,
         pool_mem: usize,
     ) -> Result<(SegmentHeader, Vec<u8>)> {
+        self.read_validated_segment_reusing(segment_index, pool_mem, None)
+    }
+
+    /// Checks the start of every segment record against the index, as reading the segments does.
+    /// Without an index, opening the archive has read them all.
+    pub(crate) fn check_segment_heads(&self) -> Result<()> {
+        if self.info.has_index {
+            for segment_index in 0..self.info.segments.len() {
+                self.read_segment_head(segment_index, MAX_DESC_BYTES)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads a segment record up to its payload, and checks it against the index and the record after
+    /// it. The window is left at the first byte of the payload, and may hold more of it.
+    fn read_segment_head(
+        &self,
+        segment_index: usize,
+        max_desc_bytes: usize,
+    ) -> Result<(SegmentHeader, PositionedWindowReader<'_, R>)> {
         let summary = self.info.segments[segment_index];
         let physical_limit = self
             .info
@@ -1877,7 +2035,7 @@ impl<R: PositionedRead> ArchiveReader<R> {
                 summary.comp_offset, tag[0]
             )));
         }
-        let (header, hdr_bytes) = read_segment_header(&mut win, pool_mem.min(MAX_DESC_BYTES))?;
+        let (header, hdr_bytes) = read_segment_header(&mut win, max_desc_bytes)?;
 
         // Cross-check on-disk segment header against the index/scanned SegmentSummary.
         if header.orig_len != summary.orig_len
@@ -1905,12 +2063,22 @@ impl<R: PositionedRead> ArchiveReader<R> {
         let payload_end = payload_offset
             .checked_add(u64::from(header.stored_len))
             .ok_or_else(|| Error::CorruptStream("segment payload end overflow".into()))?;
-        if payload_end > physical_limit {
+        if payload_end != physical_limit {
             return Err(Error::CorruptStream(
-                "segment payload overlaps following record".into(),
+                "segment payload does not end where the following record starts".into(),
             ));
         }
+        Ok((header, win))
+    }
 
+    fn read_validated_segment_reusing(
+        &self,
+        segment_index: usize,
+        pool_mem: usize,
+        payload_reuse: Option<Vec<u8>>,
+    ) -> Result<(SegmentHeader, Vec<u8>)> {
+        let (header, mut win) = self.read_segment_head(segment_index, pool_mem.min(MAX_DESC_BYTES))?;
+        let payload_offset = win.position();
         let orig_len = header.orig_len as usize;
         let transformed_len = header.transformed_len as usize;
         let stored_len = header.stored_len as usize;
@@ -1927,7 +2095,7 @@ impl<R: PositionedRead> ArchiveReader<R> {
             ));
         }
 
-        let mut payload = try_alloc_vec(stored_len, "segment payload")?;
+        let mut payload = try_reuse_vec(payload_reuse, stored_len, "segment payload")?;
         let prefetched = win.drain_buffered(&mut payload);
         if prefetched < stored_len {
             self.reader.read_exact_at(
@@ -1937,6 +2105,12 @@ impl<R: PositionedRead> ArchiveReader<R> {
         }
         Ok((header, payload))
     }
+}
+
+/// Takes a buffer of `pool` that holds `len` bytes as it is. A shorter one is let go: growing it
+/// would copy what it held, and could double it.
+fn pop_holding(pool: &mut BufPool, len: u32) -> Option<Vec<u8>> {
+    pool.pop().filter(|buf| buf.capacity() >= len as usize)
 }
 
 fn is_cm_tier(tier: Tier) -> bool {
@@ -2021,6 +2195,8 @@ fn decode_one_segment(
     spare: &SpareThreads,
     dict: Option<&SharedPwDict>,
 ) -> Result<Vec<u8>> {
+    #[cfg(test)]
+    crate::pipeline_tests::hit(header.orig_crc32);
     let _busy = spare.enter();
     let dict = if (header.flags & SEG_FLAG_SHARED_WRT_DICT) != 0 {
         Some(dict.ok_or_else(|| {
@@ -2051,7 +2227,7 @@ fn decode_one_segment(
                 "decoded transformed segment length mismatch".into(),
             ));
         }
-        uz_transforms::undo_owned_shared(transformed, &header.desc, dict)?
+        uz_transforms::undo_owned_shared_bounded(transformed, &header.desc, dict, header.orig_len as usize)?
     };
 
     if decoded.len() != header.orig_len as usize {
@@ -2063,6 +2239,10 @@ fn decode_one_segment(
         return Err(Error::CorruptStream("segment CRC-32 mismatch".into()));
     }
     Ok(decoded)
+}
+
+fn sha256_mismatch(entry: CatalogEntryRef<'_>) -> Error {
+    Error::CorruptStream(format!("SHA-256 mismatch for entry '{}'", sanitize_display_path(entry.path)))
 }
 
 /// Counts of a [`ArchiveReader::unpack_to_dir`] run.
@@ -2096,22 +2276,22 @@ impl<W: Write> Write for HashingWriter<'_, W> {
 
 /// Receives the bytes of each file, in stream order, from [`EntryRouter`].
 trait EntrySink {
-    fn begin(&mut self, entry: &CatalogEntry) -> Result<()>;
+    fn begin(&mut self, entry: CatalogEntryRef<'_>) -> Result<()>;
     fn write(&mut self, data: &[u8]) -> Result<()>;
     /// Called once the entry's SHA-256 matched.
-    fn finish(&mut self, entry: &CatalogEntry) -> Result<()>;
+    fn finish(&mut self, entry: CatalogEntryRef<'_>) -> Result<()>;
 }
 
 struct NullEntrySink;
 
 impl EntrySink for NullEntrySink {
-    fn begin(&mut self, _: &CatalogEntry) -> Result<()> {
+    fn begin(&mut self, _: CatalogEntryRef<'_>) -> Result<()> {
         Ok(())
     }
     fn write(&mut self, _: &[u8]) -> Result<()> {
         Ok(())
     }
-    fn finish(&mut self, _: &CatalogEntry) -> Result<()> {
+    fn finish(&mut self, _: CatalogEntryRef<'_>) -> Result<()> {
         Ok(())
     }
 }
@@ -2124,12 +2304,12 @@ struct DirEntrySink<'a> {
 }
 
 impl EntrySink for DirEntrySink<'_> {
-    fn begin(&mut self, entry: &CatalogEntry) -> Result<()> {
-        let target = entry_target(self.dest, &entry.path);
+    fn begin(&mut self, entry: CatalogEntryRef<'_>) -> Result<()> {
+        let target = entry_target(self.dest, entry.path);
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let file = File::create_new(&target)?;
+        let file = create_entry_file(&target, entry)?;
         self.open = Some((BufWriter::with_capacity(1 << 20, file), target));
         Ok(())
     }
@@ -2143,7 +2323,7 @@ impl EntrySink for DirEntrySink<'_> {
         Ok(())
     }
 
-    fn finish(&mut self, entry: &CatalogEntry) -> Result<()> {
+    fn finish(&mut self, entry: CatalogEntryRef<'_>) -> Result<()> {
         let (w, path) = self
             .open
             .take()
@@ -2164,8 +2344,8 @@ impl EntrySink for DirEntrySink<'_> {
 /// [`Write`] adapter that splits the logical stream into catalog files (stream order), hashes
 /// each one, and keeps the global CRC-32.
 struct EntryRouter<'a, S: EntrySink> {
-    entries: &'a [CatalogEntry],
-    order: &'a [usize],
+    entries: CatalogEntries<'a>,
+    order: &'a [u32],
     cur: usize,
     pos: u64,
     hasher: Sha256,
@@ -2185,7 +2365,9 @@ impl<S: EntrySink> EntryRouter<'_, S> {
                 self.pos += buf.len() as u64;
                 return Ok(());
             };
-            let entry = &entries[idx];
+            let Some(entry) = entries.get(idx as usize) else {
+                return Err(Error::CorruptStream("catalog stream order index out of bounds".into()));
+            };
             if self.pos < entry.orig_offset {
                 let skip = (entry.orig_offset - self.pos).min(buf.len() as u64) as usize;
                 self.pos += skip as u64;
@@ -2206,10 +2388,7 @@ impl<S: EntrySink> EntryRouter<'_, S> {
             buf = &buf[take..];
             if self.pos == end {
                 if std::mem::take(&mut self.hasher).finalize() != entry.sha256 {
-                    return Err(Error::CorruptStream(format!(
-                        "SHA-256 mismatch for entry '{}'",
-                        entry.path
-                    )));
+                    return Err(sha256_mismatch(entry));
                 }
                 self.sink.finish(entry)?;
                 self.in_entry = false;
@@ -2244,46 +2423,55 @@ fn entry_target(dest: &Path, path: &str) -> PathBuf {
     path.split('/').fold(dest.to_path_buf(), |p, c| p.join(c))
 }
 
-/// Restores mtime and the read-only bit (Unix: permission bits without setuid/setgid/sticky).
+/// Creates the new file of `entry`, open for writing. On Unix it asks for the entry's permission
+/// bits (without setuid/setgid/sticky), and the kernel keeps those that the umask, or the default ACL
+/// of the folder, allows. The handle can write even if those bits let nobody.
+#[cfg_attr(not(unix), allow(unused_variables))]
+fn create_entry_file(path: &Path, entry: CatalogEntryRef<'_>) -> io::Result<File> {
+    let mut options = File::options();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, entry.mode & 0o777);
+    options.open(path)
+}
+
+/// Restores mtime and, outside Unix, the read-only bit; [`create_entry_file`] gave the Unix mode.
 /// Best effort: metadata failures never fail an extraction whose bytes verified.
-fn apply_entry_metadata(file: &File, entry: &CatalogEntry) {
+fn apply_entry_metadata(file: &File, entry: CatalogEntryRef<'_>) {
     if let Some(t) = entry.mtime() {
         let _ = file.set_modified(t);
     }
+    #[cfg(not(unix))]
     if let Ok(meta) = file.metadata() {
         let mut perms = meta.permissions();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            perms.set_mode(entry.mode & 0o777);
-        }
-        #[cfg(not(unix))]
         perms.set_readonly(entry.mode & 0o222 == 0);
         let _ = file.set_permissions(perms);
     }
 }
 
 #[inline]
-fn lock_unpoison<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock_unpoison<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 #[inline]
-fn wait_unpoison<'a, T>(cv: &Condvar, guard: MutexGuard<'a, T>) -> MutexGuard<'a, T> {
+pub(crate) fn wait_unpoison<'a, T>(cv: &Condvar, guard: MutexGuard<'a, T>) -> MutexGuard<'a, T> {
     cv.wait(guard).unwrap_or_else(PoisonError::into_inner)
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    #[cfg(feature = "cl")]
     use std::io::Cursor;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use uz_kernels::{Error, StreamKind, Tier};
 
     use super::*;
-    use crate::format::{
-        ArchiveOptions, FooterIndex, encode_footer_index, footer_index_encoded_len,
-    };
+    #[cfg(feature = "cl")]
+    use crate::format::ArchiveOptions;
+    use crate::format::{FooterIndex, encode_footer_index, footer_index_encoded_len};
+    #[cfg(feature = "cl")]
     use crate::scheduler::compress_stream;
 
     /// FIPS 180-4 SHA-256 digest used to prove 100% byte-exact roundtrip across sub-range and
@@ -2427,7 +2615,7 @@ mod tests {
         out
     }
 
-    fn shared_vocab_prose(bytes: usize) -> Vec<u8> {
+    pub(crate) fn shared_vocab_prose(bytes: usize) -> Vec<u8> {
         const COMMON: [&str; 32] = [
             "the", "of", "and", "to", "in", "is", "that", "for", "it", "as", "was", "with", "be",
             "by", "on", "not", "this", "are", "or", "from", "at", "which", "but", "have", "an",
@@ -2454,7 +2642,7 @@ mod tests {
             let r = f64::from(seed >> 8) / f64::from(1u32 << 24);
             let idx = ((vocab.len() as f64).powf(r) as usize).saturating_sub(1);
             out.extend_from_slice(vocab[idx].as_bytes());
-            out.push(if (seed >> 4) % 19 == 0 { b'\n' } else { b' ' });
+            out.push(if (seed >> 4).is_multiple_of(19) { b'\n' } else { b' ' });
         }
         out.truncate(bytes);
         out
@@ -2520,6 +2708,179 @@ mod tests {
             crate::format::decode_footer_index(&wire_bad_tail),
             Err(Error::CorruptStream(_))
         ));
+    }
+
+    /// The cache as a plain list of segments and their lengths, the least recently used first.
+    struct ListCache {
+        capacity: usize,
+        entries: Vec<(usize, usize)>,
+    }
+
+    impl ListCache {
+        fn used_bytes(&self) -> usize {
+            self.entries.iter().map(|(_, len)| len).sum()
+        }
+
+        fn get(&mut self, segment: usize) -> Option<usize> {
+            let at = self.entries.iter().position(|(s, _)| *s == segment)?;
+            let hit = self.entries.remove(at);
+            self.entries.push(hit);
+            Some(hit.1)
+        }
+
+        fn insert(&mut self, segment: usize, len: usize) {
+            if len > 0 && len <= self.capacity {
+                self.entries.retain(|(s, _)| *s != segment);
+                self.entries.push((segment, len));
+                self.set_capacity(self.capacity);
+            }
+        }
+
+        fn set_capacity(&mut self, capacity: usize) {
+            self.capacity = capacity;
+            while self.used_bytes() > capacity {
+                self.entries.remove(0);
+            }
+        }
+    }
+
+    #[test]
+    fn the_cache_keeps_what_a_plain_list_would() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut random = |below: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % below
+        };
+        let mut cache = SegmentLruCache::new(1000);
+        let mut list = ListCache { capacity: 1000, entries: Vec::new() };
+        for step in 0..100_000 {
+            let segment = random(60);
+            // A segment keeps its length, as in an archive. The first one is empty.
+            let len = segment * 37 % 300;
+            match random(100) {
+                0..45 => {
+                    assert_eq!(cache.get(segment).map(|buf| buf.len()), list.get(segment), "step {step}");
+                }
+                45..98 => {
+                    cache.insert(segment, vec![7; len].into());
+                    list.insert(segment, len);
+                }
+                98 => {
+                    let capacity = random(2000);
+                    cache.set_capacity(capacity);
+                    list.set_capacity(capacity);
+                }
+                _ => {
+                    cache.clear();
+                    list.entries.clear();
+                }
+            }
+            assert_eq!(cache.used_bytes, list.used_bytes(), "step {step}");
+            assert!(cache.by_use.values().eq(list.entries.iter().map(|(s, _)| s)), "step {step}");
+            assert_eq!(cache.entries.len(), list.entries.len(), "step {step}");
+        }
+    }
+
+    #[test]
+    fn the_cache_holds_a_limited_number_of_segments() {
+        // Each segment takes more to manage than its single byte, which is all the capacity counts.
+        let mut cache = SegmentLruCache::new(DEFAULT_READER_CACHE_BYTES);
+        let all = 3 * MAX_CACHED_SEGMENTS;
+        for segment in 0..all {
+            cache.insert(segment, Arc::from([7u8]));
+        }
+        assert_eq!(cache.used_bytes, MAX_CACHED_SEGMENTS);
+        assert!(cache.get(all - MAX_CACHED_SEGMENTS - 1).is_none());
+        assert!((all - MAX_CACHED_SEGMENTS..all).all(|segment| cache.get(segment).is_some()));
+    }
+
+    #[cfg(feature = "cl")]
+    #[test]
+    fn files_of_one_large_segment_are_extracted_from_one_decode() {
+        use crate::catalog::{DirPackOptions, PackInput, pack_inputs};
+
+        const FILES: usize = 100;
+        const LEN: usize = 200 << 10;
+        let text = shared_vocab_prose(LEN + FILES);
+        let mut archive = Vec::new();
+        pack_inputs(
+            (0..FILES).map(|i| PackInput::bytes(&format!("f{i:02}"), &text[i..i + LEN])).collect(),
+            &mut archive,
+            &DirPackOptions {
+                archive: ArchiveOptions {
+                    tier: Tier::Turbo,
+                    level: 1,
+                    segment_bytes: FILES * LEN,
+                    ..ArchiveOptions::default()
+                },
+                micro_solid_bytes: FILES * LEN,
+                ..DirPackOptions::default()
+            },
+        )
+        .unwrap();
+        let reader = ArchiveReader::open_catalog(archive).unwrap();
+        let [segment] = reader.segments() else { panic!("{} segments", reader.segments().len()) };
+        let segment_bytes = segment.orig_len as usize;
+        assert!(segment_bytes > DEFAULT_READER_CACHE_BYTES);
+
+        let opts = ExtractOptions::default();
+        // How many segments are decoded for `files`, extracted one after the other.
+        let decoded = |files: std::ops::Range<usize>| -> usize {
+            files
+                .map(|i| {
+                    let mut got = Vec::new();
+                    let stats = reader.extract_entry(i, &mut got, &opts).unwrap();
+                    assert!(got == text[i..i + LEN], "file {i}");
+                    stats.segments_decoded
+                })
+                .sum()
+        };
+        assert_eq!(decoded(0..3), 3, "the segment does not fit in the default cache");
+        reader.set_cache_capacity(segment_bytes);
+        assert_eq!(decoded(0..FILES), 1);
+        assert_eq!(reader.cached_bytes(), segment_bytes);
+
+        let mut part = [0u8; 100];
+        assert_eq!(reader.read_at(LEN as u64 - 50, &mut part, &opts).unwrap(), 100);
+        assert!(part[..50] == text[LEN - 50..LEN] && part[50..] == text[1..51]);
+
+        // A lower capacity lets the segment go, and the next read decodes it again.
+        reader.set_cache_capacity(segment_bytes - 1);
+        assert_eq!(reader.cached_bytes(), 0);
+        assert_eq!(decoded(0..2), 2);
+        // Nothing larger than a segment can be asked for.
+        reader.set_cache_capacity(usize::MAX);
+        assert_eq!(lock_unpoison(&reader.cache).capacity_bytes, MAX_SEGMENT_BYTES);
+    }
+
+    #[cfg(feature = "cl")]
+    #[test]
+    fn reads_of_a_whole_archive_stay_within_the_output_quota() {
+        use crate::catalog::{DirPackOptions, PackInput, pack_inputs};
+
+        let data = sample_mixed_stream();
+        let options = DirPackOptions {
+            archive: ArchiveOptions { tier: Tier::Turbo, level: 1, ..ArchiveOptions::default() },
+            ..DirPackOptions::default()
+        };
+        let inputs = vec![PackInput::bytes("a", &data[..100_000]), PackInput::bytes("b", &data[100_000..])];
+        let mut archive = Vec::new();
+        pack_inputs(inputs, &mut archive, &options).unwrap();
+        let reader = ArchiveReader::open_catalog(archive).unwrap();
+        let total = data.len() as u64;
+        let dest = std::env::temp_dir().join(format!("uz_reader_quota_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dest);
+
+        for max_output_bytes in [None, Some(total)] {
+            let opts = ExtractOptions { max_output_bytes, ..ExtractOptions::default() };
+            assert_eq!(reader.verify_entries(&opts).unwrap().bytes_written, total);
+            assert_eq!(reader.unpack_to_dir(&dest, &opts).unwrap().bytes, total);
+            std::fs::remove_dir_all(&dest).unwrap();
+        }
+        let opts = ExtractOptions { max_output_bytes: Some(total - 1), ..ExtractOptions::default() };
+        assert!(matches!(reader.verify_entries(&opts), Err(Error::InvalidInput(_))));
+        assert!(matches!(reader.unpack_to_dir(&dest, &opts), Err(Error::InvalidInput(_))));
+        assert!(!dest.exists(), "nothing is created");
     }
 
     #[cfg(feature = "cl")]
@@ -2825,5 +3186,297 @@ mod tests {
             reader.extract_range_to_vec(0, 100, &quota_opts).unwrap(),
             &sample[..100]
         );
+    }
+
+    /// Each part, cut in segments of `segment_bytes` at most, coded with its own tier and level:
+    /// one archive that mixes them as this program never does, without an index. Every segment is
+    /// coded alone, so none needs a shared dictionary.
+    #[cfg(feature = "cl")]
+    pub(crate) fn join_encodes(parts: &[(&[u8], Tier, i32)], segment_bytes: usize) -> Vec<u8> {
+        use uz_kernels::crc32::crc32_combine;
+
+        use crate::format::{
+            CONTAINER_VERSION, EndTrailer, write_archive_header, write_end_trailer,
+        };
+
+        let max_mem_bytes = 256usize << 20;
+        let mut out = Vec::new();
+        let header = ArchiveHeader {
+            version: CONTAINER_VERSION,
+            flags: 0,
+            max_mem_bytes: max_mem_bytes as u64,
+            default_seg_bytes: segment_bytes as u32,
+            total_orig_bytes_hint: None,
+        };
+        write_archive_header(&mut out, &header).unwrap();
+        let mut end = EndTrailer {
+            total_orig_bytes: 0,
+            segment_count: 0,
+            global_crc32: 0,
+        };
+        for &(data, tier, level) in parts {
+            let opts = ArchiveOptions {
+                tier,
+                level,
+                max_mem_bytes,
+                segment_bytes,
+                threads: 1,
+                write_index: false,
+                bypass_high_entropy: true,
+            };
+            for segment in data.chunks(segment_bytes) {
+                let mut one = Vec::new();
+                let info = compress_stream(&mut Cursor::new(segment), &mut one, &opts).unwrap();
+                assert_eq!(info.segments.len(), 1);
+                out.extend_from_slice(&one[ARCHIVE_HEADER_LEN..one.len() - 1 - END_TRAILER_LEN]);
+                end.total_orig_bytes += info.total_orig_bytes;
+                end.segment_count += 1;
+                end.global_crc32 =
+                    crc32_combine(end.global_crc32, info.global_crc32, info.total_orig_bytes);
+            }
+        }
+        write_end_trailer(&mut out, &end).unwrap();
+        out
+    }
+
+    /// Reads all of `archive` in the three ways that decode many segments, with and without the
+    /// cache, on one and on several threads.
+    #[cfg(feature = "cl")]
+    fn assert_restores(archive: &[u8], want: &[u8], max_mem_bytes: usize) {
+        for threads in [1usize, 2, 8] {
+            for populate_cache in [false, true] {
+                let case =
+                    format!("{threads} threads, cache {populate_cache}, {max_mem_bytes} bytes");
+                let opts = ExtractOptions {
+                    max_mem_bytes,
+                    threads,
+                    max_output_bytes: None,
+                    populate_cache,
+                };
+                let reader = ArchiveReader::open(archive.to_vec()).unwrap();
+                let count = reader.segments().len();
+
+                let stats = reader.verify_entries(&opts).unwrap();
+                assert_eq!(stats.segments_decoded, count, "{case}");
+                assert_eq!(stats.bytes_decoded, want.len() as u64, "{case}");
+
+                let got = reader
+                    .extract_range_to_vec(0, want.len() as u64, &opts)
+                    .unwrap();
+                assert!(got == want, "range, {case}");
+                // Again and backwards: from the cache alone when the read above filled it.
+                let backwards: Vec<usize> = (0..count).rev().collect();
+                let mut got = Vec::new();
+                let stats = reader
+                    .extract_segments(&backwards, &mut got, &opts)
+                    .unwrap();
+                let hits = if populate_cache { count } else { 0 };
+                assert_eq!(stats.cache_hits, hits, "{case}");
+                assert_eq!(stats.segments_decoded, count - hits, "{case}");
+                let mut expected = Vec::new();
+                for &i in &backwards {
+                    let seg = reader.segments()[i];
+                    let start = seg.orig_offset as usize;
+                    expected.extend_from_slice(&want[start..start + seg.orig_len as usize]);
+                }
+                assert!(got == expected, "backwards, {case}");
+            }
+        }
+    }
+
+    #[cfg(all(feature = "cl", feature = "cb", feature = "cc", feature = "cm"))]
+    #[test]
+    fn archives_of_several_tiers_restore_whichever_comes_first() {
+        // Text only: a segment of the random region would be stored, not coded. Little of it for
+        // the slowest tiers.
+        let data = sample_mixed_stream();
+        let cl = (&data[..20_000], Tier::Turbo, 3);
+        let cl9 = (&data[20_000..40_000], Tier::Turbo, 9);
+        let cb = (&data[40_000..60_000], Tier::Balanced, 3);
+        let cc = (&data[60_000..75_000], Tier::High, 2);
+        let cc4 = (&data[75_000..83_000], Tier::High, 4);
+        let cm = (&data[130_000..130_200], Tier::UltraCm, 1);
+        for order in [
+            vec![cl, cm, cc, cb, cl9],
+            vec![cm, cl, cb, cc4],
+            vec![cc, cc4, cl, cm, cb],
+            vec![cb, cl9, cc4, cm, cc],
+        ] {
+            let archive = join_encodes(&order, 8 << 10);
+            let reader = ArchiveReader::open(archive.clone()).unwrap();
+            assert!(reader.segments().iter().all(|s| s.flags & SEG_FLAG_BYPASS_STORE == 0));
+            let want: Vec<u8> = order
+                .iter()
+                .flat_map(|(d, _, _)| d.iter().copied())
+                .collect();
+            for max_mem_bytes in [256usize << 20, 1 << 30] {
+                assert_restores(&archive, &want, max_mem_bytes);
+            }
+        }
+
+        // The context mixer needs the budget it was coded under. Below it, wherever its segment
+        // comes: an error, not a larger allocation.
+        for order in [[cl, cm], [cm, cl]] {
+            let reader = ArchiveReader::open(join_encodes(&order, 8 << 10)).unwrap();
+            for threads in [1usize, 8] {
+                let opts = ExtractOptions {
+                    max_mem_bytes: 64 << 20,
+                    threads,
+                    ..ExtractOptions::default()
+                };
+                let err = reader.verify_entries(&opts).unwrap_err();
+                assert!(
+                    matches!(err, Error::InvalidInput(_)),
+                    "{threads} threads: {err}"
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "cl")]
+    #[test]
+    fn reused_buffers_keep_nothing_of_the_segment_before() {
+        // Long, short, stored (random bytes) and long again: a buffer that serves twice changes
+        // its length and its contents.
+        let data = sample_mixed_stream();
+        let parts = [
+            (&data[..60_000], Tier::Turbo, 6),
+            (&data[60_000..60_100], Tier::Turbo, 1),
+            (&data[100_000..116_000], Tier::Turbo, 3),
+            (&data[70_000..70_001], Tier::Turbo, 9),
+            (&data[70_000..110_000], Tier::Turbo, 4),
+        ];
+        let want: Vec<u8> = parts
+            .iter()
+            .flat_map(|(d, _, _)| d.iter().copied())
+            .collect();
+        for segment_bytes in [64usize << 10, 16 << 10] {
+            let archive = join_encodes(&parts, segment_bytes);
+            let stored = |s: &SegmentSummary| s.flags & SEG_FLAG_BYPASS_STORE != 0;
+            assert!(
+                ArchiveReader::open(archive.clone())
+                    .unwrap()
+                    .segments()
+                    .iter()
+                    .any(stored)
+            );
+            for max_mem_bytes in [16usize << 20, 256 << 20] {
+                assert_restores(&archive, &want, max_mem_bytes);
+            }
+        }
+    }
+
+    #[cfg(feature = "cl")]
+    #[test]
+    fn a_segment_asked_twice_in_a_row_is_decoded_once_on_one_thread() {
+        let data = sample_mixed_stream();
+        let parts = [(&data[..100_000], Tier::Turbo, 3)];
+        let reader = ArchiveReader::open(join_encodes(&parts, 16 << 10)).unwrap();
+        let asked = [2usize, 2, 0, 0, 0, 2, 1];
+        let mut want = Vec::new();
+        for i in asked {
+            let seg = reader.segments()[i];
+            let start = seg.orig_offset as usize;
+            want.extend_from_slice(&data[start..start + seg.orig_len as usize]);
+        }
+        for threads in [1usize, 4] {
+            for populate_cache in [false, true] {
+                reader.clear_cache();
+                let opts = ExtractOptions {
+                    threads,
+                    populate_cache,
+                    ..ExtractOptions::default()
+                };
+                let mut got = Vec::new();
+                let stats = reader.extract_segments(&asked, &mut got, &opts).unwrap();
+                assert!(got == want, "{threads} threads, cache {populate_cache}");
+                assert_eq!(stats.bytes_written, want.len() as u64);
+                if threads == 1 {
+                    assert_eq!((stats.segments_decoded, stats.cache_hits), (4, 3));
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "cl")]
+    #[test]
+    fn an_archive_without_segments_verifies() {
+        let reader = ArchiveReader::open(join_encodes(&[], 4096)).unwrap();
+        let stats = reader.verify_entries(&ExtractOptions::default()).unwrap();
+        assert_eq!(stats, ExtractStats::default());
+    }
+
+    #[cfg(feature = "cl")]
+    #[test]
+    fn a_damaged_segment_fails_verify_and_unpack_but_no_other_read() {
+        use crate::catalog::{DirPackOptions, PackInput, pack_inputs};
+
+        // Nine files of one segment each. A byte of the fifth is wrong.
+        const LEN: usize = 10_000;
+        let data = sample_mixed_stream();
+        let name = |i: usize| format!("f{i}");
+        let mut archive = Vec::new();
+        pack_inputs(
+            (0..9).map(|i| PackInput::bytes(&name(i), &data[i * LEN..(i + 1) * LEN])).collect(),
+            &mut archive,
+            &DirPackOptions {
+                archive: ArchiveOptions {
+                    tier: Tier::Turbo,
+                    level: 4,
+                    ..ArchiveOptions::default()
+                },
+                micro_solid_bytes: LEN,
+                ..DirPackOptions::default()
+            },
+        )
+        .unwrap();
+        let good = ArchiveReader::open_catalog(archive.clone()).unwrap();
+        assert_eq!(good.segments().len(), 9);
+        let next = good.segments()[5].comp_offset as usize;
+        archive[next - good.segments()[4].stored_len as usize / 2] ^= 0x55;
+        let reader = ArchiveReader::open_catalog(archive).unwrap();
+
+        for threads in [1usize, 2, 8] {
+            for populate_cache in [false, true] {
+                let case = format!("{threads} threads, cache {populate_cache}");
+                let opts = ExtractOptions {
+                    threads,
+                    populate_cache,
+                    ..ExtractOptions::default()
+                };
+                let damaged = |res: Result<()>| {
+                    assert!(matches!(res, Err(Error::CorruptStream(_))), "{case}: {res:?}");
+                };
+                reader.clear_cache();
+                damaged(reader.verify_entries(&opts).map(drop));
+                damaged(reader.extract_range(0, 9 * LEN as u64, &mut io::sink(), &opts).map(drop));
+                // Neither the segments before it, which that read may have cached, nor those after.
+                for files in [0..4usize, 5..9] {
+                    let range = files.start * LEN..files.end * LEN;
+                    let got = reader
+                        .extract_range_to_vec(range.start as u64, range.len() as u64, &opts)
+                        .unwrap();
+                    assert!(got == data[range], "{case}: files {files:?}");
+                }
+
+                let dest = std::env::temp_dir()
+                    .join(format!("uz_reader_damaged_{}_{threads}_{populate_cache}", std::process::id()));
+                let _ = std::fs::remove_dir_all(&dest);
+                damaged(reader.unpack_to_dir(&dest, &opts).map(drop));
+                // Whole files before the damaged one, and nothing of it or after it.
+                let mut left = 0;
+                for file in std::fs::read_dir(&dest).unwrap() {
+                    let file = file.unwrap();
+                    let i = (0..4)
+                        .find(|&i| file.file_name() == name(i).as_str())
+                        .unwrap_or_else(|| panic!("{case}: {:?} is left", file.file_name()));
+                    let got = std::fs::read(file.path()).unwrap();
+                    assert!(got == data[i * LEN..(i + 1) * LEN], "{case}: file {i}");
+                    left += 1;
+                }
+                assert!(threads > 1 || left == 4, "{case}: {left} files");
+                std::fs::remove_dir_all(&dest).unwrap();
+            }
+        }
     }
 }

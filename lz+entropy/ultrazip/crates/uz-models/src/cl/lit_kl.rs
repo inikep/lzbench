@@ -1,7 +1,48 @@
 //! KL-means clustering of literal contexts, and the relabeling of clusters onto the previous
 //! block's table slots.
+//!
+//! Inspired by Banerjee et al. (JMLR 2005) KL-means and Jyrki Alakuijala & Zoltán Szabadka's
+//! Brotli (RFC 7932) literal context clustering.
 
 use super::*;
+
+/// For each set of eight symbols, their numbers in order, a byte each.
+static NZ_LISTS: [u64; 256] = {
+    let mut lists = [0u64; 256];
+    let mut set = 0;
+    while set < 256 {
+        let (mut bits, mut n) = (set, 0);
+        while bits != 0 {
+            lists[set] |= (bits.trailing_zeros() as u64) << (8 * n);
+            bits &= bits - 1;
+            n += 1;
+        }
+        set += 1;
+    }
+    lists
+};
+
+/// The counts that are not zero, one bit each.
+#[inline(always)]
+fn nonzero_counts(c: &[u32; 8]) -> u8 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use core::arch::x86_64::*;
+        // SAFETY: x86_64 has SSE2, and the two loads read the eight counts.
+        let zero = unsafe {
+            let is_zero = |at: usize| {
+                _mm_cmpeq_epi32(_mm_loadu_si128(c.as_ptr().add(at).cast()), _mm_setzero_si128())
+            };
+            let words = _mm_packs_epi32(is_zero(0), is_zero(4));
+            _mm_movemask_epi8(_mm_packs_epi16(words, words)) as u8
+        };
+        !zero
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        c.iter().rev().fold(0, |bits, &c| bits << 1 | u8::from(c != 0))
+    }
+}
 
 pub(super) fn prepare_kl_rows(
     cnt256: &[[u32; 256]; 256],
@@ -17,11 +58,13 @@ pub(super) fn prepare_kl_rows(
         if prev_tot[p] != 0 {
             order[n_active] = p;
             n_active += 1;
-            for (sym, &c) in cnt256[p].iter().enumerate() {
-                if c != 0 {
-                    nz_sym[n_nz] = sym as u8;
-                    n_nz += 1;
-                }
+            for (g, counts) in cnt256[p].as_chunks::<8>().0.iter().enumerate() {
+                let set = nonzero_counts(counts);
+                // All eight are stored and the next ones go over the excess. There is room:
+                // no more symbols are listed than were looked at.
+                let syms = NZ_LISTS[usize::from(set)] + (8 * g as u64) * 0x0101_0101_0101_0101;
+                nz_sym[n_nz..n_nz + 8].copy_from_slice(&syms.to_le_bytes());
+                n_nz += set.count_ones() as usize;
             }
         }
     }
@@ -30,304 +73,213 @@ pub(super) fn prepare_kl_rows(
     n_active
 }
 
+/// Fills column `col` of `log_q`, rows of `stride`, with the bits each symbol takes in the
+/// table of `cnt_row`.
 #[inline]
-fn fill_kl_col(cnt_row: &[u32; 256], tot: u32, col: usize, log_q: &mut [[f32; 64]; 256]) {
-    // -log2(1e-4) in bits; avoids calling log2 on zero entries inside the inner loop.
-    const NEG_LOG2_EPS: f64 = 13.287_712_379_549_449;
+fn fill_kl_col(
+    cnt_row: &[u32; 256],
+    tot: u32,
+    col: usize,
+    stride: usize,
+    log_q: &mut [f32; 16384],
+) {
+    // log2(1e-4), for the symbols the table lacks.
+    const LOG2_EPS: f64 = -13.287_712_379_549_449;
+    let logs = rans::log2_table();
     let log_denom = (f64::from(tot) + 256e-4).log2();
-    let zero_v = (log_denom + NEG_LOG2_EPS) as f32;
-    for (s, &c) in cnt_row.iter().enumerate() {
-        log_q[s][col] = if c == 0 {
-            zero_v
+    for (q, &c) in log_q.chunks_exact_mut(stride).zip(cnt_row) {
+        let lc = logs.get(c as usize).copied().unwrap_or_else(|| f64::from(c).log2());
+        q[col] = (log_denom - if c == 0 { LOG2_EPS } else { lc }) as f32;
+    }
+}
+
+/// The rows of one clustering, as `prepare_kl_rows` lists them.
+#[derive(Clone, Copy)]
+struct KlRows<'a> {
+    cnt256: &'a [[u32; 256]; 256],
+    nz_sym: &'a [u8; 65536],
+    nz_off: &'a [u32; 257],
+}
+
+impl<'a> KlRows<'a> {
+    #[inline(always)]
+    fn get(&self, p: usize) -> (&'a [u32; 256], &'a [u8]) {
+        (&self.cnt256[p], &self.nz_sym[self.nz_off[p] as usize..self.nz_off[p + 1] as usize])
+    }
+}
+
+/// The bits each active row takes in the table of each cluster.
+struct KlScores {
+    /// Row `i` for the `i`th active row. A cluster without rows takes infinitely many.
+    bits: Box<[[f32; 64]; 256]>,
+    /// The bits of each symbol in the tables at hand, as `fill_kl_col` lays them out.
+    log_q: Box<[f32; 16384]>,
+}
+
+impl KlScores {
+    fn new() -> Self {
+        Self {
+            bits: vec![[0.0f32; 64]; 256].into_boxed_slice().try_into().expect("256 rows"),
+            log_q: vec![0.0f32; 16384].into_boxed_slice().try_into().expect("16384 elements"),
+        }
+    }
+
+    /// Prices the rows in the tables of `clusters`, which are in rising order. `table` tells
+    /// the counts of a cluster and their total.
+    fn price<'t>(
+        &mut self,
+        rows: KlRows,
+        active: &[usize],
+        clusters: &[u8],
+        table: impl Fn(usize) -> (&'t [u32; 256], u32),
+    ) {
+        let groups = clusters.len().div_ceil(8);
+        for (col, &c) in clusters.iter().enumerate() {
+            let (counts, tot) = table(usize::from(c));
+            fill_kl_col(counts, tot, col, 8 * groups, &mut self.log_q);
+        }
+        match groups {
+            0 => {}
+            1 => self.run::<1>(rows, active, clusters),
+            2 => self.run::<2>(rows, active, clusters),
+            3 => self.run::<3>(rows, active, clusters),
+            4 => self.run::<4>(rows, active, clusters),
+            5 => self.run::<5>(rows, active, clusters),
+            6 => self.run::<6>(rows, active, clusters),
+            7 => self.run::<7>(rows, active, clusters),
+            _ => self.run::<8>(rows, active, clusters),
+        }
+    }
+
+    /// Sums the bits of each row in the `8 * G` tables of `log_q`, symbol by symbol in order.
+    fn run<const G: usize>(&mut self, rows: KlRows, active: &[usize], clusters: &[u8]) {
+        let log_q = self.log_q.as_chunks::<8>().0;
+        let n = clusters.len();
+        let in_place = usize::from(clusters[n - 1]) < n;
+        for (row, &p) in self.bits.iter_mut().zip(active) {
+            let (counts, nz) = rows.get(p);
+            let mut sums = [[0.0f32; 8]; G];
+            for sym in nz.iter().map(|&sym| usize::from(sym)) {
+                // Below 2^31, as all counts of a block. Signed numbers convert faster.
+                let c = counts[sym] as i32 as f32;
+                for g in 0..G {
+                    for l in 0..8 {
+                        sums[g][l] += c * log_q[sym * G + g][l];
+                    }
+                }
+            }
+            let sums = &sums.as_flattened()[..n];
+            if in_place {
+                row[..n].copy_from_slice(sums);
+            } else {
+                for (&c, &sum) in clusters.iter().zip(sums) {
+                    row[usize::from(c) % 64] = sum;
+                }
+            }
+        }
+    }
+
+    /// The cluster below `k` that row `i` takes the fewest bits in: `now` if none beats it,
+    /// else the first of the best.
+    #[inline]
+    fn best(&self, i: usize, k: usize, now: usize) -> usize {
+        let row = &self.bits[i][..k];
+        let less = |a: f32, b: f32| if b < a { b } else { a };
+        let (lanes, rest) = row.as_chunks::<8>();
+        let mut least = [f32::INFINITY; 8];
+        for lane in lanes {
+            least = core::array::from_fn(|l| less(least[l], lane[l]));
+        }
+        let least = least.iter().chain(rest).fold(row[now], |a, &b| less(a, b));
+        if row[now] == least {
+            return now;
+        }
+        row.iter().position(|&bits| bits == least).unwrap_or(now)
+    }
+}
+
+/// The clusters of a map: the sums of their rows.
+struct KlClusters<'a> {
+    counts: &'a mut [[u32; 256]; 64],
+    tots: [u32; 64],
+    members: [usize; 64],
+    /// Clusters whose rows changed since they were priced, one bit each.
+    stale: u64,
+}
+
+/// Symbols from which on adding all 256 counts of a row is faster than adding those listed.
+const KL_DENSE_ROW: usize = 40;
+
+impl KlClusters<'_> {
+    #[inline]
+    fn add(&mut self, c: usize, tot: u32, row: (&[u32; 256], &[u8])) {
+        self.members[c] += 1;
+        self.tots[c] += tot;
+        self.update(c, row, |sum, count| sum + count);
+    }
+
+    #[inline]
+    fn remove(&mut self, c: usize, tot: u32, row: (&[u32; 256], &[u8])) {
+        self.members[c] -= 1;
+        self.tots[c] -= tot;
+        self.update(c, row, |sum, count| sum - count);
+    }
+
+    /// Follows `moved`: rows that `map` puts elsewhere, with the cluster they were in.
+    fn follow(&mut self, moved: &[(u8, u8)], map: &[u8; 256], prev_tot: &[u32; 256], rows: KlRows) {
+        for &(p, from) in moved {
+            let p = usize::from(p);
+            self.remove(usize::from(from), prev_tot[p], rows.get(p));
+            self.add(usize::from(map[p]), prev_tot[p], rows.get(p));
+        }
+    }
+
+    #[inline(always)]
+    fn update(&mut self, c: usize, (counts, nz): (&[u32; 256], &[u8]), f: impl Fn(u32, u32) -> u32) {
+        self.stale |= 1 << c;
+        let sums = &mut self.counts[c];
+        if nz.len() >= KL_DENSE_ROW {
+            for (sum, &count) in sums.iter_mut().zip(counts) {
+                *sum = f(*sum, count);
+            }
         } else {
-            let lc = if c <= 4096 { log2_u16(c as u16) } else { f64::from(c).log2() };
-            (log_denom - lc) as f32
-        };
+            for sym in nz.iter().map(|&sym| usize::from(sym)) {
+                sums[sym] = f(sums[sym], counts[sym]);
+            }
+        }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn assign_kl_rows<const K: usize>(
-    cnt256: &[[u32; 256]; 256],
-    active: &[usize],
-    nz_sym: &[u8; 65536],
-    nz_off: &[u32; 257],
-    log_q: &[[f32; 64]; 256],
-    ctot: Option<&[u32; 64]>,
-    map: &mut [u8; 256],
-) -> bool {
-    let mut changed = false;
-    for &p in active {
-        let nz = &nz_sym[nz_off[p] as usize..nz_off[p + 1] as usize];
-        let row = &cnt256[p];
-        let mut scores = [0.0f32; K];
-        for &sym in nz {
-            let cf = row[sym as usize] as f32;
-            let q = &log_q[sym as usize][..K];
-            for c in 0..K {
-                scores[c] += cf * q[c];
-            }
-        }
-        if let Some(ct) = ctot {
-            let mut best_c = map[p] as usize;
-            let mut best_loss = scores[best_c];
-            for c in 0..K {
-                if ct[c] != 0 && scores[c] < best_loss {
-                    best_loss = scores[c];
-                    best_c = c;
-                }
-            }
-            if best_c != map[p] as usize {
-                map[p] = best_c as u8;
-                changed = true;
-            }
-        } else {
-            let mut best_c = 0usize;
-            let mut best_loss = scores[0];
-            for c in 1..K {
-                if scores[c] < best_loss {
-                    best_loss = scores[c];
-                    best_c = c;
-                }
-            }
-            map[p] = best_c as u8;
-        }
+/// The clusters of a set, one bit each, in rising order.
+fn list_clusters(mut set: u64, list: &mut [u8; 64]) -> &[u8] {
+    let n = set.count_ones() as usize;
+    for c in &mut list[..n] {
+        *c = set.trailing_zeros() as u8;
+        set &= set - 1;
     }
-    changed
+    &list[..n]
 }
-
-#[allow(clippy::too_many_arguments)]
-fn assign_kl_rows_dyn(
-    cnt256: &[[u32; 256]; 256],
-    active: &[usize],
-    nz_sym: &[u8; 65536],
-    nz_off: &[u32; 257],
-    k: usize,
-    log_q: &[[f32; 64]; 256],
-    ctot: Option<&[u32; 64]>,
-    map: &mut [u8; 256],
-) -> bool {
-    let mut changed = false;
-    for &p in active {
-        let nz = &nz_sym[nz_off[p] as usize..nz_off[p + 1] as usize];
-        let row = &cnt256[p];
-        let mut scores = [0.0f32; 64];
-        for &sym in nz {
-            let cf = row[sym as usize] as f32;
-            let q = &log_q[sym as usize][..k];
-            for c in 0..k {
-                scores[c] += cf * q[c];
-            }
-        }
-        if let Some(ct) = ctot {
-            let mut best_c = map[p] as usize;
-            let mut best_loss = scores[best_c];
-            for c in 0..k {
-                if ct[c] != 0 && scores[c] < best_loss {
-                    best_loss = scores[c];
-                    best_c = c;
-                }
-            }
-            if best_c != map[p] as usize {
-                map[p] = best_c as u8;
-                changed = true;
-            }
-        } else {
-            let mut best_c = 0usize;
-            let mut best_loss = scores[0];
-            for c in 1..k {
-                if scores[c] < best_loss {
-                    best_loss = scores[c];
-                    best_c = c;
-                }
-            }
-            map[p] = best_c as u8;
-        }
-    }
-    changed
-}
-
-#[allow(clippy::too_many_arguments)]
-#[inline]
-fn dispatch_assign_kl(
-    cnt256: &[[u32; 256]; 256],
-    active: &[usize],
-    nz_sym: &[u8; 65536],
-    nz_off: &[u32; 257],
-    k: usize,
-    log_q: &[[f32; 64]; 256],
-    ctot: Option<&[u32; 64]>,
-    map: &mut [u8; 256],
-) -> bool {
-    match k {
-        4 => assign_kl_rows::<4>(cnt256, active, nz_sym, nz_off, log_q, ctot, map),
-        8 => assign_kl_rows::<8>(cnt256, active, nz_sym, nz_off, log_q, ctot, map),
-        16 => assign_kl_rows::<16>(cnt256, active, nz_sym, nz_off, log_q, ctot, map),
-        32 => assign_kl_rows::<32>(cnt256, active, nz_sym, nz_off, log_q, ctot, map),
-        64 => assign_kl_rows::<64>(cnt256, active, nz_sym, nz_off, log_q, ctot, map),
-        _ => assign_kl_rows_dyn(cnt256, active, nz_sym, nz_off, k, log_q, ctot, map),
-    }
-}
-
-/// Row sets `KlWork` remembers: a price update clusters the raw literals of its block, their
-/// differences to the last match and its order-2 states.
-const KL_MEMO_SETS: usize = 3;
 
 /// Working memory of the KL clustering, one per `LitModeHistScratch`.
 pub(super) struct KlWork {
-    log_q: Box<[[f32; 64]; 256]>,
+    scores: KlScores,
     /// The tables of the previous block. Allocated by the first clustering matched to some.
     hist: Option<Box<KlHistory>>,
-    /// What the last price updates clustered against `hist`, the latest rows last. A block is
-    /// coded from the parse its last price update counted, so its emission clusters the same
-    /// rows and finds the maps here. A map is used only if every input of `kl_means_prepared`
-    /// is equal, value by value.
-    memo: Vec<KlMemoSet>,
-    /// Set during a price update, which stores its maps in `memo`. No map depends on it.
-    pub(super) recording: bool,
-    /// Maps taken from `memo`.
-    #[cfg(test)]
-    hits: usize,
 }
 
 impl KlWork {
     pub(super) fn new() -> Self {
         Self {
-            log_q: vec![[0.0f32; 64]; 256].into_boxed_slice().try_into().expect("256 rows"),
+            scores: KlScores::new(),
             hist: None,
-            memo: Vec::new(),
-            recording: false,
-            #[cfg(test)]
-            hits: 0,
         }
     }
 
-    /// Makes `(pb, rows)` the history. Maps made for another one are forgotten.
+    /// Makes `(pb, rows)` the history.
     fn set_history(&mut self, pb: &[u8; 64], rows: &[[u16; 256]; 64]) -> &mut KlHistory {
         let hist = self.hist.get_or_insert_with(KlHistory::new);
-        if hist.set(pb, rows) {
-            for set in &mut self.memo {
-                set.maps.clear();
-            }
-        }
+        hist.set(pb, rows);
         hist
-    }
-
-    /// Puts the memo set of these rows last. If there is none, a price update adds it in
-    /// place of the oldest; any other caller gets `false`.
-    fn find_set(
-        &mut self,
-        cnt256: &[[u32; 256]; 256],
-        prev_tot: &[u32; 256],
-        (prev_pb, prev_rows): (&[u8; 64], &[[u16; 256]; 64]),
-    ) -> bool {
-        if self.memo.is_empty() && !self.recording {
-            return false;
-        }
-        self.set_history(prev_pb, prev_rows);
-        if let Some(at) = self.memo.iter().position(|set| set.holds(cnt256, prev_tot)) {
-            self.memo[at..].rotate_left(1);
-        } else if self.recording {
-            let mut set = if self.memo.len() < KL_MEMO_SETS {
-                KlMemoSet::new()
-            } else {
-                self.memo.remove(0)
-            };
-            set.fill(cnt256, prev_tot);
-            self.memo.push(set);
-        } else {
-            return false;
-        }
-        true
-    }
-}
-
-/// The rows of one clustering, and the maps found for them. Without maps it holds nothing.
-struct KlMemoSet {
-    tots: [u32; 256],
-    /// The counts of the rows with a total; 255 stands for any count from there on.
-    low: Box<[[u8; 256]; 256]>,
-    /// The counts the 255s of `low` stand for, in order: one per 255 literals at most.
-    high: Vec<u32>,
-    /// One map for each `k`.
-    maps: Vec<KlMemoMap>,
-}
-
-struct KlMemoMap {
-    k: usize,
-    max_iters: usize,
-    init: Option<[u8; 256]>,
-    map: [u8; 256],
-}
-
-impl KlMemoSet {
-    fn new() -> Self {
-        Self {
-            tots: [0; 256],
-            low: vec![[0u8; 256]; 256].into_boxed_slice().try_into().expect("256 rows"),
-            high: Vec::new(),
-            maps: Vec::new(),
-        }
-    }
-
-    fn fill(&mut self, cnt256: &[[u32; 256]; 256], prev_tot: &[u32; 256]) {
-        self.maps.clear();
-        self.tots = *prev_tot;
-        self.high.clear();
-        let lits: usize = prev_tot.iter().map(|&tot| tot as usize).sum();
-        reserve_total(&mut self.high, lits / 255);
-        for p in 0..256 {
-            if prev_tot[p] == 0 {
-                continue;
-            }
-            let mut max = 0u32;
-            for (low, &c) in self.low[p].iter_mut().zip(&cnt256[p]) {
-                *low = c.min(255) as u8;
-                max = max.max(c);
-            }
-            if max >= 255 {
-                self.high.extend(cnt256[p].iter().filter(|&&c| c >= 255));
-            }
-        }
-    }
-
-    /// Whether the set holds exactly these rows. Rows without a total are not read, as in
-    /// the clustering.
-    fn holds(&self, cnt256: &[[u32; 256]; 256], prev_tot: &[u32; 256]) -> bool {
-        if self.maps.is_empty() || self.tots != *prev_tot {
-            return false;
-        }
-        let mut high = self.high.iter();
-        for p in 0..256 {
-            if prev_tot[p] == 0 {
-                continue;
-            }
-            let (mut diff, mut max) = (0u32, 0u32);
-            for (&low, &c) in self.low[p].iter().zip(&cnt256[p]) {
-                diff |= c.min(255) ^ u32::from(low);
-                max = max.max(c);
-            }
-            if diff != 0 {
-                return false;
-            }
-            if max >= 255 {
-                let mut counts = cnt256[p].iter().filter(|&&c| c >= 255);
-                if !counts.all(|c| high.next() == Some(c)) {
-                    return false;
-                }
-            }
-        }
-        true
-    }
-
-    fn map(&self, k: usize, max_iters: usize, init: Option<&[u8; 256]>) -> Option<&[u8; 256]> {
-        let known = self.maps.iter().find(|m| m.k == k)?;
-        (known.max_iters == max_iters && known.init.as_ref() == init).then_some(&known.map)
-    }
-
-    fn keep(&mut self, k: usize, max_iters: usize, init: Option<&[u8; 256]>, map: &[u8; 256]) {
-        self.maps.retain(|m| m.k != k);
-        self.maps.push(KlMemoMap { k, max_iters, init: init.copied(), map: *map });
     }
 }
 
@@ -351,27 +303,12 @@ pub(super) fn kl_means_prepared(
     map_out: &mut [u8; 256],
 ) {
     debug_assert!((2..=64).contains(&k));
-    // The memo compares the counts only, so the lists have to be the ones of these counts.
-    debug_assert!(active.iter().all(|&p| {
-        let listed = &nz_sym[nz_off[p] as usize..nz_off[p + 1] as usize];
-        listed.iter().copied().eq((0..=255).filter(|&s| cnt256[p][usize::from(s)] != 0))
-    }));
     if active.is_empty() {
         map_out.fill(0);
         return;
     }
-    let in_memo = prev.is_some_and(|prev| work.find_set(cnt256, prev_tot, prev));
-    if in_memo {
-        if let Some(map) = work.memo.last().and_then(|set| set.map(k, max_iters, init_map)) {
-            *map_out = *map;
-            #[cfg(test)]
-            {
-                work.hits += 1;
-            }
-            return;
-        }
-    }
-    let log_q = &mut *work.log_q;
+    let rows = KlRows { cnt256, nz_sym, nz_off };
+    let scores = &mut work.scores;
     let mut map = [0u8; 256];
     if let Some(im) = init_map {
         for p in 0..256 {
@@ -379,92 +316,74 @@ pub(super) fn kl_means_prepared(
             map[p] = if v < k { v as u8 } else { (v % k) as u8 };
         }
     } else {
+        // The heaviest rows are the first clusters. Every other row joins the closest.
         let used_k = k.min(active.len());
-        for (c, &seed_p) in active[..used_k].iter().enumerate() {
-            map[seed_p] = c as u8;
-            fill_kl_col(&cnt256[seed_p], prev_tot[seed_p], c, log_q);
+        let (seeds, others) = active.split_at(used_k);
+        let ids: [u8; 64] = core::array::from_fn(|c| c as u8);
+        scores.price(rows, others, &ids[..used_k], |c| (&cnt256[seeds[c]], prev_tot[seeds[c]]));
+        for (c, &p) in seeds.iter().enumerate() {
+            map[p] = c as u8;
         }
-        dispatch_assign_kl(cnt256, &active[used_k..], nz_sym, nz_off, used_k, log_q, None, &mut map);
+        for (i, &p) in others.iter().enumerate() {
+            map[p] = scores.best(i, used_k, 0) as u8;
+        }
     }
 
-    let mut ctot = [0u32; 64];
-    let mut converged = false;
+    for row in &mut ccnt[..k] {
+        row.fill(0);
+    }
+    let mut clusters = KlClusters { counts: ccnt, tots: [0; 64], members: [0; 64], stale: 0 };
+    for &p in active {
+        clusters.add(usize::from(map[p]), prev_tot[p], rows.get(p));
+    }
+    // The first round prices every cluster, with or without rows.
+    clusters.stale = u64::MAX >> (64 - k);
+    // The rows that changed cluster in the last round, with the cluster they left.
+    let mut moved = [(0u8, 0u8); 256];
+    let mut n_moved = 0usize;
     for _ in 0..max_iters {
-        for row in &mut ccnt[..k] {
-            row.fill(0);
-        }
-        ctot[..k].fill(0);
-        let mut members = [0usize; 64];
-        for &p in active {
-            let c = map[p] as usize;
-            members[c] += 1;
-            ctot[c] += prev_tot[p];
-            let nz = &nz_sym[nz_off[p] as usize..nz_off[p + 1] as usize];
-            let src = &cnt256[p];
-            let dst = &mut ccnt[c];
-            for &sym in nz {
-                dst[sym as usize] += src[sym as usize];
-            }
-        }
+        clusters.follow(&moved[..n_moved], &map, prev_tot, rows);
+        n_moved = 0;
         if active.len() >= k {
             for c in 0..k {
-                if members[c] == 0 {
-                    if let Some(&donor_p) = active.iter().find(|&&p| members[map[p] as usize] > 1) {
-                        let old_c = map[donor_p] as usize;
-                        members[old_c] -= 1;
-                        ctot[old_c] -= prev_tot[donor_p];
-                        let nz = &nz_sym[nz_off[donor_p] as usize..nz_off[donor_p + 1] as usize];
-                        let src = &cnt256[donor_p];
-                        for &sym in nz {
-                            let s = sym as usize;
-                            let cnt = src[s];
-                            ccnt[old_c][s] -= cnt;
-                            ccnt[c][s] += cnt;
-                        }
-                        map[donor_p] = c as u8;
-                        members[c] = 1;
-                        ctot[c] = prev_tot[donor_p];
+                if clusters.members[c] == 0 {
+                    let donor =
+                        active.iter().find(|&&p| clusters.members[usize::from(map[p])] > 1);
+                    if let Some(&p) = donor {
+                        clusters.remove(usize::from(map[p]), prev_tot[p], rows.get(p));
+                        clusters.add(c, prev_tot[p], rows.get(p));
+                        map[p] = c as u8;
                     }
                 }
             }
         }
-        for c in 0..k {
-            if ctot[c] == 0 {
-                for s in 0..256 {
-                    log_q[s][c] = 1e6f32;
-                }
-            } else {
-                fill_kl_col(&ccnt[c], ctot[c], c, log_q);
+        // Only the clusters that changed cost something else than in the last round.
+        let used = (0..k).filter(|&c| clusters.tots[c] != 0).fold(0u64, |set, c| set | 1 << c);
+        let mut list = [0u8; 64];
+        for &c in list_clusters(clusters.stale & !used, &mut list) {
+            for bits in &mut scores.bits[..active.len()] {
+                bits[usize::from(c)] = f32::INFINITY;
             }
         }
-        if !dispatch_assign_kl(cnt256, active, nz_sym, nz_off, k, log_q, Some(&ctot), &mut map) {
-            converged = true;
+        let stale = list_clusters(clusters.stale & used, &mut list);
+        scores.price(rows, active, stale, |c| (&clusters.counts[c], clusters.tots[c]));
+        clusters.stale = 0;
+        for (i, &p) in active.iter().enumerate() {
+            let best = scores.best(i, k, usize::from(map[p])) as u8;
+            if best != map[p] {
+                moved[n_moved] = (p as u8, map[p]);
+                n_moved += 1;
+                map[p] = best;
+            }
+        }
+        if n_moved == 0 {
             break;
         }
     }
     if let Some((prev_pb, prev_rows)) = prev {
-        if !converged {
-            for row in &mut ccnt[..k] {
-                row.fill(0);
-            }
-            ctot[..k].fill(0);
-            for &p in active {
-                let c = map[p] as usize;
-                ctot[c] += prev_tot[p];
-                let nz = &nz_sym[nz_off[p] as usize..nz_off[p + 1] as usize];
-                let src = &cnt256[p];
-                let dst = &mut ccnt[c];
-                for &sym in nz {
-                    dst[sym as usize] += src[sym as usize];
-                }
-            }
-        }
-        relabel_kl_clusters(&mut map, ccnt, &ctot, k, work.set_history(prev_pb, prev_rows));
-    }
-    if in_memo && work.recording {
-        if let Some(set) = work.memo.last_mut() {
-            set.keep(k, max_iters, init_map, &map);
-        }
+        clusters.follow(&moved[..n_moved], &map, prev_tot, rows);
+        let tots = clusters.tots;
+        relabel_kl_clusters(&mut map, ccnt, &tots, k, work.set_history(prev_pb, prev_rows));
     }
     *map_out = map;
 }
@@ -502,16 +421,15 @@ impl KlHistory {
         hist
     }
 
-    /// Takes over the tables, and returns whether they differ from the ones it had.
-    fn set(&mut self, pb: &[u8; 64], rows: &[[u16; 256]; 64]) -> bool {
+    /// Takes over the tables.
+    fn set(&mut self, pb: &[u8; 64], rows: &[[u16; 256]; 64]) {
         if self.pb == *pb && self.rows == *rows {
-            return false;
+            return;
         }
         self.pb = *pb;
         self.rows = *rows;
         #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
         self.lanes.clear();
-        true
     }
 }
 
@@ -1375,169 +1293,6 @@ mod tests {
         }
     }
 
-    /// The inputs of a clustering.
-    #[derive(Clone)]
-    struct Job {
-        cnt: Box<[[u32; 256]; 256]>,
-        tot: [u32; 256],
-        k: usize,
-        max_iters: usize,
-        init: Option<[u8; 256]>,
-        pb: [u8; 64],
-        tables: Box<[[u16; 256]; 64]>,
-    }
-
-    impl Job {
-        /// Rows around 24 different ones, all but every ninth, and tables for these in
-        /// another order. Each row has counts below, at and above 255.
-        fn new(seed: u64) -> Self {
-            let mut rng = Rng(seed);
-            let kinds: [[u32; 256]; 24] = core::array::from_fn(|_| rng.row(70, 40));
-            let mut cnt = boxed_zero_2d_u32::<256>();
-            for (p, row) in cnt.iter_mut().enumerate().filter(|(p, _)| p % 9 != 8) {
-                let kind = &kinds[p * 5 % 24];
-                *row = core::array::from_fn(|s| kind[s] * (1 + rng.below(3)));
-                row[..6].copy_from_slice(&[254, 255, 256, 700 + rng.below(50), 9, 9]);
-            }
-            let tables = core::array::from_fn(|j| table(&cnt[(j * 11 + 1) % 256]));
-            Self {
-                tot: core::array::from_fn(|p| cnt[p].iter().sum()),
-                cnt,
-                k: 16,
-                max_iters: 6,
-                init: None,
-                pb: [10; 64],
-                tables: Box::new(tables),
-            }
-        }
-
-        fn run(&self, work: &mut KlWork) -> [u8; 256] {
-            let mut nz_sym = Box::new([0u8; 65536]);
-            let (mut nz_off, mut order) = ([0u32; 257], [0usize; 256]);
-            let n = prepare_kl_rows(&self.cnt, &self.tot, &mut nz_sym, &mut nz_off, &mut order);
-            let mut map = [0; 256];
-            kl_means_prepared(
-                &self.cnt,
-                &self.tot,
-                &order[..n],
-                &nz_sym,
-                &nz_off,
-                self.k,
-                self.max_iters,
-                self.init.as_ref(),
-                Some((&self.pb, &self.tables)),
-                &mut boxed_zero_2d_u32::<64>(),
-                work,
-                &mut map,
-            );
-            map
-        }
-
-        fn record(&self, work: &mut KlWork) {
-            work.recording = true;
-            self.run(work);
-            work.recording = false;
-        }
-    }
-
-    #[test]
-    fn a_known_map_answers_the_same_inputs_only() {
-        let job = Job::new(1);
-        let map = job.run(&mut KlWork::new());
-        let mut work = KlWork::new();
-        job.run(&mut work);
-        assert!(work.memo.is_empty(), "only price updates store maps");
-        job.record(&mut work);
-        assert_eq!((job.run(&mut work), work.hits), (map, 1));
-
-        // Counts of rows without a total are left over from other blocks.
-        let mut other = job.clone();
-        other.cnt[8][77] = 5;
-        assert_eq!((other.run(&mut work), work.hits), (map, 2));
-
-        type Change = fn(&mut Job);
-        let changes: [(&str, Change); 14] = [
-            ("two small counts", |j| {
-                j.cnt[20][4] += 1;
-                j.cnt[20][5] -= 1;
-            }),
-            ("two counts next to 255", |j| {
-                j.cnt[20][0] += 1;
-                j.cnt[20][1] -= 1;
-            }),
-            ("two counts above 255", |j| {
-                j.cnt[20][2] += 1;
-                j.cnt[20][3] -= 1;
-            }),
-            ("the same counts at other symbols", |j| j.cnt[255].swap(2, 3)),
-            ("two rows", |j| {
-                j.cnt.swap(30, 31);
-                j.tot.swap(30, 31);
-            }),
-            ("a row and its total", |j| {
-                j.cnt[0][255] += 1;
-                j.tot[0] += 1;
-            }),
-            ("one row more", |j| (j.cnt[8][4], j.tot[8]) = (9, 9)),
-            ("one row less", |j| j.tot[255] = 0),
-            ("k", |j| j.k = 17),
-            ("the iterations", |j| j.max_iters = 1),
-            ("a first map", |j| j.init = Some([3; 256])),
-            ("the precision of a table", |j| j.pb[5] = 12),
-            ("a table in use", |j| j.tables[0].swap(2, 3)),
-            // Slots past `k` cannot matter, but nothing has to know that.
-            ("a table out of use", |j| j.tables[63][255] ^= 1),
-        ];
-        for (name, change) in changes {
-            let mut other = job.clone();
-            change(&mut other);
-            let mut work = KlWork::new();
-            job.record(&mut work);
-            assert_eq!(other.run(&mut work), other.run(&mut KlWork::new()), "{name}");
-            assert_eq!(work.hits, 0, "{name}");
-            // The map is there until the history changes, and does not return with it.
-            assert_eq!(job.run(&mut work), map, "{name}");
-            let same_history = job.pb == other.pb && job.tables == other.tables;
-            assert_eq!(work.hits, usize::from(same_history), "{name}");
-        }
-
-        let mut warm = job.clone();
-        warm.init = Some(core::array::from_fn(|p| (p % 16) as u8));
-        let mut work = KlWork::new();
-        warm.record(&mut work);
-        let mut other = warm.clone();
-        other.init.as_mut().expect("init")[255] ^= 1;
-        for job in [&other, &job] {
-            assert_eq!((job.run(&mut work), work.hits), (job.run(&mut KlWork::new()), 0));
-        }
-        assert_eq!((warm.run(&mut work), work.hits), (warm.run(&mut KlWork::new()), 1));
-    }
-
-    #[test]
-    fn the_last_row_sets_are_kept() {
-        let first = Job::new(2);
-        let jobs: Vec<Job> = (0..KL_MEMO_SETS as u64 + 2)
-            .map(|i| Job { tables: first.tables.clone(), ..Job::new(3 + i) })
-            .collect();
-        let with_k = |job: &Job, k: usize| Job { k, ..job.clone() };
-        let mut work = KlWork::new();
-        for job in &jobs {
-            for k in [16, 32, 64, 32] {
-                with_k(job, k).record(&mut work);
-            }
-        }
-        assert_eq!(work.memo.len(), KL_MEMO_SETS);
-        assert!(work.memo.iter().all(|set| set.maps.len() == 3));
-        for (i, job) in jobs.iter().enumerate() {
-            for k in [64, 16, 32] {
-                let job = with_k(job, k);
-                work.hits = 0;
-                assert_eq!(job.run(&mut work), job.run(&mut KlWork::new()), "job {i}, k {k}");
-                assert_eq!(work.hits, usize::from(i >= 2), "job {i}, k {k}");
-            }
-        }
-    }
-
     #[test]
     fn workers_code_chunks_as_if_alone() {
         // Three blocks or more. The first ones are coded after a price update of their own.
@@ -1556,7 +1311,7 @@ mod tests {
             .collect();
         for level in [6, 9] {
             let opt_blk = 128 << 10;
-            let opts = ChunkOpts { level, allow_replay: false, bcj: false, text: false, opt_blk };
+            let opts = ChunkOpts { level, allow_replay: false, bcj: false, opt_blk };
             let code = |chunk: &[u8], state: &mut WorkerEncState| {
                 let mut out = Vec::new();
                 compress_chunk(chunk, opts, &mut out, state, &mut Vec::new());
@@ -1573,12 +1328,399 @@ mod tests {
                             let same = code(&chunks[i], &mut state) == alone[i];
                             assert!(same, "level {level}, chunk {i}");
                         }
-                        let WorkerEncState::Opt(st) = &state else { panic!("level {level}") };
-                        let work = &st.bb.hist_scratch.as_ref().expect("scratch").kl_work;
-                        assert!(work.hits >= 6, "level {level}: {} maps taken", work.hits);
                     });
                 }
             });
+        }
+    }
+
+    /// The clustering this module replaced, as it was, up to the relabeling.
+    #[allow(clippy::collapsible_if, clippy::needless_range_loop)]
+    mod reference {
+        use super::*;
+
+        pub(super) fn prepare_kl_rows(
+            cnt256: &[[u32; 256]; 256],
+            prev_tot: &[u32; 256],
+            nz_sym: &mut [u8; 65536],
+            nz_off: &mut [u32; 257],
+            order: &mut [usize; 256],
+        ) -> usize {
+            let mut n_nz = 0usize;
+            let mut n_active = 0usize;
+            for p in 0..256 {
+                nz_off[p] = n_nz as u32;
+                if prev_tot[p] != 0 {
+                    order[n_active] = p;
+                    n_active += 1;
+                    for (sym, &c) in cnt256[p].iter().enumerate() {
+                        if c != 0 {
+                            nz_sym[n_nz] = sym as u8;
+                            n_nz += 1;
+                        }
+                    }
+                }
+            }
+            nz_off[256] = n_nz as u32;
+            order[..n_active].sort_unstable_by(|&a, &b| prev_tot[b].cmp(&prev_tot[a]).then(a.cmp(&b)));
+            n_active
+        }
+
+        #[inline]
+        fn fill_kl_col(cnt_row: &[u32; 256], tot: u32, col: usize, log_q: &mut [[f32; 64]; 256]) {
+            // -log2(1e-4) in bits; avoids calling log2 on zero entries inside the inner loop.
+            const NEG_LOG2_EPS: f64 = 13.287_712_379_549_449;
+            let log_denom = (f64::from(tot) + 256e-4).log2();
+            let zero_v = (log_denom + NEG_LOG2_EPS) as f32;
+            for (s, &c) in cnt_row.iter().enumerate() {
+                log_q[s][col] = if c == 0 {
+                    zero_v
+                } else {
+                    let lc = if c <= 4096 { log2_u16(c as u16) } else { f64::from(c).log2() };
+                    (log_denom - lc) as f32
+                };
+            }
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn assign_kl_rows<const K: usize>(
+            cnt256: &[[u32; 256]; 256],
+            active: &[usize],
+            nz_sym: &[u8; 65536],
+            nz_off: &[u32; 257],
+            log_q: &[[f32; 64]; 256],
+            ctot: Option<&[u32; 64]>,
+            map: &mut [u8; 256],
+        ) -> bool {
+            let mut changed = false;
+            for &p in active {
+                let nz = &nz_sym[nz_off[p] as usize..nz_off[p + 1] as usize];
+                let row = &cnt256[p];
+                let mut scores = [0.0f32; K];
+                for &sym in nz {
+                    let cf = row[sym as usize] as f32;
+                    let q = &log_q[sym as usize][..K];
+                    for c in 0..K {
+                        scores[c] += cf * q[c];
+                    }
+                }
+                if let Some(ct) = ctot {
+                    let mut best_c = map[p] as usize;
+                    let mut best_loss = scores[best_c];
+                    for c in 0..K {
+                        if ct[c] != 0 && scores[c] < best_loss {
+                            best_loss = scores[c];
+                            best_c = c;
+                        }
+                    }
+                    if best_c != map[p] as usize {
+                        map[p] = best_c as u8;
+                        changed = true;
+                    }
+                } else {
+                    let mut best_c = 0usize;
+                    let mut best_loss = scores[0];
+                    for c in 1..K {
+                        if scores[c] < best_loss {
+                            best_loss = scores[c];
+                            best_c = c;
+                        }
+                    }
+                    map[p] = best_c as u8;
+                }
+            }
+            changed
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn assign_kl_rows_dyn(
+            cnt256: &[[u32; 256]; 256],
+            active: &[usize],
+            nz_sym: &[u8; 65536],
+            nz_off: &[u32; 257],
+            k: usize,
+            log_q: &[[f32; 64]; 256],
+            ctot: Option<&[u32; 64]>,
+            map: &mut [u8; 256],
+        ) -> bool {
+            let mut changed = false;
+            for &p in active {
+                let nz = &nz_sym[nz_off[p] as usize..nz_off[p + 1] as usize];
+                let row = &cnt256[p];
+                let mut scores = [0.0f32; 64];
+                for &sym in nz {
+                    let cf = row[sym as usize] as f32;
+                    let q = &log_q[sym as usize][..k];
+                    for c in 0..k {
+                        scores[c] += cf * q[c];
+                    }
+                }
+                if let Some(ct) = ctot {
+                    let mut best_c = map[p] as usize;
+                    let mut best_loss = scores[best_c];
+                    for c in 0..k {
+                        if ct[c] != 0 && scores[c] < best_loss {
+                            best_loss = scores[c];
+                            best_c = c;
+                        }
+                    }
+                    if best_c != map[p] as usize {
+                        map[p] = best_c as u8;
+                        changed = true;
+                    }
+                } else {
+                    let mut best_c = 0usize;
+                    let mut best_loss = scores[0];
+                    for c in 1..k {
+                        if scores[c] < best_loss {
+                            best_loss = scores[c];
+                            best_c = c;
+                        }
+                    }
+                    map[p] = best_c as u8;
+                }
+            }
+            changed
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        #[inline]
+        fn dispatch_assign_kl(
+            cnt256: &[[u32; 256]; 256],
+            active: &[usize],
+            nz_sym: &[u8; 65536],
+            nz_off: &[u32; 257],
+            k: usize,
+            log_q: &[[f32; 64]; 256],
+            ctot: Option<&[u32; 64]>,
+            map: &mut [u8; 256],
+        ) -> bool {
+            match k {
+                4 => assign_kl_rows::<4>(cnt256, active, nz_sym, nz_off, log_q, ctot, map),
+                8 => assign_kl_rows::<8>(cnt256, active, nz_sym, nz_off, log_q, ctot, map),
+                16 => assign_kl_rows::<16>(cnt256, active, nz_sym, nz_off, log_q, ctot, map),
+                32 => assign_kl_rows::<32>(cnt256, active, nz_sym, nz_off, log_q, ctot, map),
+                64 => assign_kl_rows::<64>(cnt256, active, nz_sym, nz_off, log_q, ctot, map),
+                _ => assign_kl_rows_dyn(cnt256, active, nz_sym, nz_off, k, log_q, ctot, map),
+            }
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub(super) fn kl_means(
+            cnt256: &[[u32; 256]; 256],
+            prev_tot: &[u32; 256],
+            active: &[usize],
+            nz_sym: &[u8; 65536],
+            nz_off: &[u32; 257],
+            k: usize,
+            max_iters: usize,
+            init_map: Option<&[u8; 256]>,
+            ccnt: &mut [[u32; 256]; 64],
+        ) -> ([u8; 256], [u32; 64]) {
+            let log_q = &mut *Box::new([[0.0f32; 64]; 256]);
+            let mut map = [0u8; 256];
+            if let Some(im) = init_map {
+                for p in 0..256 {
+                    let v = im[p] as usize;
+                    map[p] = if v < k { v as u8 } else { (v % k) as u8 };
+                }
+            } else {
+                let used_k = k.min(active.len());
+                for (c, &seed_p) in active[..used_k].iter().enumerate() {
+                    map[seed_p] = c as u8;
+                    fill_kl_col(&cnt256[seed_p], prev_tot[seed_p], c, log_q);
+                }
+                dispatch_assign_kl(cnt256, &active[used_k..], nz_sym, nz_off, used_k, log_q, None, &mut map);
+            }
+
+            let mut ctot = [0u32; 64];
+            let mut converged = false;
+            for _ in 0..max_iters {
+                for row in &mut ccnt[..k] {
+                    row.fill(0);
+                }
+                ctot[..k].fill(0);
+                let mut members = [0usize; 64];
+                for &p in active {
+                    let c = map[p] as usize;
+                    members[c] += 1;
+                    ctot[c] += prev_tot[p];
+                    let nz = &nz_sym[nz_off[p] as usize..nz_off[p + 1] as usize];
+                    let src = &cnt256[p];
+                    let dst = &mut ccnt[c];
+                    for &sym in nz {
+                        dst[sym as usize] += src[sym as usize];
+                    }
+                }
+                if active.len() >= k {
+                    for c in 0..k {
+                        if members[c] == 0 {
+                            if let Some(&donor_p) = active.iter().find(|&&p| members[map[p] as usize] > 1) {
+                                let old_c = map[donor_p] as usize;
+                                members[old_c] -= 1;
+                                ctot[old_c] -= prev_tot[donor_p];
+                                let nz = &nz_sym[nz_off[donor_p] as usize..nz_off[donor_p + 1] as usize];
+                                let src = &cnt256[donor_p];
+                                for &sym in nz {
+                                    let s = sym as usize;
+                                    let cnt = src[s];
+                                    ccnt[old_c][s] -= cnt;
+                                    ccnt[c][s] += cnt;
+                                }
+                                map[donor_p] = c as u8;
+                                members[c] = 1;
+                                ctot[c] = prev_tot[donor_p];
+                            }
+                        }
+                    }
+                }
+                for c in 0..k {
+                    if ctot[c] == 0 {
+                        for s in 0..256 {
+                            log_q[s][c] = 1e6f32;
+                        }
+                    } else {
+                        fill_kl_col(&ccnt[c], ctot[c], c, log_q);
+                    }
+                }
+                if !dispatch_assign_kl(cnt256, active, nz_sym, nz_off, k, log_q, Some(&ctot), &mut map) {
+                    converged = true;
+                    break;
+                }
+            }
+            if !converged {
+                for row in &mut ccnt[..k] {
+                    row.fill(0);
+                }
+                ctot[..k].fill(0);
+                for &p in active {
+                    let c = map[p] as usize;
+                    ctot[c] += prev_tot[p];
+                    let nz = &nz_sym[nz_off[p] as usize..nz_off[p + 1] as usize];
+                    let src = &cnt256[p];
+                    let dst = &mut ccnt[c];
+                    for &sym in nz {
+                        dst[sym as usize] += src[sym as usize];
+                    }
+                }
+            }
+            (map, ctot)
+        }
+    }
+
+    /// Runs both clusterings on the same rows and compares the lists, the maps, the counts of
+    /// the clusters and their totals. Returns the map before the relabeling.
+    fn check_clustering(
+        cnt: &[[u32; 256]; 256],
+        k: usize,
+        max_iters: usize,
+        init: Option<&[u8; 256]>,
+        work: &mut KlWork,
+        name: &str,
+    ) -> [u8; 256] {
+        let tot: [u32; 256] = core::array::from_fn(|p| cnt[p].iter().sum());
+        let (mut nz_sym, mut want_sym) = (Box::new([0u8; 65536]), Box::new([0u8; 65536]));
+        let (mut nz_off, mut want_off) = ([0u32; 257], [0u32; 257]);
+        let (mut order, mut want_order) = ([0usize; 256], [0usize; 256]);
+        let n = prepare_kl_rows(cnt, &tot, &mut nz_sym, &mut nz_off, &mut order);
+        let want_n =
+            reference::prepare_kl_rows(cnt, &tot, &mut want_sym, &mut want_off, &mut want_order);
+        assert_eq!((n, nz_off, order), (want_n, want_off, want_order), "{name}");
+        let listed = nz_off[256] as usize;
+        assert!(nz_sym[..listed] == want_sym[..listed], "{name}: symbol lists");
+        if n == 0 {
+            let mut map = [1; 256];
+            kl_means_prepared(
+                cnt, &tot, &[], &nz_sym, &nz_off, k, max_iters, init, None,
+                &mut boxed_zero_2d_u32::<64>(), work, &mut map,
+            );
+            assert_eq!(map, [0; 256], "{name}");
+            return map;
+        }
+
+        // Left over from another block.
+        let mut want_rows = Box::new([[7u32; 256]; 64]);
+        let (want, want_tots) = reference::kl_means(
+            cnt, &tot, &order[..n], &nz_sym, &nz_off, k, max_iters, init, &mut want_rows,
+        );
+        let mut alone = [0u8; 256];
+        kl_means_prepared(
+            cnt, &tot, &order[..n], &nz_sym, &nz_off, k, max_iters, init, None,
+            &mut Box::new([[9u32; 256]; 64]), work, &mut alone,
+        );
+        assert!(alone == want, "{name}: {alone:?} for {want:?}");
+
+        // With tables, both are relabeled: the counts have to be right for that.
+        let mut rng = Rng(k as u64 + 77);
+        let pb = [10u8; 64];
+        let tables: Box<[[u16; 256]; 64]> = Box::new(core::array::from_fn(|j| {
+            let row = &want_rows[(j * 5 + 3) % k];
+            if row.iter().all(|&c| c == 0) { [4; 256] } else { table(&rng.near(row, 20)) }
+        }));
+        let mut want_map = want;
+        let mut hist = KlHistory::of(&pb, &tables);
+        relabel_kl_clusters(&mut want_map, &mut want_rows, &want_tots, k, &mut hist);
+        let mut rows = Box::new([[9u32; 256]; 64]);
+        let mut map = [0u8; 256];
+        kl_means_prepared(
+            cnt, &tot, &order[..n], &nz_sym, &nz_off, k, max_iters, init, Some((&pb, &tables)),
+            &mut rows, work, &mut map,
+        );
+        assert!(map == want_map, "{name}: relabeled {map:?} for {want_map:?}");
+        assert!(rows[..k] == want_rows[..k], "{name}: counts of the clusters");
+        want
+    }
+
+    #[test]
+    fn clusterings_are_the_reference_ones() {
+        let mut rng = Rng(0x1234_5678_9ABC_DEF1);
+        type Rows = Box<[[u32; 256]; 256]>;
+        let mut sets: Vec<(&str, Rows)> = vec![("empty", boxed_zero_2d_u32::<256>())];
+        let mut add = |name, row: &mut dyn FnMut(usize) -> [u32; 256]| {
+            let mut rows = boxed_zero_2d_u32::<256>();
+            for (p, out) in rows.iter_mut().enumerate() {
+                *out = row(p);
+            }
+            sets.push((name, rows));
+        };
+        add("sparse", &mut |_| rng.row(6, 9));
+        add("dense", &mut |_| rng.row(256, 300));
+        add("large counts", &mut |p| rng.row(1 + p as u32, 70_000));
+        add("one symbol each", &mut |p| core::array::from_fn(|s| 50 * u32::from(s == p % 90)));
+        add("the last symbol only", &mut |_| core::array::from_fn(|s| u32::from(s == 255)));
+        add("equal rows", &mut |_| core::array::from_fn(|s| (s % 7) as u32));
+        // Rows and their multiples tie, or miss a tie by the rounding.
+        add("ties", &mut |p| core::array::from_fn(|s| u32::from((s + p) % 4 == 0) * (1 + p as u32 % 3)));
+        add("few rows", &mut |p| if p % 50 == 7 { rng.row(40, 30) } else { [0; 256] });
+        add("one row", &mut |p| if p == 200 { rng.row(40, 30) } else { [0; 256] });
+        for (name, noise) in [("clear kinds", 2), ("vague kinds", 40)] {
+            let kinds: Vec<_> = (0..20).map(|_| rng.row(70, 40)).collect();
+            add(name, &mut |p| rng.near(&kinds[p * 7 % 20], noise));
+        }
+
+        // One scratch for all: nothing of a clustering may reach the next.
+        let mut work = KlWork::new();
+        for (i, (name, cnt)) in sets.iter().enumerate() {
+            // The `k` in use for every set, and one other for each: all group counts.
+            let odd = [2, 7, 47, 40, 9, 3, 23, 33, 17, 31, 56, 57][i];
+            for k in [4, 8, 16, 32, 64, odd] {
+                for max_iters in [6, 1, 0] {
+                    let name = format!("{name}, k {k}, {max_iters} rounds");
+                    let cold = check_clustering(cnt, k, max_iters, None, &mut work, &name);
+                    if max_iters != 6 {
+                        continue;
+                    }
+                    // A close map, one that leaves clusters empty, one for a larger `k`.
+                    let mut near = cold;
+                    near.iter_mut().step_by(9).for_each(|c| *c = rng.below(k as u32) as u8);
+                    let few = core::array::from_fn(|p| (p % 3) as u8 % k as u8);
+                    let wide = core::array::from_fn(|p| p as u8);
+                    for init in [&near, &few, &wide] {
+                        let name = format!("{name}, warm");
+                        check_clustering(cnt, k, max_iters, Some(init), &mut work, &name);
+                    }
+                }
+            }
         }
     }
 }

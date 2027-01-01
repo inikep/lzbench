@@ -1,9 +1,11 @@
 //! Lossless repacking of MPEG-1 / MPEG-2 / MPEG-2.5 Layer III ("MP3") streams.
 //!
-//! Experiment #249 `audio-mp3-lossless-repack`. Clean-room implementation written from the
+//! Clean-room implementation written from the
 //! public bitstream description in ISO/IEC 11172-3 (MPEG-1 audio) and ISO/IEC 13818-3 (MPEG-2
 //! LSF audio): frame header, side information, scalefactor partitions, the Huffman code tables
 //! of Annex B (table B.7) and the bit reservoir (`main_data_begin`). No external code was ported.
+//! Magnitude stream separation and frequency/time/cross-channel modeling concepts are inspired
+//! by Matthias Stirner's `packMP3` (clean-room) and H.264/HEVC CABAC binarization.
 //!
 //! # What the transform does
 //!
@@ -1262,13 +1264,29 @@ impl Default for Prob {
 
 const PROB_LIMIT: u8 = 120;
 
+/// `floor(2^32 / d) + 1` for `d = n + 2`: `(x * RECIP[n]) >> 32 == x / d` for every 16-bit `x`.
+/// The product exceeds `2^32 * x / d` by at most `x`, less than the `2^32 / d` it takes to reach
+/// the next quotient. One entry per `u8`, so that the index needs no bounds check.
+static RECIP: [u32; 256] = {
+    let mut t = [0u32; 256];
+    let mut n = 0;
+    while n < t.len() {
+        t[n] = ((1u64 << 32) / (n as u64 + 2) + 1) as u32;
+        n += 1;
+    }
+    t
+};
+
 impl Prob {
+    /// `p += (target - p) / (n + 2)`, truncated toward zero, with target 65535 for a 0 bit and 0
+    /// for a 1 bit. The distance to the target is `p ^ m`: both directions shrink it by an
+    /// unsigned quotient, so the truncation needs no sign fix.
     #[inline]
     fn update(&mut self, bit: u32) {
-        let p = i32::from(self.p);
-        let t = if bit == 0 { 65535 } else { 0 };
-        let np = p + (t - p) / (i32::from(self.n) + 2);
-        self.p = np.clamp(64, 65472) as u16;
+        let m = if bit == 0 { 0xFFFF } else { 0 };
+        let x = u32::from(self.p) ^ m;
+        let q = ((u64::from(x) * u64::from(RECIP[usize::from(self.n)])) >> 32) as u32;
+        self.p = ((x - q) ^ m).clamp(64, 65472) as u16;
         if self.n < PROB_LIMIT {
             self.n += 1;
         }
@@ -1290,6 +1308,7 @@ trait BinCoder {
 }
 
 /// Range encoder (32-bit range, carry propagated through a cached byte).
+/// Carry-propagating 32-bit range coder ported from Igor Pavlov's LZMA SDK (`RangeCoder`, Public Domain).
 struct RcEnc {
     low: u64,
     range: u32,
@@ -1437,24 +1456,46 @@ fn squash(d: i32) -> i32 {
     (SQUASH_T[i] * (128 - w) + SQUASH_T[i + 1] * w + 64) >> 7
 }
 
-/// Inverse of [`squash`] on 12-bit probabilities.
-fn stretch_table() -> &'static [i16] {
-    static T: OnceLock<Vec<i16>> = OnceLock::new();
-    T.get_or_init(|| {
-        let mut t = vec![0i16; 4096];
-        let mut pi = 0usize;
-        for x in -2047..=2047 {
-            let v = squash(x) as usize;
-            for e in t.iter_mut().take(v + 1).skip(pi) {
-                *e = x as i16;
+/// [`squash`] and its inverse as tables. They are filled at the first use rather than stored in
+/// the binary, where they would add 16 KiB to every self-extracting stub.
+struct Logistic {
+    /// Logit of each 12-bit probability.
+    stretch: [i16; 4096],
+    /// [`squash`] of `index - 2048`.
+    squash: [i16; 4096],
+}
+
+impl Logistic {
+    fn get() -> &'static Logistic {
+        static T: OnceLock<Box<Logistic>> = OnceLock::new();
+        T.get_or_init(|| {
+            let mut stretch = [2047i16; 4096];
+            let mut pi = 0usize;
+            for x in -2047..=2047 {
+                let v = squash(x) as usize;
+                for e in stretch.iter_mut().take(v + 1).skip(pi) {
+                    *e = x as i16;
+                }
+                pi = pi.max(v + 1);
             }
-            pi = pi.max(v + 1);
-        }
-        for e in t.iter_mut().skip(pi) {
-            *e = 2047;
-        }
-        t
-    })
+            Box::new(Logistic {
+                stretch,
+                squash: std::array::from_fn(|i| squash(i as i32 - 2048) as i16),
+            })
+        })
+    }
+
+    /// Logit of P(bit = 1).
+    #[inline]
+    fn stretch(&self, p: &Prob) -> i32 {
+        i32::from(self.stretch[usize::from((65535 - p.p) >> 4)])
+    }
+
+    /// [`squash`] of any logit, always in 1..=4095.
+    #[inline]
+    fn squash(&self, d: i64) -> i32 {
+        i32::from(self.squash[(d.clamp(-2047, 2047) + 2048) as usize])
+    }
 }
 
 const NIN: usize = 4;
@@ -1462,6 +1503,7 @@ const MIX_LR: i32 = 24;
 const W_LIMIT: i32 = 1 << 20;
 
 /// Weight sets of the logistic mixer (16.16 fixed point).
+/// Logistic context mixer following Matt Mahoney (2005), *Adaptive Weighing of Context Models*.
 struct Mixer {
     w: Vec<[i32; NIN]>,
 }
@@ -1477,7 +1519,7 @@ impl Mixer {
 #[inline]
 fn code_mixed<C: BinCoder>(
     c: &mut C,
-    st: &[i16],
+    lg: &Logistic,
     mx: &mut Mixer,
     set: usize,
     pa: &mut Prob,
@@ -1485,15 +1527,10 @@ fn code_mixed<C: BinCoder>(
     pc: &mut Prob,
     bit: u32,
 ) -> Option<u32> {
-    let s = [
-        i32::from(st[((65535 - u32::from(pa.p)) >> 4) as usize]),
-        i32::from(st[((65535 - u32::from(pb.p)) >> 4) as usize]),
-        i32::from(st[((65535 - u32::from(pc.p)) >> 4) as usize]),
-        256,
-    ];
+    let s = [lg.stretch(pa), lg.stretch(pb), lg.stretch(pc), 256];
     let w = &mut mx.w[set];
     let dot: i64 = (0..NIN).map(|i| i64::from(w[i]) * i64::from(s[i])).sum();
-    let p1 = squash((dot >> 16).clamp(-2047, 2047) as i32).clamp(1, 4095);
+    let p1 = lg.squash(dot >> 16);
     let b = c.code_raw(((4096 - p1) << 4) as u32, bit)?;
     let err = (((b as i32) << 12) - p1) * MIX_LR;
     for i in 0..NIN {
@@ -1562,7 +1599,7 @@ impl MagModel {
     /// Codes the magnitudes of one granule/channel. The encoder passes them in `mags`; the
     /// decoder passes zeros and gets them back. `mags.len()` is the number of coded lines.
     fn code_gr<C: BinCoder>(&mut self, c: &mut C, h: &Hdr, g: &Gc, ch: usize, mags: &mut [u32]) -> Option<()> {
-        let st = stretch_table();
+        let lg = Logistic::get();
         let MagModel { za, zb, zc, oa, ob, oc, ua, ub, uc, mx, esc_len, esc_bit, prev, prev_gain } = self;
         let dg = (i32::from(g.gain) - i32::from(prev_gain[ch & 1])).clamp(-3, 3) + 3;
         prev_gain[ch & 1] = g.gain;
@@ -1628,9 +1665,9 @@ impl MagModel {
             let ic = (((short * 5 + cb) * 7 + dg) * 8 + f) * 8 + bucket8(mt);
             let set = (cls * 2 + region) * 3;
             let mut v = 0u32;
-            if code_mixed(c, st, mx, set, &mut za[ia], &mut zb[ib], &mut zc[ic], u32::from(vin > 0))? == 1 {
+            if code_mixed(c, lg, mx, set, &mut za[ia], &mut zb[ib], &mut zc[ic], u32::from(vin > 0))? == 1 {
                 v = 1;
-                if maxv > 1 && code_mixed(c, st, mx, set + 1, &mut oa[ia], &mut ob[ib], &mut oc[ic], u32::from(vin > 1))? == 1
+                if maxv > 1 && code_mixed(c, lg, mx, set + 1, &mut oa[ia], &mut ob[ib], &mut oc[ic], u32::from(vin > 1))? == 1
                 {
                     v = 2;
                     let lim = maxv.min(15);
@@ -1640,7 +1677,7 @@ impl MagModel {
                         let k = v as usize - 2;
                         let b = code_mixed(
                             c,
-                            st,
+                            lg,
                             mx,
                             set + 2,
                             &mut ua[k * 64 + f * 8 + t],
@@ -2122,9 +2159,11 @@ fn decode_run(
     if let Some(cd) = coded.as_deref_mut() {
         cd.model.reset_run();
     }
-    let mut frames: Vec<DFrame> = Vec::with_capacity(nf);
+    // A `DFrame` is far larger than the bytes of its frame: grow the table with the frames read.
+    let mut frames: Vec<DFrame> = Vec::with_capacity(nf.min(4096));
     let mut rw = BitWriter::new();
     let mut area_total = 0usize;
+    let mut run_len = 0usize;
     let mut done = 0usize;
     while done < nf {
         let cnt = block.min(nf - done);
@@ -2158,7 +2197,8 @@ fn decode_run(
             };
             area_total = area_total.checked_add(area_len)?;
             // The rebuilt frames may not exceed the declared output size.
-            if area_total > limit {
+            run_len = run_len.checked_add(h.len)?;
+            if run_len > limit {
                 return None;
             }
             match kind {
@@ -2314,7 +2354,38 @@ fn decode_run(
     Some(())
 }
 
-fn decode_inner(p: &[u8], out: &mut Vec<u8>) -> Option<()> {
+/// Reads the lengths of the streams, which must fill the rest of the input.
+fn stream_lens(c: &mut Cur) -> Option<[usize; NS]> {
+    let mut lens = [0usize; NS];
+    for l in lens.iter_mut() {
+        *l = c.usize()?;
+    }
+    let mut sum = 0usize;
+    for &l in &lens {
+        sum = sum.checked_add(l)?;
+    }
+    (sum == c.remaining()).then_some(lens)
+}
+
+/// Where `MAG` lies in the repacked stream `p` when this transform entropy-coded it
+/// ([`Layout::Coded`]). `None` for the byte layouts, and when `p` is not such a stream. It reads
+/// the headers only, so the streams may still turn out to be damaged.
+pub fn coded_mag(p: &[u8]) -> Option<std::ops::Range<usize>> {
+    let mut c = Cur::new(p);
+    if c.u8()? != FORMAT || Layout::from_u8(c.u8()?)? != Layout::Coded {
+        return None;
+    }
+    c.take(1)?; // block size
+    c.varint()?; // length of the MP3 file
+    for _ in 0..c.usize()? {
+        c.varint()?;
+    }
+    let lens = stream_lens(&mut c)?;
+    let start = c.pos + lens[..S_MAG].iter().sum::<usize>();
+    Some(start..start + lens[S_MAG])
+}
+
+fn decode_inner(p: &[u8], out: &mut Vec<u8>, max_out: usize) -> Option<()> {
     let mut c = Cur::new(p);
     if c.u8()? != FORMAT {
         return None;
@@ -2325,6 +2396,9 @@ fn decode_inner(p: &[u8], out: &mut Vec<u8>) -> Option<()> {
         return None;
     }
     let total = c.usize()?;
+    if total > max_out {
+        return None;
+    }
     let nitems = c.usize()?;
     if nitems > c.remaining() {
         return None;
@@ -2334,17 +2408,7 @@ fn decode_inner(p: &[u8], out: &mut Vec<u8>) -> Option<()> {
         let v = c.varint()?;
         items.push((v & 1 == 1, usize::try_from(v >> 1).ok()?));
     }
-    let mut lens = [0usize; NS];
-    for l in lens.iter_mut() {
-        *l = c.usize()?;
-    }
-    let mut sum = 0usize;
-    for &l in &lens {
-        sum = sum.checked_add(l)?;
-    }
-    if sum != c.remaining() {
-        return None;
-    }
+    let lens = stream_lens(&mut c)?;
     let mut pos = c.pos;
     let mut streams: Vec<&[u8]> = Vec::with_capacity(NS);
     for &l in &lens {
@@ -2387,8 +2451,13 @@ fn decode_inner(p: &[u8], out: &mut Vec<u8>) -> Option<()> {
 
 /// Restores the original MP3 bytes. Returns `false` on malformed input (`out` is then cleared).
 pub fn decode(p: &[u8], out: &mut Vec<u8>) -> bool {
+    decode_bounded(p, out, usize::MAX)
+}
+
+/// [`decode`] for at most `max_out` bytes: a stream that announces more is refused.
+pub fn decode_bounded(p: &[u8], out: &mut Vec<u8>, max_out: usize) -> bool {
     out.clear();
-    if decode_inner(p, out).is_some() {
+    if decode_inner(p, out, max_out).is_some() {
         true
     } else {
         out.clear();
@@ -2399,5 +2468,58 @@ pub fn decode(p: &[u8], out: &mut Vec<u8>) -> bool {
 /// True when `p` decodes exactly to `want`.
 pub fn decodes_to(p: &[u8], want: &[u8]) -> bool {
     let mut out = Vec::with_capacity(want.len());
-    decode(p, &mut out) && out == want
+    decode_bounded(p, &mut out, want.len()) && out == want
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `Prob::update` before the reciprocal table: a signed division, truncated toward zero.
+    fn update_by_division(s: Prob, bit: u32) -> Prob {
+        let p = i32::from(s.p);
+        let t = if bit == 0 { 65535 } else { 0 };
+        let np = p + (t - p) / (i32::from(s.n) + 2);
+        Prob { p: np.clamp(64, 65472) as u16, n: if s.n < PROB_LIMIT { s.n + 1 } else { s.n } }
+    }
+
+    #[test]
+    fn prob_update_equals_the_division_for_every_state() {
+        for n in 0..=PROB_LIMIT {
+            for p in 0..=u16::MAX {
+                for bit in 0..=1 {
+                    let old = Prob { p, n };
+                    let mut new = old;
+                    new.update(bit);
+                    let want = update_by_division(old, bit);
+                    assert_eq!((new.p, new.n), (want.p, want.n), "p {p} n {n} bit {bit}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn squash_table_equals_the_interpolation() {
+        let lg = Logistic::get();
+        for d in -2050..=2050 {
+            // What `code_mixed` computed before the table.
+            let want = squash(d.clamp(-2047, 2047)).clamp(1, 4095);
+            assert_eq!(lg.squash(i64::from(d)), want, "d {d}");
+            assert_eq!(squash(d), want, "saturation at d {d}");
+        }
+        // The mixer can go far past the table.
+        for d in [i64::MIN, -(1 << 33), 1 << 33, i64::MAX] {
+            assert_eq!(lg.squash(d), if d < 0 { 1 } else { 4095 }, "d {d}");
+        }
+    }
+
+    #[test]
+    fn stretch_table_is_the_first_logit_that_reaches_the_probability() {
+        let lg = Logistic::get();
+        for p in 0..=u16::MAX {
+            let v = i32::from((65535 - p) >> 4);
+            let want = (-2047..=2047).find(|&x| squash(x) >= v).unwrap_or(2047);
+            assert_eq!(lg.stretch(&Prob { p, n: 0 }), want, "p {p}");
+        }
+    }
 }

@@ -4,6 +4,25 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Zero-dependency core compression primitives, memory budgeting, huge-page arenas, runtime SIMD kernels, and stream descriptors for UltraZip v2"
+description = "Zero-dependency core compression primitives, memory budgeting, huge-page arenas, SIMD kernels, and stream descriptors for UltraZip v2"
 
 [dependencies]
+
+# Rules for `cargo clippy`. A crate gets this table once it breaks none of them, so that a new
+# warning is worth reading. In `[workspace.lints]`, cargo itself would warn about every crate that
+# does not follow them yet, the libraries of `../libs` included.
+[lints.clippy]
+# Every `unsafe` block says why it is sound.
+undocumented_unsafe_blocks = "warn"
+# Every `unsafe` function says what its caller must ensure.
+missing_safety_doc = "warn"
+# A panic aborts the release programs: a damaged archive must end in an error. Test functions and
+# modules are free (`clippy.toml`).
+unwrap_used = "warn"
+expect_used = "warn"
+# The same input gives the same archive, so the order of a hash map must not reach it.
+iter_over_hash_type = "warn"
+# Nothing unfinished in a release.
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"

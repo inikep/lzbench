@@ -2,6 +2,8 @@
 // dense window of a long chunk (up to 128 MiB), whose tree walks `BlockSearch` overlaps,
 // plus PriceModel for iterative optimal DP with dynamic top-63 order-1 literal contexts,
 // short-rep (ml=1 at rep0), and 4-context lenToPosState offset slots.
+// Binary-tree matchfinder (`Bt4`) and `lenToPosState`/`short_rep` model adapted from Igor
+// Pavlov's LZMA SDK (Public Domain).
 // Ported from C++ src/lz/bt_opt.h.
 
 use core::mem::MaybeUninit;
@@ -50,15 +52,15 @@ pub(super) fn prefetch_t0(p: *const u8) {
 
 /// Largest distance a match may have: a distance minus one fits the 27 bits of a match word.
 const MAX_DIST: usize = 1 << 27;
-/// Dense window of a long level-8 chunk: past it, the sampled tiers take over.
+/// Dense window of a long level 6 or 7 chunk with sampled tiers.
 const HIER_DENSE: u32 = 4 << 20;
-/// Levels whose window is at most this (5..=7) keep one dense tree over their whole window
+/// Levels whose window is at most this (6 and 7) keep one dense tree over their whole window
 /// on chunks of any length: on 64 MiB segments it codes smaller and faster than a 4 MiB
-/// tree plus sampled tiers (universal-v2 tar, 16 threads: L5 -0.03% size / -19% time,
+/// tree plus sampled tiers (universal-v2 tar, 16 threads:
 /// L6 -0.06% / -10%, L7 -0.09% / -4%), for more memory per worker.
 const FULL_DENSE_MAX: u32 = 32 << 20;
-/// Dense window of a long level-9 chunk (`far == true`): monotonic above 16 MiB so `table_bytes`
-/// never drops with length and 64 MiB segments keep full 2 MiB blocks under the 512 MiB ceiling.
+/// Dense window of a long level 8 or 9 chunk with sampled tiers (`far == true`).
+/// The table size grows monotonically above 16 MiB.
 const HIER_DENSE_L9: u32 = 16 << 20;
 /// Tier 2 covers the distances from the dense window to this far past it; tier 3 the rest.
 const MID_SPAN: usize = 12 << 20;
@@ -99,7 +101,7 @@ const EQUAL_SPAN: usize = 32;
 
 /// Length of the common prefix of `a` and `b`.
 #[inline]
-fn common_prefix(a: &[u8], b: &[u8]) -> usize {
+pub(super) fn common_prefix(a: &[u8], b: &[u8]) -> usize {
     let n = a.len().min(b.len());
     let (a, b) = (&a[..n], &b[..n]);
     let mut i = 0;
@@ -286,20 +288,23 @@ impl BTMatchFinder {
         (w, h4_bits, tree)
     }
 
-    /// Sizes for a chunk. For levels 5..=8 (`!far`), up to twice the 4 MiB dense window keeps
+    /// Sizes for a chunk. For levels 6 and 7 (`!far`), up to twice the 4 MiB dense window keeps
     /// a single dense tree and longer chunks switch to a 4 MiB dense tree + sampled tiers
-    /// (`geometry_with` and `full_dense`: levels 5..=7 keep one tree over their window).
-    /// For level 9 (`far`), chunks up to 16 MiB keep a dense tree of `chunk_len` and longer
+    /// (`geometry_with` and `full_dense`: levels 6 and 7 keep one tree over their window).
+    /// For levels 8 and 9 (`far`), chunks up to 16 MiB keep a dense tree of `chunk_len` and longer
     /// chunks monotonically keep a 16 MiB dense tree + step-2 mid tier (16..32 MiB) + far tier
-    /// (32..128 MiB), preserving full 2 MiB blocks under the 512 MiB ceiling.
+    /// (32..128 MiB), unless level 9 has a budget for one dense tree.
     #[cfg(test)]
     fn geometry(chunk_len: usize, max_win: u32, far: bool) -> Geometry {
         Self::geometry_with(chunk_len, max_win, far, false)
     }
 
-    /// `geometry`, or with `full_dense` one dense tree over the whole window of levels 5..=7.
+    /// `geometry`, or with `full_dense` one dense tree over the window of levels 6, 7 and 9.
     fn geometry_with(chunk_len: usize, max_win: u32, far: bool, full_dense: bool) -> Geometry {
-        let dense_cap = if far {
+        let dense_cap = if full_dense && far && max_win == MAX_DIST as u32 {
+            // Level 9 can spend the plan on an exact tree up to the format's reach.
+            max_win
+        } else if far {
             HIER_DENSE_L9.min(max_win)
         } else if full_dense && max_win <= FULL_DENSE_MAX {
             max_win
@@ -356,7 +361,7 @@ impl BTMatchFinder {
         self.init_with(chunk_len, max_win, depth, enable_ldm, false);
     }
 
-    /// `init`, or with `full_dense` one dense tree over the whole window of levels 5..=7
+    /// `init`, or with `full_dense` one dense tree over the window of levels 6, 7 and 9
     /// (more memory, smaller and faster on long chunks).
     pub fn init_with(&mut self, chunk_len: usize, max_win: u32, depth: u32, enable_ldm: bool, full_dense: bool) {
         self.set_geometry(Self::geometry_with(chunk_len, max_win, enable_ldm, full_dense), chunk_len, depth);
@@ -2568,6 +2573,17 @@ mod tests {
     }
 
     #[test]
+    fn dense_level_nine_stops_at_the_distance_limit() {
+        for n in [16 << 20, 64 << 20, MAX_DIST, MAX_DIST + 1, 256 << 20] {
+            let g = BTMatchFinder::geometry_with(n, MAX_DIST as u32, true, true);
+            assert_eq!(g.tree, n.min(MAX_DIST));
+            assert_eq!(g.reach, 0);
+            assert_eq!(g.tiers, [TierGeom::default(); 2]);
+            assert!(g.win as usize <= MAX_DIST);
+        }
+    }
+
+    #[test]
     fn h4_table_follows_the_positions_it_holds() {
         let bits = |len, max_win| BTMatchFinder::geometry(len, max_win, false).h4_bits;
         // A window in full use keeps its table.
@@ -2577,7 +2593,7 @@ mod tests {
         assert_eq!(bits(64 << 20, 1 << 23), 20);
         assert_eq!(bits(64 << 20, 1 << 26), 20);
         assert_eq!(bits(10 << 20, 1 << 24), 20);
-        // With `full_dense`, levels 5..=7 keep their whole window, level 8 does not.
+        // With `full_dense`, levels 6 and 7 keep their whole window, level 8 does not.
         let full = |len, max_win| BTMatchFinder::geometry_with(len, max_win, false, true);
         assert_eq!(full(64 << 20, 1 << 23).h4_bits, 22);
         assert_eq!(full(64 << 20, 1 << 25).h4_bits, 23);

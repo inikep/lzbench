@@ -19,3 +19,18 @@ multi-thread = ["uz-models/multi-thread"]
 uz-kernels = { path = "../uz-kernels" }
 uz-transforms = { path = "../uz-transforms" }
 uz-models = { path = "../uz-models", default-features = false }
+
+# The tests make files of the old formats. Without `default-features = false`, a test of one codec would
+# build them all.
+[dev-dependencies]
+uz-models = { path = "../uz-models", default-features = false, features = ["legacy-encode"] }
+
+# The rules of `uz-kernels`, which says why.
+[lints.clippy]
+undocumented_unsafe_blocks = "warn"
+unwrap_used = "warn"
+expect_used = "warn"
+iter_over_hash_type = "warn"
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"

@@ -1,5 +1,8 @@
 //! Universal Auto-Detected Reversible Bijective Pre-Transforms v2 (`biject_v2.h`).
 
+#[cfg(target_arch = "x86_64")]
+use std::hint::select_unpredictable;
+
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -39,6 +42,34 @@ impl Mode {
             _ => None,
         }
     }
+
+    /// True for record, image, and signal transforms (everything except identity and BCJ filters).
+    #[cfg(feature = "encode")]
+    pub fn is_record_or_image(self) -> bool {
+        match self {
+            Self::None | Self::BcjX86 | Self::BcjArm64 => false,
+            Self::Shuf
+            | Self::ShufDelta
+            | Self::XorDelta
+            | Self::RecDelta
+            | Self::Pred2d16
+            | Self::ShufXor
+            | Self::Pred2d8
+            | Self::RecDelSh
+            | Self::Pred2d16Nlms
+            | Self::RecBands
+            | Self::Pred2d16Calic => true,
+        }
+    }
+}
+
+/// Parses the [`Mode`] byte of a framed `BJ` stream header, if valid.
+#[cfg(feature = "encode")]
+pub fn stream_mode(p: &[u8]) -> Option<Mode> {
+    if p.len() < 3 || p[0] != b'B' || p[1] != b'J' {
+        return None;
+    }
+    Mode::from_u8(p[2])
 }
 
 const PRED_AVG: u8 = 0;
@@ -269,32 +300,66 @@ impl Spec {
     }
 }
 
-#[inline]
+#[inline(always)]
 fn read_uint(p: &[u8], w: usize, be: bool) -> u64 {
-    let mut v = 0u64;
-    if be {
-        for &b in &p[..w] {
-            v = (v << 8) | b as u64;
+    match w {
+        1 => p[0] as u64,
+        2 => {
+            let b = [p[0], p[1]];
+            (if be { u16::from_be_bytes(b) } else { u16::from_le_bytes(b) }) as u64
         }
-    } else {
-        for (j, &b) in p[..w].iter().enumerate() {
-            v |= (b as u64) << (8 * j);
+        4 => {
+            let b = [p[0], p[1], p[2], p[3]];
+            (if be { u32::from_be_bytes(b) } else { u32::from_le_bytes(b) }) as u64
+        }
+        8 => {
+            let b = [p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]];
+            if be { u64::from_be_bytes(b) } else { u64::from_le_bytes(b) }
+        }
+        _ => {
+            let mut v = 0u64;
+            if be {
+                for &b in &p[..w] {
+                    v = (v << 8) | b as u64;
+                }
+            } else {
+                for (j, &b) in p[..w].iter().enumerate() {
+                    v |= (b as u64) << (8 * j);
+                }
+            }
+            v
         }
     }
-    v
 }
 
-#[inline]
+#[inline(always)]
 fn write_uint(p: &mut [u8], mut v: u64, w: usize, be: bool) {
-    if be {
-        for j in (0..w).rev() {
-            p[j] = (v & 0xff) as u8;
-            v >>= 8;
+    match w {
+        1 => p[0] = v as u8,
+        2 => {
+            let b = if be { (v as u16).to_be_bytes() } else { (v as u16).to_le_bytes() };
+            p[..2].copy_from_slice(&b);
         }
-    } else {
-        for b in p[..w].iter_mut() {
-            *b = (v & 0xff) as u8;
-            v >>= 8;
+        4 => {
+            let b = if be { (v as u32).to_be_bytes() } else { (v as u32).to_le_bytes() };
+            p[..4].copy_from_slice(&b);
+        }
+        8 => {
+            let b = if be { v.to_be_bytes() } else { v.to_le_bytes() };
+            p[..8].copy_from_slice(&b);
+        }
+        _ => {
+            if be {
+                for j in (0..w).rev() {
+                    p[j] = (v & 0xff) as u8;
+                    v >>= 8;
+                }
+            } else {
+                for b in p[..w].iter_mut() {
+                    *b = (v & 0xff) as u8;
+                    v >>= 8;
+                }
+            }
         }
     }
 }
@@ -332,6 +397,7 @@ fn zz8_dec(v: u8) -> u8 {
 }
 
 #[inline]
+/// Median Edge Detector (MED) from LOCO-I / JPEG-LS (Weinberger, Seroussi & Sapiro, 2000; ISO/IEC 14495-1).
 fn med3(w: i32, n: i32, nw: i32) -> i32 {
     let mx = w.max(n);
     let mn = w.min(n);
@@ -641,41 +707,7 @@ pub fn forward(input: &[u8], out: &mut Vec<u8>, sp: &Spec) {
             }
         }
         Mode::Pred2d16 => {
-            let npix = n / 2;
-            let w = sp.width2d as usize;
-            let be = (sp.flags2d & 1) != 0;
-            let zz = (sp.flags2d & 2) != 0;
-            let shuf = (sp.flags2d & 4) != 0;
-            let kind = (sp.flags2d >> 3) & 3;
-            let ring_len = (2 * w + 1).next_power_of_two();
-            let mask = ring_len - 1;
-            let mut ring = vec![0u16; ring_len];
-            for i in 0..npix {
-                let v = if be {
-                    u16::from_be_bytes([input[2 * i], input[2 * i + 1]])
-                } else {
-                    u16::from_le_bytes([input[2 * i], input[2 * i + 1]])
-                };
-                let pred = pred2d16_eval_ring(&ring, mask, i, w, kind);
-                ring[i & mask] = v;
-                let mut res = v.wrapping_sub(pred);
-                if zz {
-                    res = zigzag_enc(res as u64, 2) as u16;
-                }
-                if shuf {
-                    out[i] = (res & 0xff) as u8;
-                    out[npix + i] = (res >> 8) as u8;
-                } else if be {
-                    out[2 * i] = (res >> 8) as u8;
-                    out[2 * i + 1] = (res & 0xff) as u8;
-                } else {
-                    out[2 * i] = (res & 0xff) as u8;
-                    out[2 * i + 1] = (res >> 8) as u8;
-                }
-            }
-            if (n & 1) != 0 {
-                out[n - 1] = input[n - 1];
-            }
+            let _ = pred2d16_fixed_impl::<0>(input, out, &[], sp);
         }
         Mode::Pred2d8 => {
             let ch = ch_from_flags8(sp.flags2d);
@@ -732,8 +764,14 @@ pub fn forward(input: &[u8], out: &mut Vec<u8>, sp: &Spec) {
 }
 
 pub fn inverse(input: &[u8], out: &mut Vec<u8>, sp: &Spec) {
+    out.resize(input.len(), 0);
+    inverse_to_slice(input, out, sp);
+}
+
+/// [`inverse`] into `out`, which has the length of `input`. All of it is written.
+fn inverse_to_slice(input: &[u8], out: &mut [u8], sp: &Spec) {
     let n = input.len();
-    out.resize(n, 0);
+    assert_eq!(out.len(), n);
     if n == 0 {
         return;
     }
@@ -760,90 +798,111 @@ pub fn inverse(input: &[u8], out: &mut Vec<u8>, sp: &Spec) {
         Mode::RecDelta | Mode::RecDelSh | Mode::RecBands => {
             let k = sp.stride as usize;
             let nrec = n / k;
-            if sp.mode == Mode::RecDelSh {
-                shuf_inv_tiled(input, out, k);
-            } else if sp.mode == Mode::RecBands {
-                let mut bcols = [[0usize; 128]; 4];
-                let mut bcnt = [0usize; 4];
+            let offs = if sp.mode == Mode::RecDelSh {
+                shuf_col_offsets(n, k)
+            } else {
+                [0usize; 128]
+            };
+            let mut bcols = [[0usize; 128]; 4];
+            let mut bcnt = [0usize; 4];
+            let mut boff = [0usize; 4];
+            if sp.mode == Mode::RecBands {
                 for (c, &band) in sp.col_band[..k].iter().enumerate() {
                     let b = band as usize;
                     bcols[b][bcnt[b]] = c;
                     bcnt[b] += 1;
                 }
-                let mut src_i = 0;
+                let mut cur = 0usize;
                 for b in 0..sp.nbands as usize {
-                    let nc = bcnt[b];
-                    for r in 0..nrec {
-                        let row = &mut out[r * k..(r + 1) * k];
-                        for j in 0..nc {
-                            row[bcols[b][j]] = input[src_i];
-                            src_i += 1;
-                        }
-                    }
+                    boff[b] = cur;
+                    cur += bcnt[b] * nrec;
                 }
-                let rem = n - nrec * k;
-                if rem > 0 {
-                    out[nrec * k..n].copy_from_slice(&input[src_i..src_i + rem]);
-                }
-            } else {
-                out.copy_from_slice(input);
             }
-            if nrec >= 2 {
-                for span in &sp.spans[..sp.nspans as usize] {
-                    let col = span.col as usize;
-                    let w = span.width as usize;
-                    let be = span.be;
-                    let zz = span.zz;
-                    let m = mask_for_width(w);
-                    let mut prev = read_uint(&out[col..], w, be);
-                    for r in 1..nrec {
-                        let off = r * k + col;
-                        let mut diff = read_uint(&out[off..], w, be);
-                        if zz {
-                            diff = zigzag_dec(diff, w);
-                        }
-                        let cur = prev.wrapping_add(diff) & m;
-                        write_uint(&mut out[off..], cur, w, be);
-                        prev = cur;
+            let nspans = sp.nspans as usize;
+            let mut prev = [0u64; 16];
+            let mut r0 = 0usize;
+            while r0 < nrec {
+                let r1 = (r0 + SHUF_TILE_RECS).min(nrec);
+                match sp.mode {
+                    Mode::RecDelta => {
+                        out[r0 * k..r1 * k].copy_from_slice(&input[r0 * k..r1 * k]);
                     }
+                    Mode::RecDelSh => {
+                        for c in 0..k {
+                            let s = &input[offs[c] + r0..offs[c] + r1];
+                            let mut pos = r0 * k + c;
+                            for &b in s {
+                                out[pos] = b;
+                                pos += k;
+                            }
+                        }
+                    }
+                    Mode::RecBands => {
+                        for b in 0..sp.nbands as usize {
+                            let nc = bcnt[b];
+                            let cols = &bcols[b][..nc];
+                            let mut src_i = boff[b] + r0 * nc;
+                            for r in r0..r1 {
+                                let row = &mut out[r * k..(r + 1) * k];
+                                let src_row = &input[src_i..src_i + nc];
+                                for (j, &col) in cols.iter().enumerate() {
+                                    row[col] = src_row[j];
+                                }
+                                src_i += nc;
+                            }
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+                if nrec >= 2 {
+                    for (s_idx, span) in sp.spans[..nspans].iter().enumerate() {
+                        let col = span.col as usize;
+                        let w = span.width as usize;
+                        let be = span.be;
+                        let zz = span.zz;
+                        let m = mask_for_width(w);
+                        let mut p = if r0 == 0 {
+                            read_uint(&out[col..], w, be)
+                        } else {
+                            prev[s_idx]
+                        };
+                        let start_r = r0.max(1);
+                        for r in start_r..r1 {
+                            let off = r * k + col;
+                            let mut diff = read_uint(&out[off..], w, be);
+                            if zz {
+                                diff = zigzag_dec(diff, w);
+                            }
+                            p = p.wrapping_add(diff) & m;
+                            write_uint(&mut out[off..], p, w, be);
+                        }
+                        prev[s_idx] = p;
+                    }
+                }
+                r0 = r1;
+            }
+            let rem = n - nrec * k;
+            if rem > 0 {
+                match sp.mode {
+                    Mode::RecDelta => {
+                        out[nrec * k..n].copy_from_slice(&input[nrec * k..n]);
+                    }
+                    Mode::RecDelSh => {
+                        for c in 0..rem {
+                            out[nrec * k + c] = input[offs[c] + nrec];
+                        }
+                    }
+                    Mode::RecBands => {
+                        let src_i = boff[sp.nbands.saturating_sub(1) as usize]
+                            + bcnt[sp.nbands.saturating_sub(1) as usize] * nrec;
+                        out[nrec * k..n].copy_from_slice(&input[src_i..src_i + rem]);
+                    }
+                    _ => unreachable!(),
                 }
             }
         }
         Mode::Pred2d16 => {
-            let npix = n / 2;
-            let w = sp.width2d as usize;
-            let be = (sp.flags2d & 1) != 0;
-            let zz = (sp.flags2d & 2) != 0;
-            let shuf = (sp.flags2d & 4) != 0;
-            let kind = (sp.flags2d >> 3) & 3;
-            let ring_len = (2 * w + 1).next_power_of_two();
-            let mask = ring_len - 1;
-            let mut ring = vec![0u16; ring_len];
-            for i in 0..npix {
-                let mut res = if shuf {
-                    u16::from_le_bytes([input[i], input[npix + i]])
-                } else if be {
-                    u16::from_be_bytes([input[2 * i], input[2 * i + 1]])
-                } else {
-                    u16::from_le_bytes([input[2 * i], input[2 * i + 1]])
-                };
-                if zz {
-                    res = zigzag_dec(res as u64, 2) as u16;
-                }
-                let pred = pred2d16_eval_ring(&ring, mask, i, w, kind);
-                let v = pred.wrapping_add(res);
-                ring[i & mask] = v;
-                if be {
-                    out[2 * i] = (v >> 8) as u8;
-                    out[2 * i + 1] = (v & 0xff) as u8;
-                } else {
-                    out[2 * i] = (v & 0xff) as u8;
-                    out[2 * i + 1] = (v >> 8) as u8;
-                }
-            }
-            if (n & 1) != 0 {
-                out[n - 1] = input[n - 1];
-            }
+            let _ = pred2d16_fixed_impl::<1>(input, out, &[], sp);
         }
         Mode::Pred2d8 => {
             let ch = ch_from_flags8(sp.flags2d);
@@ -900,7 +959,7 @@ pub fn inverse(input: &[u8], out: &mut Vec<u8>, sp: &Spec) {
 }
 
 // MODE: 0 = encode (input -> out), 1 = decode (input -> out), 2 = check (decode input == want)
-fn pred2d16_nlms_impl<const MODE: u8>(input: &[u8], out: &mut [u8], want: &[u8], sp: &Spec) -> bool {
+fn pred2d16_nlms_scalar<const MODE: u8>(input: &[u8], out: &mut [u8], want: &[u8], sp: &Spec) -> bool {
     let n = input.len();
     let npix = n / 2;
     let w = sp.width2d as usize;
@@ -1069,6 +1128,22 @@ fn pred2d16_nlms_impl<const MODE: u8>(input: &[u8], out: &mut [u8], want: &[u8],
     true
 }
 
+fn pred2d16_nlms_impl<const MODE: u8>(input: &[u8], out: &mut [u8], want: &[u8], sp: &Spec) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if pred16_simd(sp.width2d as usize) {
+        // SAFETY: AVX2 was just detected; the callee checks its own bounds.
+        let ok = unsafe {
+            if (sp.flags2d >> 1 & 3) == 0 {
+                pred2d16_nlms_avx2::<MODE, true>(input, out, want, sp.width2d as usize, sp.flags2d)
+            } else {
+                pred2d16_nlms_avx2::<MODE, false>(input, out, want, sp.width2d as usize, sp.flags2d)
+            }
+        };
+        return ok && pred2d16_tail::<MODE>(input, out, want);
+    }
+    pred2d16_nlms_scalar::<MODE>(input, out, want, sp)
+}
+
 fn pred2d16_nlms_pass(input: &[u8], out: &mut [u8], sp: &Spec, enc: bool) {
     if enc {
         let _ = pred2d16_nlms_impl::<0>(input, out, &[], sp);
@@ -1078,7 +1153,7 @@ fn pred2d16_nlms_pass(input: &[u8], out: &mut [u8], sp: &Spec, enc: bool) {
 }
 
 // MODE: 0 = encode (input -> out), 1 = decode (input -> out), 2 = check (decode input == want)
-fn pred2d16_calic_impl<const MODE: u8>(input: &[u8], out: &mut [u8], want: &[u8], sp: &Spec) -> bool {
+fn pred2d16_calic_scalar<const MODE: u8>(input: &[u8], out: &mut [u8], want: &[u8], sp: &Spec) -> bool {
     let n = input.len();
     let npix = n / 2;
     let w = sp.width2d as usize;
@@ -1141,6 +1216,7 @@ fn pred2d16_calic_impl<const MODE: u8>(input: &[u8], out: &mut [u8], want: &[u8]
                 (wl, ww, www, nl, nn, nnn, nw, ne, nww, nee, nnw, nne)
             };
             let pred_med = med3(wl, nl, nw);
+            // CALIC Gradient-Adjusted Predictor (GAP; Wu & Memon, IEEE TComm 1997, thresholds 80/32/8).
             let dh = (wl - ww).abs() + (nl - nw).abs() + (ne - nl).abs();
             let dv = (wl - nw).abs() + (nl - nn).abs() + (ne - nne).abs();
             let pred_gap = if dv - dh > 80 {
@@ -1293,12 +1369,1044 @@ fn pred2d16_calic_impl<const MODE: u8>(input: &[u8], out: &mut [u8], want: &[u8]
     true
 }
 
+fn pred2d16_calic_impl<const MODE: u8>(input: &[u8], out: &mut [u8], want: &[u8], sp: &Spec) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if pred16_simd(sp.width2d as usize) {
+        let be = (sp.flags2d & 1) != 0;
+        // SAFETY: AVX2 was just detected; the callee checks its own bounds.
+        return unsafe { pred2d16_calic_avx2::<MODE>(input, out, want, sp.width2d as usize, be) }
+            && pred2d16_tail::<MODE>(input, out, want);
+    }
+    pred2d16_calic_scalar::<MODE>(input, out, want, sp)
+}
+
 fn pred2d16_calic_pass(input: &[u8], out: &mut [u8], sp: &Spec, enc: bool) {
     if enc {
         let _ = pred2d16_calic_impl::<0>(input, out, &[], sp);
     } else {
         let _ = pred2d16_calic_impl::<1>(input, out, &[], sp);
     }
+}
+
+/// Reference ring implementation of fixed `Mode::Pred2d16` (`MODE`: 0 = encode, 1 = decode, 2 = check).
+fn pred2d16_fixed_scalar<const MODE: u8>(input: &[u8], out: &mut [u8], want: &[u8], sp: &Spec) -> bool {
+    let n = input.len();
+    let npix = n / 2;
+    let w = sp.width2d as usize;
+    let be = (sp.flags2d & 1) != 0;
+    let zz = (sp.flags2d & 2) != 0;
+    let shuf = (sp.flags2d & 4) != 0;
+    let kind = (sp.flags2d >> 3) & 3;
+    let ring_len = (2 * w + 1).next_power_of_two();
+    let mask = ring_len - 1;
+    let mut ring = vec![0u16; ring_len];
+    for i in 0..npix {
+        let pred = pred2d16_eval_ring(&ring, mask, i, w, kind);
+        if MODE == 0 {
+            let v = if be {
+                u16::from_be_bytes([input[2 * i], input[2 * i + 1]])
+            } else {
+                u16::from_le_bytes([input[2 * i], input[2 * i + 1]])
+            };
+            ring[i & mask] = v;
+            let mut res = v.wrapping_sub(pred);
+            if zz {
+                res = (res << 1) ^ ((res as i16 >> 15) as u16);
+            }
+            if shuf {
+                out[i] = res as u8;
+                out[npix + i] = (res >> 8) as u8;
+            } else if be {
+                out[2 * i] = (res >> 8) as u8;
+                out[2 * i + 1] = res as u8;
+            } else {
+                out[2 * i] = res as u8;
+                out[2 * i + 1] = (res >> 8) as u8;
+            }
+        } else {
+            let mut res = if shuf {
+                u16::from_le_bytes([input[i], input[npix + i]])
+            } else if be {
+                u16::from_be_bytes([input[2 * i], input[2 * i + 1]])
+            } else {
+                u16::from_le_bytes([input[2 * i], input[2 * i + 1]])
+            };
+            if zz {
+                res = (res >> 1) ^ (res & 1).wrapping_neg();
+            }
+            let v = pred.wrapping_add(res);
+            ring[i & mask] = v;
+            let (b0, b1) = if be {
+                ((v >> 8) as u8, v as u8)
+            } else {
+                (v as u8, (v >> 8) as u8)
+            };
+            if MODE == 1 {
+                out[2 * i] = b0;
+                out[2 * i + 1] = b1;
+            } else if want[2 * i] != b0 || want[2 * i + 1] != b1 {
+                return false;
+            }
+        }
+    }
+    if (n & 1) != 0 {
+        if MODE == 2 {
+            if want[n - 1] != input[n - 1] {
+                return false;
+            }
+        } else {
+            out[n - 1] = input[n - 1];
+        }
+    }
+    true
+}
+
+/// The pixel whose prediction is `sum >> SHIFT`, clamped to 16 bits, and whose residual is `res`.
+///
+/// Each pixel waits for the one before, so what counts is the number of steps from `sum` to the
+/// result. Predictions out of range are rare: they leave through a branch.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn unshift_pred<const SHIFT: u32>(sum: i32, res: u16) -> u16 {
+    #[cold]
+    #[inline(never)]
+    fn clamped(pred: i32) -> u16 {
+        pred.clamp(0, 65535) as u16
+    }
+    if (sum as u32) < 1 << (16 + SHIFT) {
+        ((sum + (i32::from(res) << SHIFT)) >> SHIFT) as u16
+    } else {
+        clamped(sum >> SHIFT).wrapping_add(res)
+    }
+}
+
+/// Bit-exact AVX2 `Mode::Pred2d16` for rows of at least 9 pixels (`Spec::deserialize` enforces `w >= 16`).
+///
+/// Hoists `be`, `zz`, `shuf`, and `kind` out of the pixel loop, reads neighbor pixels straight
+/// from the caller's buffer (zero ring allocation, zero modulo), vectorizes encode and self-check
+/// 8 pixels at a time across all 4 predictor kinds, and vectorizes residual unpack + vertical
+/// neighbor combinations on decode so the inner horizontal recurrence runs entirely in registers.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn pred2d16_fixed_avx2<const MODE: u8>(
+    input: &[u8],
+    out: &mut [u8],
+    want: &[u8],
+    w: usize,
+    flags2d: u8,
+) -> bool {
+    use std::arch::x86_64::*;
+    assert!(w >= 9);
+    let be = (flags2d & 1) != 0;
+    let zz = (flags2d & 2) != 0;
+    let shuf = (flags2d & 4) != 0;
+    let kind = (flags2d >> 3) & 3;
+    let io = Pred16Io::new::<MODE>(input, out, want, be);
+    let npix = io.npix;
+    if npix == 0 {
+        return true;
+    }
+
+    let load_res1 = |i: usize| -> u16 {
+        // SAFETY: caller ensures i < npix; `io.res` has 2 * npix readable bytes.
+        let mut r = unsafe {
+            if shuf {
+                u16::from_le_bytes([*io.res.add(i), *io.res.add(npix + i)])
+            } else {
+                let raw = io.res.add(2 * i).cast::<u16>().read_unaligned();
+                if be { raw.swap_bytes() } else { raw }
+            }
+        };
+        if zz {
+            r = (r >> 1) ^ (r & 1).wrapping_neg();
+        }
+        r
+    };
+
+    let code_one = |i: usize, pred: u16| -> bool {
+        if MODE == 1 {
+            let v = pred.wrapping_add(load_res1(i));
+            // SAFETY: i < npix, MODE 1 owns `io.pix` mutably.
+            unsafe {
+                let raw = if be { v.swap_bytes() } else { v };
+                io.pix.add(2 * i).cast::<u16>().write_unaligned(raw);
+            }
+            true
+        } else {
+            // SAFETY: i < npix.
+            let v = unsafe { io.get(i) as u16 };
+            let mut r = v.wrapping_sub(pred);
+            if zz {
+                r = (r << 1) ^ ((r as i16 >> 15) as u16);
+            }
+            // SAFETY: i < npix; MODE 0 owns `io.res` mutably, MODE 2 only reads `io.res`.
+            unsafe {
+                if shuf {
+                    let (lo, hi) = (r as u8, (r >> 8) as u8);
+                    if MODE == 0 {
+                        *io.res.add(i) = lo;
+                        *io.res.add(npix + i) = hi;
+                    } else if *io.res.add(i) != lo || *io.res.add(npix + i) != hi {
+                        return false;
+                    }
+                } else {
+                    let raw = if be { r.swap_bytes() } else { r };
+                    if MODE == 0 {
+                        io.res.add(2 * i).cast::<u16>().write_unaligned(raw);
+                    } else if io.res.add(2 * i).cast::<u16>().read_unaligned() != raw {
+                        return false;
+                    }
+                }
+            }
+            true
+        }
+    };
+
+    let one16 = _mm_set1_epi16(1);
+    let zero16 = _mm_setzero_si128();
+    let load_res8 = |i: usize| -> __m128i {
+        // SAFETY: caller ensures i + 8 <= npix; `io.res` has 2 * npix readable bytes.
+        let mut r = unsafe {
+            if shuf {
+                let lo = _mm_loadl_epi64(io.res.add(i).cast());
+                let hi = _mm_loadl_epi64(io.res.add(npix + i).cast());
+                _mm_unpacklo_epi8(lo, hi)
+            } else {
+                _mm_shuffle_epi8(_mm_loadu_si128(io.res.add(2 * i).cast()), io.order)
+            }
+        };
+        if zz {
+            let mask = _mm_sub_epi16(zero16, _mm_and_si128(r, one16));
+            r = _mm_xor_si128(_mm_srli_epi16::<1>(r), mask);
+        }
+        r
+    };
+
+    let emit_res8 = |i: usize, pred_v: __m128i| -> bool {
+        // SAFETY: caller ensures i + 8 <= npix.
+        let pix_v = unsafe { io.get8(i) };
+        let mut r = _mm_sub_epi16(pix_v, pred_v);
+        if zz {
+            r = _mm_xor_si128(_mm_slli_epi16::<1>(r), _mm_srai_epi16::<15>(r));
+        }
+        // SAFETY: i + 8 <= npix; MODE 0 owns `io.res` mutably, MODE 2 reads `io.res`.
+        unsafe {
+            if shuf {
+                let split = _mm_shuffle_epi8(
+                    r,
+                    _mm_setr_epi8(0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15),
+                );
+                let lo = _mm_cvtsi128_si64(split) as u64;
+                let hi = _mm_extract_epi64::<1>(split) as u64;
+                if MODE == 0 {
+                    io.res.add(i).cast::<u64>().write_unaligned(lo.to_le());
+                    io.res.add(npix + i).cast::<u64>().write_unaligned(hi.to_le());
+                } else {
+                    let want_lo = u64::from_le(io.res.add(i).cast::<u64>().read_unaligned());
+                    let want_hi = u64::from_le(io.res.add(npix + i).cast::<u64>().read_unaligned());
+                    if lo != want_lo || hi != want_hi {
+                        return false;
+                    }
+                }
+            } else {
+                let raw = _mm_shuffle_epi8(r, io.order);
+                if MODE == 0 {
+                    _mm_storeu_si128(io.res.add(2 * i).cast(), raw);
+                } else {
+                    let got = _mm_loadu_si128(io.res.add(2 * i).cast());
+                    let cmp = _mm_cmpeq_epi8(raw, got);
+                    if _mm_movemask_epi8(cmp) != 0xffff {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    };
+
+    let store_pix8 = |i: usize, pix_v: __m128i| {
+        // SAFETY: caller ensures i + 8 <= npix and MODE == 1 owns `io.pix` mutably.
+        unsafe {
+            _mm_storeu_si128(io.pix.add(2 * i).cast(), _mm_shuffle_epi8(pix_v, io.order));
+        }
+    };
+
+    // Row 0: pixel 0 has pred = 0; pixels 1..w.min(npix) have pred = v[i - 1].
+    let row0 = w.min(npix);
+    let mut i = 0usize;
+    if MODE == 1 {
+        let mut prev = 0u16;
+        while i + 8 <= row0 {
+            let mut s = load_res8(i);
+            s = _mm_add_epi16(s, _mm_slli_si128::<2>(s));
+            s = _mm_add_epi16(s, _mm_slli_si128::<4>(s));
+            s = _mm_add_epi16(s, _mm_slli_si128::<8>(s));
+            let pix_v = _mm_add_epi16(s, _mm_set1_epi16(prev as i16));
+            store_pix8(i, pix_v);
+            prev = _mm_extract_epi16::<7>(pix_v) as u16;
+            i += 8;
+        }
+        while i < row0 {
+            if !code_one(i, prev) {
+                return false;
+            }
+            // SAFETY: i < row0 <= npix, written just above.
+            prev = unsafe { io.get(i) as u16 };
+            i += 1;
+        }
+    } else {
+        if !code_one(0, 0) {
+            return false;
+        }
+        i = 1;
+        while i + 8 <= row0 {
+            // SAFETY: i >= 1 and i + 8 <= npix.
+            let prev_v = unsafe { io.get8(i - 1) };
+            if !emit_res8(i, prev_v) {
+                return false;
+            }
+            i += 8;
+        }
+        while i < row0 {
+            // SAFETY: i >= 1 and i < npix.
+            let prev = unsafe { io.get(i - 1) as u16 };
+            if !code_one(i, prev) {
+                return false;
+            }
+            i += 1;
+        }
+    }
+    if npix <= w {
+        return true;
+    }
+
+    // Prologue between row 0 and the uniform bulk region (`w + 1` for AVG/W4/MED, `2 * w` for W6).
+    let bulk_start = if kind == PRED_W6 { (2 * w).min(npix) } else { (w + 1).min(npix) };
+    while i < bulk_start {
+        // SAFETY: i >= w >= 9 and i < npix, so i - 1, i - w, i - w + 1 (< i) are all < i < npix.
+        let pred = unsafe {
+            let wl = io.get(i - 1);
+            let nl = io.get(i - w);
+            let nw = if i > w { io.get(i - w - 1) } else { nl };
+            let ne = io.get(i - w + 1);
+            let p = match kind {
+                PRED_AVG => (wl + nl) >> 1,
+                PRED_W4 => (5 * wl + 5 * nl - 3 * nw + ne + 4) >> 3,
+                PRED_W6 => {
+                    let ww = io.get(i - 2);
+                    let nn = if i >= 2 * w { io.get(i - 2 * w) } else { nl };
+                    (10 * wl + 10 * nl - 5 * nw + 3 * ne - ww - nn + 8) >> 4
+                }
+                _ => med3(wl, nl, nw),
+            };
+            p.clamp(0, 65535) as u16
+        };
+        if !code_one(i, pred) {
+            return false;
+        }
+        i += 1;
+    }
+
+    // Uniform bulk loop (`i >= bulk_start`, `w >= 9` => `i - w + 8 < i` for every 8-pixel block).
+    if MODE != 1 {
+        match kind {
+            PRED_AVG => {
+                let mask_7fff = _mm_set1_epi16(0x7fff);
+                while i + 8 <= npix {
+                    // SAFETY: i > w and i + 8 <= npix.
+                    let (wl, nl) = unsafe { (io.get8(i - 1), io.get8(i - w)) };
+                    let avg = _mm_add_epi16(
+                        _mm_and_si128(wl, nl),
+                        _mm_and_si128(_mm_srli_epi16::<1>(_mm_xor_si128(wl, nl)), mask_7fff),
+                    );
+                    if !emit_res8(i, avg) {
+                        return false;
+                    }
+                    i += 8;
+                }
+            }
+            PRED_MED => {
+                while i + 8 <= npix {
+                    // SAFETY: i > w and i + 8 <= npix.
+                    let (wl, nl, nw) = unsafe { (io.get8(i - 1), io.get8(i - w), io.get8(i - w - 1)) };
+                    let mn = _mm_min_epu16(wl, nl);
+                    let mx = _mm_max_epu16(wl, nl);
+                    let med = _mm_add_epi16(mn, _mm_subs_epu16(mx, _mm_max_epu16(nw, mn)));
+                    if !emit_res8(i, med) {
+                        return false;
+                    }
+                    i += 8;
+                }
+            }
+            PRED_W4 => {
+                let four = _mm256_set1_epi32(4);
+                while i + 8 <= npix {
+                    // SAFETY: i > w, w >= 9, i + 8 <= npix => i - w + 1 + 8 <= i < npix.
+                    let (wl, nl, nw, ne) = unsafe {
+                        (
+                            _mm256_cvtepu16_epi32(io.get8(i - 1)),
+                            _mm256_cvtepu16_epi32(io.get8(i - w)),
+                            _mm256_cvtepu16_epi32(io.get8(i - w - 1)),
+                            _mm256_cvtepu16_epi32(io.get8(i - w + 1)),
+                        )
+                    };
+                    let sum_wn = _mm256_add_epi32(wl, nl);
+                    let five_wn = _mm256_add_epi32(_mm256_slli_epi32::<2>(sum_wn), sum_wn);
+                    let three_nw = _mm256_add_epi32(_mm256_slli_epi32::<1>(nw), nw);
+                    let p = _mm256_srai_epi32::<3>(_mm256_add_epi32(
+                        _mm256_sub_epi32(five_wn, three_nw),
+                        _mm256_add_epi32(ne, four),
+                    ));
+                    let p16 = _mm_packus_epi32(
+                        _mm256_castsi256_si128(p),
+                        _mm256_extracti128_si256::<1>(p),
+                    );
+                    if !emit_res8(i, p16) {
+                        return false;
+                    }
+                    i += 8;
+                }
+            }
+            _ => {
+                let eight = _mm256_set1_epi32(8);
+                while i + 8 <= npix {
+                    // SAFETY: i >= 2 * w, w >= 9, i + 8 <= npix => all loads lie in 0..npix.
+                    let (wl, ww, nl, nw, ne, nn) = unsafe {
+                        (
+                            _mm256_cvtepu16_epi32(io.get8(i - 1)),
+                            _mm256_cvtepu16_epi32(io.get8(i - 2)),
+                            _mm256_cvtepu16_epi32(io.get8(i - w)),
+                            _mm256_cvtepu16_epi32(io.get8(i - w - 1)),
+                            _mm256_cvtepu16_epi32(io.get8(i - w + 1)),
+                            _mm256_cvtepu16_epi32(io.get8(i - 2 * w)),
+                        )
+                    };
+                    let sum_wn = _mm256_add_epi32(wl, nl);
+                    let ten_wn = _mm256_add_epi32(
+                        _mm256_slli_epi32::<3>(sum_wn),
+                        _mm256_slli_epi32::<1>(sum_wn),
+                    );
+                    let five_nw = _mm256_add_epi32(_mm256_slli_epi32::<2>(nw), nw);
+                    let three_ne = _mm256_add_epi32(_mm256_slli_epi32::<1>(ne), ne);
+                    let p = _mm256_srai_epi32::<4>(_mm256_sub_epi32(
+                        _mm256_add_epi32(
+                            _mm256_sub_epi32(ten_wn, five_nw),
+                            _mm256_add_epi32(three_ne, eight),
+                        ),
+                        _mm256_add_epi32(ww, nn),
+                    ));
+                    let p16 = _mm_packus_epi32(
+                        _mm256_castsi256_si128(p),
+                        _mm256_extracti128_si256::<1>(p),
+                    );
+                    if !emit_res8(i, p16) {
+                        return false;
+                    }
+                    i += 8;
+                }
+            }
+        }
+    } else if i < npix {
+        // MODE == 1 (decode): specialize on `kind` so the inner 8-pixel recurrence has zero branches.
+        // SAFETY: i >= bulk_start >= w + 1 >= 2 and i < npix.
+        let mut wl = unsafe { io.get(i - 1) };
+        match kind {
+            PRED_AVG => {
+                let (mut c_arr, mut pix) = ([0i32; 8], [0u16; 8]);
+                while i + 8 <= npix {
+                    // SAFETY: i > w and i + 8 <= npix; `c_arr` is 32 bytes.
+                    unsafe {
+                        let nl = _mm256_cvtepu16_epi32(io.get8(i - w));
+                        let res = _mm256_cvtepu16_epi32(load_res8(i));
+                        let cv = _mm256_add_epi32(nl, _mm256_slli_epi32::<1>(res));
+                        _mm256_storeu_si256(c_arr.as_mut_ptr().cast(), cv);
+                    }
+                    for k in 0..8 {
+                        // The residual goes in ahead of the shift, off the path from pixel to pixel.
+                        let v = ((wl + c_arr[k]) >> 1) as u16;
+                        pix[k] = v;
+                        wl = v as i32;
+                    }
+                    // SAFETY: `pix` is 16 initialized bytes.
+                    store_pix8(i, unsafe { _mm_loadu_si128(pix.as_ptr().cast()) });
+                    i += 8;
+                }
+            }
+            PRED_MED => {
+                let (mut r_arr, mut nl_arr, mut nw_arr, mut pix) =
+                    ([0u16; 8], [0u16; 8], [0u16; 8], [0u16; 8]);
+                while i + 8 <= npix {
+                    // SAFETY: i > w and i + 8 <= npix; local arrays are 16 bytes.
+                    unsafe {
+                        _mm_storeu_si128(r_arr.as_mut_ptr().cast(), load_res8(i));
+                        _mm_storeu_si128(nl_arr.as_mut_ptr().cast(), io.get8(i - w));
+                        _mm_storeu_si128(nw_arr.as_mut_ptr().cast(), io.get8(i - w - 1));
+                    }
+                    for k in 0..8 {
+                        let pred = med3(wl, nl_arr[k] as i32, nw_arr[k] as i32) as u16;
+                        let v = pred.wrapping_add(r_arr[k]);
+                        pix[k] = v;
+                        wl = v as i32;
+                    }
+                    // SAFETY: `pix` is 16 initialized bytes.
+                    store_pix8(i, unsafe { _mm_loadu_si128(pix.as_ptr().cast()) });
+                    i += 8;
+                }
+            }
+            PRED_W4 => {
+                let four = _mm256_set1_epi32(4);
+                let (mut r_arr, mut c_arr, mut pix) = ([0u16; 8], [0i32; 8], [0u16; 8]);
+                while i + 8 <= npix {
+                    // SAFETY: i > w, w >= 9, i + 8 <= npix => i - w + 9 <= i < npix.
+                    unsafe {
+                        _mm_storeu_si128(r_arr.as_mut_ptr().cast(), load_res8(i));
+                        let nl = _mm256_cvtepu16_epi32(io.get8(i - w));
+                        let nw = _mm256_cvtepu16_epi32(io.get8(i - w - 1));
+                        let ne = _mm256_cvtepu16_epi32(io.get8(i - w + 1));
+                        let five_nl = _mm256_add_epi32(_mm256_slli_epi32::<2>(nl), nl);
+                        let three_nw = _mm256_add_epi32(_mm256_slli_epi32::<1>(nw), nw);
+                        let cv = _mm256_add_epi32(
+                            _mm256_sub_epi32(five_nl, three_nw),
+                            _mm256_add_epi32(ne, four),
+                        );
+                        _mm256_storeu_si256(c_arr.as_mut_ptr().cast(), cv);
+                    }
+                    for k in 0..8 {
+                        let v = unshift_pred::<3>(5 * wl + c_arr[k], r_arr[k]);
+                        pix[k] = v;
+                        wl = v as i32;
+                    }
+                    // SAFETY: `pix` is 16 initialized bytes.
+                    store_pix8(i, unsafe { _mm_loadu_si128(pix.as_ptr().cast()) });
+                    i += 8;
+                }
+            }
+            _ => {
+                // SAFETY: i >= bulk_start == 2 * w >= 18.
+                let mut ww = unsafe { io.get(i - 2) };
+                let eight = _mm256_set1_epi32(8);
+                let (mut r_arr, mut c_arr, mut pix) = ([0u16; 8], [0i32; 8], [0u16; 8]);
+                while i + 8 <= npix {
+                    // SAFETY: i >= 2 * w, w >= 9, i + 8 <= npix => all row loads end before i.
+                    unsafe {
+                        _mm_storeu_si128(r_arr.as_mut_ptr().cast(), load_res8(i));
+                        let nl = _mm256_cvtepu16_epi32(io.get8(i - w));
+                        let nw = _mm256_cvtepu16_epi32(io.get8(i - w - 1));
+                        let ne = _mm256_cvtepu16_epi32(io.get8(i - w + 1));
+                        let nn = _mm256_cvtepu16_epi32(io.get8(i - 2 * w));
+                        let ten_nl = _mm256_add_epi32(
+                            _mm256_slli_epi32::<3>(nl),
+                            _mm256_slli_epi32::<1>(nl),
+                        );
+                        let five_nw = _mm256_add_epi32(_mm256_slli_epi32::<2>(nw), nw);
+                        let three_ne = _mm256_add_epi32(_mm256_slli_epi32::<1>(ne), ne);
+                        let cv = _mm256_sub_epi32(
+                            _mm256_add_epi32(
+                                _mm256_sub_epi32(ten_nl, five_nw),
+                                _mm256_add_epi32(three_ne, eight),
+                            ),
+                            nn,
+                        );
+                        _mm256_storeu_si256(c_arr.as_mut_ptr().cast(), cv);
+                    }
+                    for k in 0..8 {
+                        let v = unshift_pred::<4>(10 * wl + (c_arr[k] - ww), r_arr[k]);
+                        pix[k] = v;
+                        ww = wl;
+                        wl = v as i32;
+                    }
+                    // SAFETY: `pix` is 16 initialized bytes.
+                    store_pix8(i, unsafe { _mm_loadu_si128(pix.as_ptr().cast()) });
+                    i += 8;
+                }
+            }
+        }
+    }
+
+    // Scalar tail (< 8 remaining pixels).
+    while i < npix {
+        // SAFETY: i >= bulk_start >= w + 1, w >= 9, i < npix => all neighbors lie in 0..i.
+        let pred = unsafe {
+            let wl = io.get(i - 1);
+            let nl = io.get(i - w);
+            let nw = io.get(i - w - 1);
+            let ne = io.get(i - w + 1);
+            let p = match kind {
+                PRED_AVG => (wl + nl) >> 1,
+                PRED_W4 => (5 * wl + 5 * nl - 3 * nw + ne + 4) >> 3,
+                PRED_W6 => {
+                    let ww = io.get(i - 2);
+                    let nn = io.get(i - 2 * w);
+                    (10 * wl + 10 * nl - 5 * nw + 3 * ne - ww - nn + 8) >> 4
+                }
+                _ => med3(wl, nl, nw),
+            };
+            p.clamp(0, 65535) as u16
+        };
+        if !code_one(i, pred) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn pred2d16_fixed_impl<const MODE: u8>(input: &[u8], out: &mut [u8], want: &[u8], sp: &Spec) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if sp.width2d as usize >= 9 && std::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 was just detected and w >= 9; `pred2d16_fixed_avx2` checks buffer lengths.
+        return unsafe { pred2d16_fixed_avx2::<MODE>(input, out, want, sp.width2d as usize, sp.flags2d) }
+            && pred2d16_tail::<MODE>(input, out, want);
+    }
+    pred2d16_fixed_scalar::<MODE>(input, out, want, sp)
+}
+
+/// Narrowest row the AVX2 predictors take: their 8-pixel row loads must end before pixel `i`.
+/// `Spec::deserialize` only lets 16 and up through.
+#[cfg(target_arch = "x86_64")]
+const PRED16_SIMD_MIN_W: usize = 8;
+
+/// Pixels and residual planes of one AVX2 predictor pass. Pixels are read back from the caller's
+/// own buffer (`input`, `out` or `want`), so no ring is needed. The check (MODE 2) codes `want`
+/// and compares residuals: up to the first difference both sides hold the same pixels and the
+/// same model, and a residual maps to exactly one pixel, so it fails at the same pixel as a
+/// decode would, without having to wait for each decoded pixel.
+#[cfg(target_arch = "x86_64")]
+#[derive(Clone, Copy)]
+struct Pred16Io {
+    /// `2 * npix` bytes; written only by MODE 1.
+    pix: *mut u8,
+    /// `2 * npix` bytes, low bytes then high bytes; written only by MODE 0.
+    res: *mut u8,
+    npix: usize,
+    be: bool,
+    /// `pshufb` control that brings 8 pixels to native order.
+    order: std::arch::x86_64::__m128i,
+}
+
+#[cfg(target_arch = "x86_64")]
+impl Pred16Io {
+    /// Views of the buffers of a `pred2d16_*_impl::<MODE>` call. Panics if one is too short.
+    #[target_feature(enable = "avx2")]
+    fn new<const MODE: u8>(input: &[u8], out: &mut [u8], want: &[u8], be: bool) -> Self {
+        use std::arch::x86_64::{_mm_set_epi8, _mm_setr_epi8};
+        let n = input.len();
+        assert!(if MODE == 2 { want.len() >= n } else { out.len() >= n }, "pred16: short buffer");
+        let (pix, res) = match MODE {
+            0 => (input.as_ptr().cast_mut(), out.as_mut_ptr()),
+            1 => (out.as_mut_ptr(), input.as_ptr().cast_mut()),
+            _ => (want.as_ptr().cast_mut(), input.as_ptr().cast_mut()),
+        };
+        let order = if be {
+            _mm_set_epi8(14, 15, 12, 13, 10, 11, 8, 9, 6, 7, 4, 5, 2, 3, 0, 1)
+        } else {
+            _mm_setr_epi8(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15)
+        };
+        Self { pix, res, npix: n / 2, be, order }
+    }
+
+    /// Pixel `i`.
+    ///
+    /// # Safety
+    /// `i < npix`, and the buffers given to `new` are still borrowed.
+    #[inline(always)]
+    unsafe fn get(&self, i: usize) -> i32 {
+        // SAFETY: bytes 2i and 2i + 1 are below 2 * npix.
+        let v = unsafe { self.pix.add(2 * i).cast::<u16>().read_unaligned() };
+        (if self.be { v.swap_bytes() } else { v }) as i32
+    }
+
+    /// Pixels `i..i + 8`.
+    ///
+    /// # Safety
+    /// `i + 8 <= npix`, and the buffers given to `new` are still borrowed.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn get8(&self, i: usize) -> std::arch::x86_64::__m128i {
+        use std::arch::x86_64::{_mm_loadu_si128, _mm_shuffle_epi8};
+        // SAFETY: bytes 2i..2i + 16 are below 2 * npix; loadu needs no alignment.
+        _mm_shuffle_epi8(unsafe { _mm_loadu_si128(self.pix.add(2 * i).cast()) }, self.order)
+    }
+
+    /// Codes, decodes or checks pixel `i` against its prediction. `None`: the check failed.
+    ///
+    /// # Safety
+    /// `i < npix`, and the buffers given to `new` are still borrowed (mutably for the written one).
+    #[inline(always)]
+    unsafe fn code<const MODE: u8>(&self, i: usize, pred: i32) -> Option<i32> {
+        // SAFETY: i < npix, so i and npix + i are below 2 * npix.
+        let (lo, hi) = unsafe { (self.res.add(i), self.res.add(self.npix + i)) };
+        if MODE == 1 {
+            // SAFETY: `lo` and `hi` are in bounds, see above.
+            let z = unsafe { u16::from_le_bytes([*lo, *hi]) };
+            let v = (pred as u16).wrapping_add((z >> 1) ^ (z & 1).wrapping_neg());
+            // SAFETY: bytes 2i and 2i + 1 are below 2 * npix; MODE 1 took `pix` from `&mut out`.
+            unsafe {
+                let raw = if self.be { v.swap_bytes() } else { v };
+                self.pix.add(2 * i).cast::<u16>().write_unaligned(raw);
+            }
+            return Some(v as i32);
+        }
+        // SAFETY: i < npix.
+        let v = unsafe { self.get(i) };
+        let r = (v - pred) as u16;
+        let z = ((r << 1) ^ ((r as i16) >> 15) as u16).to_le_bytes();
+        // SAFETY: `lo` and `hi` are in bounds, see above; MODE 0 took `res` from `&mut out`.
+        unsafe {
+            if MODE == 0 {
+                *lo = z[0];
+                *hi = z[1];
+            } else if [*lo, *hi] != z {
+                return None;
+            }
+        }
+        Some(v)
+    }
+
+    /// The first row: each pixel is predicted by the one before it.
+    ///
+    /// # Safety
+    /// As for `code`.
+    #[inline(always)]
+    unsafe fn first_row<const MODE: u8>(&self, w: usize) -> bool {
+        let mut pred = 0;
+        for i in 0..w.min(self.npix) {
+            // SAFETY: i < npix.
+            match unsafe { self.code::<MODE>(i, pred) } {
+                Some(v) => pred = v,
+                None => return false,
+            }
+        }
+        true
+    }
+}
+
+/// `k / norm` with a hair added, for truncated divisions by `norm` done in f64.
+///
+/// Claim: with `c = k * (1 + 2^-s)` exact in f64 and `u = e * k * f` an integer, truncating
+/// `e * (f * (c / norm))` gives `u / norm` rounded toward zero, for every integer `norm >= 1`
+/// with `|u| < 2^(s - 6)` (CALIC: k = 819, s = 38, |u| < 2^30; NLMS: k = mu, s = 40,
+/// |u| < 2^32). Proof: `e`, `f` and `norm` are exact, so three roundings leave
+/// `|u| / norm * (1 + t)` with `2^-s - 2^-50 < t < 2^(1 - s)`. Let `|u| = q * norm + r`,
+/// `0 <= r < norm`. As `t > 0` the value is at least `q`. It is below `q + 1` because
+/// `|u| * t < 1 <= norm - r`. The sign is symmetric and `u = 0` gives 0.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn norm_reciprocal(k: f64, s: u32, norm: f64) -> f64 {
+    k * (1.0 + 1.0 / (1u64 << s) as f64) / norm
+}
+
+/// AVX2 [`pred2d16_calic_scalar`], bit-exact, for rows of [`PRED16_SIMD_MIN_W`] pixels and up.
+///
+/// Taps are i16 in the order nww nw nl ne nee nnw nn nne | www ww wl nnn med gap 0 0. A weight
+/// lies in -32768..=32768, one value too many for i16, so it is held as `lw - over` with
+/// `over` 0 or -1 per lane. No i32 lane of the dot product can overflow, whatever the order of
+/// the additions: 14 * 32768 * 4095 = 1_878_589_440 < 2^31. Neither can the norm:
+/// 64 + 14 * 4095^2 < 2^28. A weight step is at most 255 * 819 * f / (64 + f^2) < 13_053.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn pred2d16_calic_avx2<const MODE: u8>(input: &[u8], out: &mut [u8], want: &[u8], w: usize, be: bool) -> bool {
+    use std::arch::x86_64::*;
+    assert!(w >= PRED16_SIMD_MIN_W);
+    let io = Pred16Io::new::<MODE>(input, out, want, be);
+    // SAFETY: the buffers outlive this call and are only touched through `io`.
+    if !unsafe { io.first_row::<MODE>(w) } {
+        return false;
+    }
+    if io.npix <= w {
+        return true;
+    }
+    // Two halves of 8 taps: crossing 128-bit lanes would lengthen the chain from one weight
+    // update to the next prediction, which bounds the speed.
+    let mut lms_w = [[_mm_setzero_si128(); 2]; 4];
+    let mut lms_over = lms_w;
+    let mut err_bias = [0i32; 128];
+    let mut last_up = 0usize;
+    // SAFETY: w >= 8 and w - 1 < npix.
+    let (mut wl, mut ww, mut www) = unsafe { (io.get(w - 1), io.get(w - 2), io.get(w - 3)) };
+    let (mut nl, mut ne, mut nne) = (0, 0, 0);
+    for i in w..io.npix {
+        let (nw, nn, nnn, rows);
+        if i >= 3 * w {
+            // SAFETY: every index is at least i - 3w >= 0; the 8-pixel loads start at i - w - 2
+            // and i - 2w - 6 (>= w - 6) and end at most at i - w + 5 < i < npix, as w >= 8.
+            unsafe {
+                (nw, nl, nn) = (nl, ne, nne);
+                ne = io.get(i - w + 1);
+                nne = io.get(i - 2 * w + 1);
+                nnn = io.get(i - 3 * w);
+                rows = _mm_blend_epi16::<0b1110_0000>(io.get8(i - w - 2), io.get8(i - 2 * w - 6));
+            }
+        } else {
+            // SAFETY: each index is checked against 0 here and is below i < npix, as w >= 8.
+            unsafe {
+                nl = io.get(i - w);
+                nn = if i >= 2 * w { io.get(i - 2 * w) } else { nl };
+                nnn = nn;
+                nw = if i > w { io.get(i - w - 1) } else { nl };
+                ne = io.get(i - w + 1);
+                let nww = if i >= w + 2 { io.get(i - w - 2) } else { nw };
+                let nee = io.get(i - w + 2);
+                let nnw = if i > 2 * w { io.get(i - 2 * w - 1) } else { nw };
+                nne = if i >= 2 * w { io.get(i - 2 * w + 1) } else { ne };
+                rows = _mm_setr_epi16(
+                    nww as i16, nw as i16, nl as i16, ne as i16, nee as i16, nnw as i16, nn as i16, nne as i16,
+                );
+            }
+        }
+        let med = wl.min(nl).max(wl.max(nl).min(wl + nl - nw));
+        let (d_wl_ww, d_wl_nw) = ((wl - ww).abs(), (wl - nw).abs());
+        let (d_nl_nw, d_ne_nl) = ((nl - nw).abs(), (ne - nl).abs());
+        // GAP: step from the smooth prediction toward wl or nl by 0, 1/4, 1/2 or all the way.
+        let diff = d_wl_nw + (nl - nn).abs() + (ne - nne).abs() - d_wl_ww - d_nl_nw - d_ne_nl;
+        let steep = diff.abs();
+        let to = select_unpredictable(diff > 0, wl, nl);
+        let smooth = ((wl + nl) >> 1) + ((ne - nw) >> 2);
+        let step = (to - smooth) >> ((steep <= 80) as i32 + (steep <= 32) as i32);
+        let gap = (smooth + select_unpredictable(steep > 8, step, 0)).clamp(0, 65535);
+
+        // min(31, 2 * lg + next bit) / 4 of the scalar version is min(7, lg / 2).
+        let g = (d_wl_nw + d_nl_nw + d_ne_nl + (d_wl_ww >> 1)) as u32;
+        let lg = 31 - ((g + 1) | 1).leading_zeros();
+        let grad = (lg >> 1).min(7) as usize;
+        let reg = grad >> 1;
+
+        let base = (wl + nl) >> 1;
+        let base_v = _mm_set1_epi16(base as i16);
+        let west = www as u64 | (ww as u64) << 16 | (wl as u64) << 32 | (nnn as u64) << 48;
+        let own = _mm_insert_epi32::<0>(base_v, med | gap << 16);
+        let near = _mm_unpacklo_epi64(_mm_cvtsi64_si128(west as i64), own);
+        let f = [clamped_diff(rows, base_v), clamped_diff(near, base_v)];
+        let (lw, over) = (lms_w[reg], lms_over[reg]);
+        let dot = _mm_sub_epi32(
+            _mm_add_epi32(_mm_madd_epi16(lw[0], f[0]), _mm_madd_epi16(lw[1], f[1])),
+            _mm_add_epi32(_mm_madd_epi16(over[0], f[0]), _mm_madd_epi16(over[1], f[1])),
+        );
+        let dot = _mm_srai_epi32::<14>(_mm_add_epi32(hsum4_epi32(dot), _mm_set1_epi32(1 << 13)));
+        let pred_v = clamp_u16(_mm_add_epi32(dot, _mm_cvtsi32_si128(base)));
+        let pred_lms = _mm_cvtsi128_si32(pred_v);
+        let band = (pred_lms >= 8) as usize + (pred_lms >= 24) as usize + (pred_lms >= 96) as usize;
+        let ctx = grad << 4 | ((wl > nl) as usize) << 3 | band << 1 | last_up;
+        let bias = err_bias[ctx];
+        let pred = (pred_lms + ((bias + 128) >> 8)).clamp(0, 65535);
+
+        // SAFETY: i < npix.
+        let Some(val) = (unsafe { io.code::<MODE>(i, pred) }) else { return false };
+
+        last_up = (val > pred) as usize;
+        let e = val - pred_lms;
+        err_bias[ctx] = bias + (((e.clamp(-64, 64) << 8) - bias) >> 5);
+
+        let norm = hsum4_epi32(_mm_add_epi32(_mm_madd_epi16(f[0], f[0]), _mm_madd_epi16(f[1], f[1])));
+        let norm = _mm_cvtsd_f64(_mm_cvtepi32_pd(_mm_add_epi32(norm, _mm_set1_epi32(64))));
+        let recip = _mm256_set1_pd(norm_reciprocal(819.0, 38, norm));
+        let e = clamped_error::<MODE>(e, val, pred_v, 255);
+        for h in 0..2 {
+            let step = lms_step(_mm256_cvtepi16_epi32(f[h]), recip, e);
+            (lms_w[reg][h], lms_over[reg][h]) = add_weights(lw[h], over[h], step);
+        }
+        (www, ww, wl) = (ww, wl, val);
+    }
+    true
+}
+
+/// `clamp(tap - base, -4095, 4095)` for eight u16 taps.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2")]
+fn clamped_diff(taps: std::arch::x86_64::__m128i, base: std::arch::x86_64::__m128i) -> std::arch::x86_64::__m128i {
+    use std::arch::x86_64::{_mm_min_epu16, _mm_set1_epi16, _mm_sub_epi16, _mm_subs_epu16};
+    let lim = _mm_set1_epi16(4095);
+    _mm_sub_epi16(
+        _mm_min_epu16(_mm_subs_epu16(taps, base), lim),
+        _mm_min_epu16(_mm_subs_epu16(base, taps), lim),
+    )
+}
+
+/// Each i32 lane clamped to 0..=65535.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2")]
+fn clamp_u16(v: std::arch::x86_64::__m128i) -> std::arch::x86_64::__m128i {
+    use std::arch::x86_64::{_mm_max_epi32, _mm_min_epi32, _mm_set1_epi32, _mm_setzero_si128};
+    _mm_min_epi32(_mm_max_epi32(v, _mm_setzero_si128()), _mm_set1_epi32(65535))
+}
+
+/// `clamp(e, -lim, lim)` in four f64 lanes, where `e` is `val` minus lane 0 of `pred`. Unless
+/// decoding, `val` does not wait for `pred`: staying in vector registers is then faster.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2")]
+fn clamped_error<const MODE: u8>(
+    e: i32,
+    val: i32,
+    pred: std::arch::x86_64::__m128i,
+    lim: i32,
+) -> std::arch::x86_64::__m256d {
+    use std::arch::x86_64::*;
+    if MODE == 1 {
+        return _mm256_set1_pd(e.clamp(-lim, lim) as f64);
+    }
+    let e = _mm_sub_epi32(_mm_cvtsi32_si128(val), pred);
+    let e = _mm_min_epi32(_mm_max_epi32(e, _mm_set1_epi32(-lim)), _mm_set1_epi32(lim));
+    _mm256_cvtepi32_pd(_mm_broadcastd_epi32(e))
+}
+
+/// Sum of the four i32 lanes, in lane 0.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2")]
+fn hsum4_epi32(v: std::arch::x86_64::__m128i) -> std::arch::x86_64::__m128i {
+    use std::arch::x86_64::{_mm_add_epi32, _mm_shuffle_epi32};
+    let v = _mm_add_epi32(v, _mm_shuffle_epi32::<0b01_00_11_10>(v));
+    _mm_add_epi32(v, _mm_shuffle_epi32::<0b10_11_00_01>(v))
+}
+
+/// Truncated `e * k * f / norm` for eight taps, see [`norm_reciprocal`]. Fits i16.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2")]
+fn lms_step(
+    f: std::arch::x86_64::__m256i,
+    recip: std::arch::x86_64::__m256d,
+    e: std::arch::x86_64::__m256d,
+) -> std::arch::x86_64::__m128i {
+    use std::arch::x86_64::*;
+    let part = |f: __m128i| _mm256_cvttpd_epi32(_mm256_mul_pd(_mm256_mul_pd(_mm256_cvtepi32_pd(f), recip), e));
+    _mm_packs_epi32(part(_mm256_castsi256_si128(f)), part(_mm256_extracti128_si256::<1>(f)))
+}
+
+/// `clamp(weight + step, -32768, 32768)` for weights held as `lw - over`, `over` 0 or -1.
+/// `over` is -1 only where `lw` is 32767, and `step` is far from the ends of i16.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2")]
+fn add_weights(
+    lw: std::arch::x86_64::__m128i,
+    over: std::arch::x86_64::__m128i,
+    step: std::arch::x86_64::__m128i,
+) -> (std::arch::x86_64::__m128i, std::arch::x86_64::__m128i) {
+    use std::arch::x86_64::{_mm_add_epi16, _mm_adds_epi16, _mm_cmpgt_epi16, _mm_sub_epi16};
+    let step = _mm_sub_epi16(step, over);
+    let sat = _mm_adds_epi16(lw, step);
+    // The wrapping sum is lower than the saturated one only after an overflow upward.
+    (sat, _mm_cmpgt_epi16(sat, _mm_add_epi16(lw, step)))
+}
+
+/// AVX2 [`pred2d16_nlms_scalar`], bit-exact, for rows of [`PRED16_SIMD_MIN_W`] pixels and up.
+///
+/// Taps in the order nw nl ne nnw nn nne ww wl. A tap minus `base` needs 17 bits, so the dot
+/// product is taken as `w . (tap - 32768) - w . (base - 32768)`, whose factors are i16. Lanes and
+/// sums stay below 8 * 2048 * 65535 < 2^31 in magnitude. The norm (< 2^35) is summed in f64,
+/// exactly. A weight step is at most 512 * 128 * f / (256 + f^2) <= 2048, so i16 holds the
+/// weight plus step before the clamp to +-2048.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn pred2d16_nlms_avx2<const MODE: u8, const ONE_CTX: bool>(input: &[u8], out: &mut [u8], want: &[u8], w: usize, flags: u8) -> bool {
+    use std::arch::x86_64::*;
+    assert!(w >= PRED16_SIMD_MIN_W);
+    let mu = if (flags & 8) != 0 { 128.0 } else { 64.0 };
+    let io = Pred16Io::new::<MODE>(input, out, want, (flags & 1) != 0);
+    // SAFETY: the buffers outlive this call and are only touched through `io`.
+    if !unsafe { io.first_row::<MODE>(w) } {
+        return false;
+    }
+    if io.npix <= w {
+        return true;
+    }
+    let mut weights = [_mm_setr_epi16(-256, 256, 128, 32, -64, 32, -64, 256); 8];
+    let flip = _mm_set1_epi16(i16::MIN);
+    // SAFETY: w >= 8 and w - 1 < npix.
+    let (mut wl, mut ww) = unsafe { (io.get(w - 1), io.get(w - 2)) };
+    let (mut nl, mut ne, mut nne) = (0, 0, 0);
+    for i in w..io.npix {
+        let (nw, nn, rows);
+        if i >= 3 * w {
+            // SAFETY: the 8-pixel loads start at i - w - 1 and i - 2w - 4 (>= w - 4) and end at
+            // most at i - w + 6 < i < npix, as w >= 8.
+            unsafe {
+                (nw, nl, nn) = (nl, ne, nne);
+                ne = io.get(i - w + 1);
+                nne = io.get(i - 2 * w + 1);
+                rows = _mm_blend_epi16::<0b1111_1000>(io.get8(i - w - 1), io.get8(i - 2 * w - 4));
+            }
+        } else {
+            // SAFETY: each index is checked against 0 here and is below i < npix, as w >= 8.
+            unsafe {
+                nl = io.get(i - w);
+                nn = if i >= 2 * w { io.get(i - 2 * w) } else { nl };
+                nw = if i > w { io.get(i - w - 1) } else { nl };
+                ne = io.get(i - w + 1);
+                let nnw = if i > 2 * w { io.get(i - 2 * w - 1) } else { nw };
+                nne = if i >= 2 * w { io.get(i - 2 * w + 1) } else { ne };
+                rows = _mm_setr_epi16(nw as i16, nl as i16, ne as i16, nnw as i16, nn as i16, nne as i16, 0, 0);
+            }
+        }
+        let mut ctx = 0usize;
+        if !ONE_CTX {
+            let dh = (wl - ww).abs() + (nl - nw).abs() + (ne - nl).abs();
+            let dv = (wl - nw).abs() + (nl - nn).abs() + (ne - nne).abs();
+            let (flat, busy) = if (flags >> 1 & 3) == 1 {
+                ((dh + dv >= 64) as usize, 0)
+            } else {
+                ((dv <= dh) as usize, (dh + dv >= 128) as usize)
+            };
+            let dir = select_unpredictable(dh > dv * 2, 1, 2 + flat);
+            ctx = select_unpredictable(dv > dh * 2, 0, dir) | busy << 2;
+        }
+        let base = (wl + nl) >> 1;
+        let base_v = _mm_set1_epi16(base as i16);
+        let taps = _mm_insert_epi32::<3>(rows, ww | wl << 16);
+        let lw = weights[ctx];
+        let dot = _mm_sub_epi32(
+            _mm_madd_epi16(lw, _mm_xor_si128(taps, flip)),
+            _mm_madd_epi16(lw, _mm_xor_si128(base_v, flip)),
+        );
+        let dot = _mm_srai_epi32::<10>(hsum4_epi32(dot));
+        let pred_v = clamp_u16(_mm_add_epi32(dot, _mm_cvtsi32_si128(base)));
+        let pred = _mm_cvtsi128_si32(pred_v);
+
+        // SAFETY: i < npix.
+        let Some(val) = (unsafe { io.code::<MODE>(i, pred) }) else { return false };
+
+        let f = _mm256_sub_epi32(_mm256_cvtepu16_epi32(taps), _mm256_cvtepu16_epi32(base_v));
+        let f_lo = _mm256_cvtepi32_pd(_mm256_castsi256_si128(f));
+        let f_hi = _mm256_cvtepi32_pd(_mm256_extracti128_si256::<1>(f));
+        let sq = _mm256_add_pd(_mm256_mul_pd(f_lo, f_lo), _mm256_mul_pd(f_hi, f_hi));
+        let sq = _mm_add_pd(_mm256_castpd256_pd128(sq), _mm256_extractf128_pd::<1>(sq));
+        let norm = 256.0 + _mm_cvtsd_f64(_mm_add_sd(sq, _mm_unpackhi_pd(sq, sq)));
+        let recip = _mm256_set1_pd(norm_reciprocal(mu, 40, norm));
+        let e = clamped_error::<MODE>(val - pred, val, pred_v, 512);
+        let step = _mm_packs_epi32(
+            _mm256_cvttpd_epi32(_mm256_mul_pd(_mm256_mul_pd(f_lo, recip), e)),
+            _mm256_cvttpd_epi32(_mm256_mul_pd(_mm256_mul_pd(f_hi, recip), e)),
+        );
+        let lim = _mm_set1_epi16(2048);
+        let low = _mm_set1_epi16(-2048);
+        weights[ctx] = _mm_max_epi16(_mm_min_epi16(_mm_add_epi16(lw, step), lim), low);
+        (ww, wl) = (wl, val);
+    }
+    true
+}
+
+/// Whether the AVX2 predictors can take rows of `w` pixels here.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn pred16_simd(w: usize) -> bool {
+    w >= PRED16_SIMD_MIN_W && std::is_x86_feature_detected!("avx2")
+}
+
+/// Copies (or checks) the odd last byte, which no predictor codes.
+#[cfg(target_arch = "x86_64")]
+fn pred2d16_tail<const MODE: u8>(input: &[u8], out: &mut [u8], want: &[u8]) -> bool {
+    let n = input.len();
+    if (n & 1) != 0 {
+        if MODE == 2 {
+            return want[n - 1] == input[n - 1];
+        }
+        out[n - 1] = input[n - 1];
+    }
+    true
 }
 
 fn calc_h0(p: &[u8]) -> f64 {
@@ -1553,42 +2661,142 @@ fn stride_autocorr(p: &[u8], k: usize, ac_n: usize) -> (u64, u64) {
     }
 }
 
+/// `E8` (CALL rel32) and `E9` (JMP rel32) differ only in their low bit.
+#[inline]
+fn is_x86_branch(b: u8) -> bool {
+    b & 0xFE == 0xE8
+}
+
+/// Adds `delta` to the 24-bit operand of the branch at `p` when the byte after that operand is
+/// `0x00` or `0xFF`, and returns whether it did. Does nothing if `p + 4` is outside `buf`.
+#[inline]
+fn bcj_x86_shift_operand(buf: &mut [u8], p: usize, delta: u32) -> bool {
+    let Some(op) = buf.get_mut(p + 1..).and_then(|tail| tail.first_chunk_mut::<4>()) else {
+        return false;
+    };
+    let hit = matches!(op[3], 0x00 | 0xFF);
+    if hit {
+        let w = u32::from_le_bytes(*op);
+        *op = ((w & 0xFF00_0000) | (w.wrapping_add(delta) & 0x00FF_FFFF)).to_le_bytes();
+    }
+    hit
+}
+
+/// Bit `k` of the result is set when `block[k]` is `E8` or `E9`.
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[inline]
+fn x86_branch_mask_avx2(block: &[u8; 32]) -> u32 {
+    use std::arch::x86_64::{
+        _mm256_and_si256, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8, _mm256_set1_epi8,
+    };
+    // SAFETY: AVX2 is enabled for the whole crate (cfg target_feature = "avx2"), `block` is
+    // 32 readable bytes and loadu has no alignment requirement.
+    unsafe {
+        let v = _mm256_loadu_si256(block.as_ptr().cast());
+        let v = _mm256_and_si256(v, _mm256_set1_epi8(0xFEu8 as i8));
+        _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, _mm256_set1_epi8(0xE8u8 as i8))) as u32
+    }
+}
+
+/// The same over 16 bytes, for builds without AVX2 (SSE2 is part of x86-64).
+#[cfg(all(target_arch = "x86_64", any(test, not(target_feature = "avx2"))))]
+#[inline]
+fn x86_branch_mask_sse2(block: &[u8; 16]) -> u32 {
+    use std::arch::x86_64::{
+        _mm_and_si128, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_set1_epi8,
+    };
+    // SAFETY: SSE2 is part of the x86-64 baseline, `block` is 16 readable bytes and loadu has no
+    // alignment requirement.
+    unsafe {
+        let v = _mm_loadu_si128(block.as_ptr().cast());
+        let v = _mm_and_si128(v, _mm_set1_epi8(0xFEu8 as i8));
+        _mm_movemask_epi8(_mm_cmpeq_epi8(v, _mm_set1_epi8(0xE8u8 as i8))) as u32
+    }
+}
+
+/// The byte-by-byte forward scan of the positions from `from` on: the tail of the block loop, and
+/// the whole filter off x86-64.
+fn bcj_x86_forward_scalar(buf: &mut [u8], from: usize) {
+    for p in from..buf.len().saturating_sub(4) {
+        if is_x86_branch(buf[p]) {
+            bcj_x86_shift_operand(buf, p, p as u32);
+        }
+    }
+}
+
+/// Forward scan that finds the opcodes `N` bytes at a time.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn bcj_x86_forward_blocks<const N: usize>(buf: &mut [u8], branches: impl Fn(&[u8; N]) -> u32) {
+    let end = buf.len().saturating_sub(4);
+    let mut base = 0;
+    while base + N <= end {
+        let Some(block) = buf[base..].first_chunk() else { break };
+        let mut bits = branches(block);
+        while bits != 0 {
+            let k = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            let p = base + k;
+            if bcj_x86_shift_operand(buf, p, p as u32) {
+                // The rewrite of `p + 1..=p + 3` can create or destroy opcodes there, so read those
+                // three again. The next block is loaded after this, so only this one needs it.
+                let live = (1..4).fold(0, |m, d| m | (u32::from(is_x86_branch(buf[p + d])) << d));
+                bits = (bits & !(0b1110 << k)) | ((live << k) & (u32::MAX >> (32 - N)));
+            }
+        }
+        base += N;
+    }
+    bcj_x86_forward_scalar(buf, base);
+}
+
+/// Inverse scan that finds the opcodes `N` bytes at a time, from the end down.
+///
+/// One loop also serves the last, shorter block: the decode-only stub is built for size.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn bcj_x86_inverse_blocks<const N: usize>(buf: &mut [u8], branches: impl Fn(&[u8; N]) -> u32) {
+    let mut end = buf.len().saturating_sub(4);
+    while end != 0 {
+        let base = end.saturating_sub(N);
+        // A rewrite at `p` only touches bytes after `p`, so the mask stays right for the lower
+        // positions. The byte that decides a rewrite can be a rewritten one: it is read from memory.
+        let mut bits = match buf[base..end].first_chunk() {
+            Some(block) => branches(block),
+            None => !(u32::MAX << end), // fewer than `N` positions left: try each one
+        };
+        while bits != 0 {
+            let k = bits.ilog2();
+            bits ^= 1 << k;
+            let p = base + k as usize;
+            if is_x86_branch(buf[p]) {
+                bcj_x86_shift_operand(buf, p, (p as u32).wrapping_neg());
+            }
+        }
+        end = base;
+    }
+}
+
 /// Forward x86 branch filter: turns relative E8/E9 targets into absolute ones, in place.
 /// Positions are scanned front to back; `bcj_x86_inverse_inplace` undoes it back to front.
 pub fn bcj_x86_forward_inplace(buf: &mut [u8]) {
-    let n = buf.len();
-    let mut i = 0;
-    while i + 5 <= n {
-        if buf[i] == 0xE8 || buf[i] == 0xE9 {
-            let b4 = buf[i + 4];
-            if b4 == 0x00 || b4 == 0xFF {
-                let mut v = (buf[i + 1] as u32) | ((buf[i + 2] as u32) << 8) | ((buf[i + 3] as u32) << 16);
-                v = v.wrapping_add(i as u32) & 0xFF_FFFF;
-                buf[i + 1] = (v & 255) as u8;
-                buf[i + 2] = ((v >> 8) & 255) as u8;
-                buf[i + 3] = ((v >> 16) & 255) as u8;
-            }
-        }
-        i += 1;
-    }
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    bcj_x86_forward_blocks(buf, x86_branch_mask_avx2);
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+    bcj_x86_forward_blocks(buf, x86_branch_mask_sse2);
+    #[cfg(not(target_arch = "x86_64"))]
+    bcj_x86_forward_scalar(buf, 0);
 }
 
 /// Exact inverse of `bcj_x86_forward_inplace` (scans from the end towards the start).
 pub fn bcj_x86_inverse_inplace(buf: &mut [u8]) {
-    let n = buf.len();
-    if n >= 5 {
-        for i in (0..=n - 5).rev() {
-            if buf[i] == 0xE8 || buf[i] == 0xE9 {
-                let b4 = buf[i + 4];
-                if b4 == 0x00 || b4 == 0xFF {
-                    let mut v =
-                        (buf[i + 1] as u32) | ((buf[i + 2] as u32) << 8) | ((buf[i + 3] as u32) << 16);
-                    v = v.wrapping_sub(i as u32) & 0xFF_FFFF;
-                    buf[i + 1] = (v & 255) as u8;
-                    buf[i + 2] = ((v >> 8) & 255) as u8;
-                    buf[i + 3] = ((v >> 16) & 255) as u8;
-                }
-            }
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    bcj_x86_inverse_blocks(buf, x86_branch_mask_avx2);
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+    bcj_x86_inverse_blocks(buf, x86_branch_mask_sse2);
+    #[cfg(not(target_arch = "x86_64"))]
+    for p in (0..buf.len().saturating_sub(4)).rev() {
+        if is_x86_branch(buf[p]) {
+            bcj_x86_shift_operand(buf, p, (p as u32).wrapping_neg());
         }
     }
 }
@@ -1632,43 +2840,17 @@ pub fn image_layout(sp: &Spec) -> Option<(u16, u8)> {
     }
 }
 
-/// Density test on the first 256 KiB: returns `BcjX86` or `BcjArm64` when the buffer looks like
-/// that executable format, otherwise `None`. Needs at least 16 KiB of input.
+/// Branch filter that pays for the whole buffer: `BcjX86`, `BcjArm64` or none. Needs at least
+/// 16 KiB of input.
+#[cfg(feature = "encode")]
 pub fn detect_exec_mode(input: &[u8]) -> Option<Mode> {
-    let n = input.len();
-    if n < 16384 {
+    if input.len() < 16384 {
         return None;
     }
-    let lim = n.min(262144);
-    let mut e89_tot = 0usize;
-    let mut e89_near = 0usize;
-    for i in 0..=lim.saturating_sub(5) {
-        if input[i] == 0xE8 || input[i] == 0xE9 {
-            e89_tot += 1;
-            if input[i + 4] == 0x00 || input[i + 4] == 0xFF {
-                e89_near += 1;
-            }
-        }
-    }
-    if e89_near >= 64 && e89_near * 100 >= e89_tot * 25 && e89_near >= lim / 1200 {
-        return Some(Mode::BcjX86);
-    }
-    let mut arm_b = 0usize;
-    let mut i = 0;
-    while i + 4 <= lim {
-        let inst = u32::from_le_bytes([input[i], input[i + 1], input[i + 2], input[i + 3]]);
-        if (inst & 0x7C00_0000) == 0x1400_0000 {
-            let imm = ((inst << 6) as i32) >> 6;
-            if imm > -262144 && imm < 262144 && imm != 0 {
-                arm_b += 1;
-            }
-        }
-        i += 4;
-    }
-    if arm_b >= lim / 400 && arm_b >= 128 {
-        return Some(Mode::BcjArm64);
-    }
-    None
+    crate::bcj::detect(input).map(|kind| match kind {
+        crate::bcj::BcjKind::X86 => Mode::BcjX86,
+        crate::bcj::BcjKind::Arm64 => Mode::BcjArm64,
+    })
 }
 
 /// Most delta fields a record layout can carry (the wire format's `nspans` limit).
@@ -1978,7 +3160,21 @@ fn record_layouts(input: &[u8], rec_k: usize, c2: &mut Vec<u32>) -> Option<RecLa
     Some(RecLayouts { cands, greedy, dp, use_dp })
 }
 
+/// Median of a non-empty slice of `f64` values under `f64::total_cmp` (upper middle on even len).
+#[cfg(feature = "encode")]
+#[inline(never)]
+fn median_f64(vals: &mut [f64]) -> f64 {
+    vals.sort_unstable_by(f64::total_cmp);
+    vals[vals.len() / 2]
+}
+
+#[cfg(feature = "encode")]
 pub fn auto_select(input: &[u8], allow_bcj: bool) -> Spec {
+    auto_select_with(input, allow_bcj, true)
+}
+
+#[cfg(feature = "encode")]
+pub fn auto_select_with(input: &[u8], allow_bcj: bool, allow_adaptive_pred16: bool) -> Spec {
     let n = input.len();
     let mut best = Spec::default();
     if n < 4096 || looks_like_text(input) {
@@ -2079,8 +3275,7 @@ pub fn auto_select(input: &[u8], allow_bcj: bool) -> Spec {
                         }
                     }
                 }
-                mads.sort_by(|a, b| a.total_cmp(b));
-                let med_mad = mads[mads.len() / 2];
+                let med_mad = median_f64(&mut mads);
 
                 if best_w >= 16 && best_mad < 0.65 * med_mad && best_mad < 3.0 * mad_h + 1.0 {
                     let sub_h0 = calc_h0(sub);
@@ -2104,36 +3299,38 @@ pub fn auto_select(input: &[u8], allow_bcj: bool) -> Spec {
                             cand_2d = sp;
                         }
                     }
-                    for ncc in [0u8, 2u8] {
-                        let sp = Spec {
-                            mode: Mode::Pred2d16Nlms,
-                            width2d: best_w as u16,
-                            flags2d: (if be { 1 } else { 0 }) | (ncc << 1),
-                            ..Default::default()
-                        };
-                        forward(sub, &mut tmp, &sp);
-                        let th0 = calc_h0(&tmp);
-                        let th1 = calc_h1(&tmp, &mut c2);
-                        let sc = 0.45 * th0 + 0.55 * th1;
-                        if th0 < sub_h0 - 0.30 && th1 < sub_h1 - 0.30 && sc < best_2d_sc {
-                            best_2d_sc = sc;
-                            cand_2d = sp;
+                    if allow_adaptive_pred16 {
+                        for ncc in [0u8, 2u8] {
+                            let sp = Spec {
+                                mode: Mode::Pred2d16Nlms,
+                                width2d: best_w as u16,
+                                flags2d: (if be { 1 } else { 0 }) | (ncc << 1),
+                                ..Default::default()
+                            };
+                            forward(sub, &mut tmp, &sp);
+                            let th0 = calc_h0(&tmp);
+                            let th1 = calc_h1(&tmp, &mut c2);
+                            let sc = 0.45 * th0 + 0.55 * th1;
+                            if th0 < sub_h0 - 0.30 && th1 < sub_h1 - 0.30 && sc < best_2d_sc {
+                                best_2d_sc = sc;
+                                cand_2d = sp;
+                            }
                         }
-                    }
-                    {
-                        let sp = Spec {
-                            mode: Mode::Pred2d16Calic,
-                            width2d: best_w as u16,
-                            flags2d: if be { 1 } else { 0 },
-                            ..Default::default()
-                        };
-                        forward(sub, &mut tmp, &sp);
-                        let th0 = calc_h0(&tmp);
-                        let th1 = calc_h1(&tmp, &mut c2);
-                        let sc = 0.45 * th0 + 0.55 * th1;
-                        if th0 < sub_h0 - 0.30 && th1 < sub_h1 - 0.30 && sc < best_2d_sc {
-                            best_2d_sc = sc;
-                            cand_2d = sp;
+                        {
+                            let sp = Spec {
+                                mode: Mode::Pred2d16Calic,
+                                width2d: best_w as u16,
+                                flags2d: if be { 1 } else { 0 },
+                                ..Default::default()
+                            };
+                            forward(sub, &mut tmp, &sp);
+                            let th0 = calc_h0(&tmp);
+                            let th1 = calc_h1(&tmp, &mut c2);
+                            let sc = 0.45 * th0 + 0.55 * th1;
+                            if th0 < sub_h0 - 0.30 && th1 < sub_h1 - 0.30 && sc < best_2d_sc {
+                                best_2d_sc = sc;
+                                cand_2d = sp;
+                            }
                         }
                     }
                     if matches!(
@@ -2171,8 +3368,7 @@ pub fn auto_select(input: &[u8], allow_bcj: bool) -> Spec {
     let med_mad = if mvec.is_empty() {
         64.0
     } else {
-        mvec.sort_by(|a, b| a.total_cmp(b));
-        mvec[mvec.len() / 2]
+        median_f64(&mut mvec)
     };
 
     let mut rec_k = 0usize;
@@ -2364,8 +3560,19 @@ pub fn auto_select(input: &[u8], allow_bcj: bool) -> Spec {
     best
 }
 
+#[cfg(feature = "encode")]
 pub fn encode(p: &[u8], out: &mut Vec<u8>, allow_bcj: bool) -> bool {
-    let sp = auto_select(p, allow_bcj);
+    encode_with(p, out, allow_bcj, true)
+}
+
+#[cfg(feature = "encode")]
+pub fn encode_with(
+    p: &[u8],
+    out: &mut Vec<u8>,
+    allow_bcj: bool,
+    allow_adaptive_pred16: bool,
+) -> bool {
+    let sp = auto_select_with(p, allow_bcj, allow_adaptive_pred16);
     if sp.is_identity() {
         return false;
     }
@@ -2381,6 +3588,11 @@ pub fn encode(p: &[u8], out: &mut Vec<u8>, allow_bcj: bool) -> bool {
 }
 
 pub fn decode(p: &[u8], out: &mut Vec<u8>) -> bool {
+    decode_bounded(p, out, usize::MAX)
+}
+
+/// [`decode`] for at most `max_out` bytes: a stream that gives more is refused.
+pub fn decode_bounded(p: &[u8], out: &mut Vec<u8>, max_out: usize) -> bool {
     if p.len() < 3 || p[0] != b'B' || p[1] != b'J' {
         return false;
     }
@@ -2388,7 +3600,26 @@ pub fn decode(p: &[u8], out: &mut Vec<u8>) -> bool {
         Some(v) => v,
         None => return false,
     };
-    inverse(&p[2 + used..], out, &sp);
+    // The inverse keeps the length.
+    let input = &p[2 + used..];
+    if input.len() > max_out {
+        return false;
+    }
+    inverse(input, out, &sp);
+    true
+}
+
+/// [`decode`] into a slice that has the length of the original. A stream of another length is refused.
+pub fn decode_to_slice(p: &[u8], out: &mut [u8]) -> bool {
+    let Some((sp, used)) = p.strip_prefix(b"BJ").and_then(Spec::deserialize) else {
+        return false;
+    };
+    // The inverse keeps the length.
+    let input = &p[2 + used..];
+    if input.len() != out.len() {
+        return false;
+    }
+    inverse_to_slice(input, out, &sp);
     true
 }
 
@@ -2605,41 +3836,7 @@ pub fn decodes_to(p: &[u8], want: &[u8]) -> bool {
             }
             true
         }
-        Mode::Pred2d16 => {
-            let npix = n / 2;
-            let w = sp.width2d as usize;
-            let be = (sp.flags2d & 1) != 0;
-            let zz = (sp.flags2d & 2) != 0;
-            let shuf = (sp.flags2d & 4) != 0;
-            let kind = (sp.flags2d >> 3) & 3;
-            let ring_len = (2 * w + 1).next_power_of_two();
-            let mask = ring_len - 1;
-            let mut ring = vec![0u16; ring_len];
-            for i in 0..npix {
-                let mut res = if shuf {
-                    u16::from_le_bytes([input[i], input[npix + i]])
-                } else if be {
-                    u16::from_be_bytes([input[2 * i], input[2 * i + 1]])
-                } else {
-                    u16::from_le_bytes([input[2 * i], input[2 * i + 1]])
-                };
-                if zz {
-                    res = zigzag_dec(res as u64, 2) as u16;
-                }
-                let pred = pred2d16_eval_ring(&ring, mask, i, w, kind);
-                let v = pred.wrapping_add(res);
-                ring[i & mask] = v;
-                let (b0, b1) = if be {
-                    ((v >> 8) as u8, (v & 0xff) as u8)
-                } else {
-                    ((v & 0xff) as u8, (v >> 8) as u8)
-                };
-                if want[2 * i] != b0 || want[2 * i + 1] != b1 {
-                    return false;
-                }
-            }
-            !((n & 1) != 0 && want[n - 1] != input[n - 1])
-        }
+        Mode::Pred2d16 => pred2d16_fixed_impl::<2>(input, &mut [], want, &sp),
         Mode::Pred2d8 => {
             let ch = ch_from_flags8(sp.flags2d);
             let stride_row = sp.width2d as usize * ch;
@@ -2822,6 +4019,37 @@ mod tests {
             best
         }
         go(cands, pen, cap, 0, 0, 0, 0.0)
+    }
+
+    #[test]
+    fn stream_mode_and_record_or_image_predicate() {
+        assert_eq!(stream_mode(b""), None);
+        assert_eq!(stream_mode(b"BJ"), None);
+        assert_eq!(stream_mode(b"XX\x01"), None);
+        assert_eq!(stream_mode(b"BJ\xff"), None);
+
+        for mode in [Mode::None, Mode::BcjX86, Mode::BcjArm64] {
+            let hdr = [b'B', b'J', mode as u8];
+            assert_eq!(stream_mode(&hdr), Some(mode));
+            assert!(!mode.is_record_or_image(), "{mode:?}");
+        }
+        for mode in [
+            Mode::Shuf,
+            Mode::ShufDelta,
+            Mode::XorDelta,
+            Mode::RecDelta,
+            Mode::Pred2d16,
+            Mode::ShufXor,
+            Mode::Pred2d8,
+            Mode::RecDelSh,
+            Mode::Pred2d16Nlms,
+            Mode::RecBands,
+            Mode::Pred2d16Calic,
+        ] {
+            let hdr = [b'B', b'J', mode as u8];
+            assert_eq!(stream_mode(&hdr), Some(mode));
+            assert!(mode.is_record_or_image(), "{mode:?}");
+        }
     }
 
     #[test]
@@ -3012,6 +4240,506 @@ mod tests {
                         assert_eq!(((-num) as f64 * s) as i32, ((-num) / d as i64) as i32);
                     }
                 }
+            }
+        }
+    }
+
+    /// 16-bit test images: flat, extreme, alternating, noise, a noisy gradient like a medical
+    /// scan, and steep edges that drive the gap branches and large weights.
+    fn image16(kind: usize, npix: usize, w: usize, be: bool, seed: u64) -> Vec<u8> {
+        let mut s = seed | 1;
+        let mut out = Vec::with_capacity(npix * 2 + 1);
+        for i in 0..npix {
+            let (x, y) = ((i % w) as i64, (i / w) as i64);
+            let r = xorshift(&mut s);
+            let v = match kind {
+                0 => 0,
+                1 => 65535,
+                2 => if i & 1 == 0 { 0 } else { 65535 },
+                3 => if (x + y) & 1 == 0 { 65535 } else { 0 },
+                4 => (r >> 20) as i64 & 0xffff,
+                5 => 1000 + x * 3 + y * 5 + ((r >> 20) % 9) as i64 - 4,
+                6 => 30000 + (x * x + y * y) / 7 % 9000 + ((r >> 20) % 200) as i64,
+                7 => if (x / 5 + y / 3) & 1 == 0 { 12 } else { 4000 + ((r >> 20) % 30) as i64 },
+                _ => (x % 3) * 20000 + (y % 2) * 5000 + ((r >> 20) & 1) as i64,
+            } as u16;
+            out.extend_from_slice(&if be { v.to_be_bytes() } else { v.to_le_bytes() });
+        }
+        out
+    }
+
+    type PredFn = fn(&[u8], &mut [u8], &[u8], &Spec) -> bool;
+
+    /// `[encode, decode, check]` of a predictor against the scalar reference, on one image.
+    fn check_pred16(new: [PredFn; 3], old: [PredFn; 3], data: &[u8], sp: &Spec, what: &str) {
+        let n = data.len();
+        let (mut a, mut b) = (vec![0xA5u8; n], vec![0x5Au8; n]);
+        assert!(old[0](data, &mut a, &[], sp) && new[0](data, &mut b, &[], sp));
+        assert!(a == b, "encode {what}");
+        b.fill(0x5A);
+        assert!(new[1](&a, &mut b, &[], sp));
+        assert!(b == data, "decode {what}");
+        // Residuals no encoder wrote must still decode to the same pixels.
+        let noise = random_bytes(n, n as u64 * 77 + 5);
+        let mut c = vec![0u8; n];
+        assert!(old[1](&noise, &mut c, &[], sp) && new[1](&noise, &mut b, &[], sp));
+        assert!(b == c, "decode noise {what}");
+        assert!(new[2](&a, &mut [], data, sp), "check {what}");
+        assert!(new[2](&noise, &mut [], &c, sp), "check noise {what}");
+        if n == 0 {
+            return;
+        }
+        // One flipped bit anywhere, in the pixels or in the residuals, must be seen.
+        let w = sp.width2d as usize;
+        for at in [0, 1, 2 * w - 1, 2 * w, 4 * w + 1, 6 * w, 6 * w + 1, n / 2, n + n % 2 - 2, n - 1] {
+            let at = at.min(n - 1);
+            for bit in [1u8, 0x80] {
+                let mut bad = data.to_vec();
+                bad[at] ^= bit;
+                assert!(!old[2](&a, &mut [], &bad, sp) && !new[2](&a, &mut [], &bad, sp), "want {at} {what}");
+                let mut bad = a.clone();
+                bad[at] ^= bit;
+                assert!(!old[2](&bad, &mut [], data, sp) && !new[2](&bad, &mut [], data, sp), "res {at} {what}");
+            }
+        }
+    }
+
+    const PRED16_WIDTHS: [usize; 11] = [1, 2, 3, 4, 7, 8, 9, 16, 33, 256, 512];
+
+    fn pred16_sizes(w: usize) -> [usize; 9] {
+        // Bytes: empty, below one pixel, inside and around the three prologue rows, then long.
+        [0, 1, 3, 2 * w + 2, 4 * w + 3, 6 * w - 2, 6 * w + 3, 14 * w + 1, 40 * w + 4000]
+    }
+
+    #[test]
+    fn pred2d16_fixed_simd_matches_scalar() {
+        let new: [PredFn; 3] = [
+            pred2d16_fixed_impl::<0>,
+            pred2d16_fixed_impl::<1>,
+            pred2d16_fixed_impl::<2>,
+        ];
+        let old: [PredFn; 3] = [
+            pred2d16_fixed_scalar::<0>,
+            pred2d16_fixed_scalar::<1>,
+            pred2d16_fixed_scalar::<2>,
+        ];
+        for w in [1usize, 2, 8, 9, 10, 16, 17, 33, 256, 512] {
+            for n in pred16_sizes(w) {
+                for img_kind in [0usize, 3, 4, 5, 7, 8] {
+                    // Test all 32 valid flags2d combinations: be (bit 0), zz (bit 1),
+                    // shuf (bit 2), and all 4 predictor kinds (bits 3..4).
+                    for flags in 0u8..32 {
+                        let mut data =
+                            image16(img_kind, n / 2, w, flags & 1 != 0, (w * 149 + n + flags as usize) as u64);
+                        data.resize(n, 0x3C);
+                        let sp = Spec {
+                            mode: Mode::Pred2d16,
+                            width2d: w as u16,
+                            flags2d: flags,
+                            ..Default::default()
+                        };
+                        check_pred16(
+                            new,
+                            old,
+                            &data,
+                            &sp,
+                            &format!("w={w} n={n} img={img_kind} flags={flags:#04x}"),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// The shortcut for a prediction in range, against the clamp it stands for: around both ends of
+    /// the range, and with every kind of residual.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn a_residual_added_ahead_of_the_shift_is_the_same() {
+        fn check<const SHIFT: u32>() {
+            let top = 65_536 << SHIFT;
+            let sums = [-(16 * 65_535), -top, -1, 0, 1, top / 2, top - 1, top, top + 1, 26 * 65_535];
+            for sum in sums.into_iter().flat_map(|sum| sum - 40..sum + 40) {
+                for res in [0u16, 1, 7, 255, 32_767, 32_768, 65_000, 65_534, 65_535] {
+                    let want = ((sum >> SHIFT).clamp(0, 65_535) as u16).wrapping_add(res);
+                    assert_eq!(unshift_pred::<SHIFT>(sum, res), want, "{sum} >> {SHIFT}, {res}");
+                }
+            }
+        }
+        check::<3>();
+        check::<4>();
+    }
+
+    #[test]
+    fn a_slice_takes_what_a_vector_does() {
+        let data = image16(5, 5_000, 64, false, 7);
+        let spec = |mode| Spec { mode, stride: 2, width2d: 64, ..Default::default() };
+        for mode in [Mode::Shuf, Mode::ShufDelta, Mode::Pred2d16, Mode::Pred2d16Calic] {
+            let (mut coded, mut body) = (b"BJ".to_vec(), Vec::new());
+            spec(mode).serialize(&mut coded);
+            forward(&data, &mut body, &spec(mode));
+            coded.extend_from_slice(&body);
+            let mut out = vec![0xA5; data.len()];
+            assert!(decode_to_slice(&coded, &mut out) && out == data, "{mode:?}");
+            // Another length, and streams that are none.
+            assert!(!decode_to_slice(&coded, &mut out[1..]), "{mode:?}");
+            assert!(!decode_to_slice(&coded[..coded.len() - 1], &mut out), "{mode:?}");
+            for bad in [&b""[..], b"B", b"BJ", b"XX\0\0\0\0", &[&b"BJ"[..], &[0xFF; 40]].concat()] {
+                assert!(!decode_to_slice(bad, &mut out), "{bad:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn rec_modes_tiled_inverse_roundtrips_across_tile_boundaries() {
+        for mode in [Mode::RecDelta, Mode::RecDelSh, Mode::RecBands] {
+            for k in [7usize, 16, 28] {
+                for nrec in [0usize, 1, 2, SHUF_TILE_RECS - 1, SHUF_TILE_RECS, SHUF_TILE_RECS + 3, 2 * SHUF_TILE_RECS + 17] {
+                    for tail in [0usize, 1, k - 1] {
+                        let raw = random_bytes(nrec * k + tail, (k * 977 + nrec * 13 + tail) as u64);
+                        let mut sp = Spec {
+                            mode,
+                            stride: k as u8,
+                            nspans: 3,
+                            nbands: 3,
+                            ..Default::default()
+                        };
+                        sp.spans[0] = Span { col: 0, width: 1, be: false, zz: true };
+                        sp.spans[1] = Span { col: 1, width: 2, be: true, zz: false };
+                        sp.spans[2] = Span { col: 3, width: 4, be: (k & 1) == 0, zz: true };
+                        for c in 0..k {
+                            sp.col_band[c] = (c % 3) as u8;
+                        }
+                        let mut body = Vec::new();
+                        forward(&raw, &mut body, &sp);
+                        let mut framed = b"BJ".to_vec();
+                        sp.serialize(&mut framed);
+                        framed.extend_from_slice(&body);
+                        let mut back = Vec::new();
+                        assert!(decode(&framed, &mut back), "{mode:?} k={k} nrec={nrec} tail={tail}");
+                        assert_eq!(back, raw, "{mode:?} k={k} nrec={nrec} tail={tail}");
+                        assert!(decodes_to(&framed, &raw), "{mode:?} k={k} nrec={nrec} tail={tail}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn calic_simd_matches_scalar() {
+        let new: [PredFn; 3] = [pred2d16_calic_impl::<0>, pred2d16_calic_impl::<1>, pred2d16_calic_impl::<2>];
+        let old: [PredFn; 3] = [pred2d16_calic_scalar::<0>, pred2d16_calic_scalar::<1>, pred2d16_calic_scalar::<2>];
+        for w in PRED16_WIDTHS {
+            for n in pred16_sizes(w) {
+                for kind in 0..9 {
+                    for be in [false, true] {
+                        let mut data = image16(kind, n / 2, w, be, (w * 131 + n) as u64);
+                        data.resize(n, 0x3C);
+                        let sp = Spec { mode: Mode::Pred2d16Calic, width2d: w as u16, flags2d: be as u8, ..Default::default() };
+                        check_pred16(new, old, &data, &sp, &format!("w={w} n={n} kind={kind} be={be}"));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nlms_simd_matches_scalar() {
+        let new: [PredFn; 3] = [pred2d16_nlms_impl::<0>, pred2d16_nlms_impl::<1>, pred2d16_nlms_impl::<2>];
+        let old: [PredFn; 3] = [pred2d16_nlms_scalar::<0>, pred2d16_nlms_scalar::<1>, pred2d16_nlms_scalar::<2>];
+        for w in PRED16_WIDTHS {
+            for n in pred16_sizes(w) {
+                for kind in 0..9 {
+                    // Bit 0: big endian, bits 1-2: 1, 4 or 8 contexts, bit 3: fast rate.
+                    for flags in [0u8, 1, 2, 5, 8, 11, 12] {
+                        let mut data = image16(kind, n / 2, w, flags & 1 != 0, (w * 137 + n) as u64);
+                        data.resize(n, 0x3C);
+                        let sp = Spec { mode: Mode::Pred2d16Nlms, width2d: w as u16, flags2d: flags, ..Default::default() };
+                        check_pred16(new, old, &data, &sp, &format!("w={w} n={n} kind={kind} flags={flags}"));
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn add_weights_matches_i32_clamp() {
+        use std::arch::x86_64::{__m128i, _mm_loadu_si128, _mm_storeu_si128};
+        #[target_feature(enable = "avx2")]
+        fn run(w: [i32; 8], d: [i32; 8]) -> [i32; 8] {
+            let over = w.map(|w| -((w == 32768) as i16));
+            let lw: [i16; 8] = std::array::from_fn(|k| (w[k] + over[k] as i32) as i16);
+            let d = d.map(|d| d as i16);
+            let (mut a, mut b) = ([0i16; 8], [0i16; 8]);
+            // SAFETY: every array is 16 bytes; loadu and storeu need no alignment.
+            unsafe {
+                let load = |p: &[i16; 8]| _mm_loadu_si128(p.as_ptr().cast());
+                let (x, y) = add_weights(load(&lw), load(&over), load(&d));
+                _mm_storeu_si128(a.as_mut_ptr().cast::<__m128i>(), x);
+                _mm_storeu_si128(b.as_mut_ptr().cast::<__m128i>(), y);
+            }
+            for k in 0..8 {
+                assert!(b[k] == 0 || (b[k] == -1 && a[k] == 32767));
+            }
+            std::array::from_fn(|k| a[k] as i32 - b[k] as i32)
+        }
+        if !std::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        // Every weight, with every kind of step a pixel can cause (below 13_053 in magnitude).
+        for w0 in (-32768..=32768i32).step_by(8) {
+            let w: [i32; 8] = std::array::from_fn(|k| (w0 + k as i32).min(32768));
+            for d0 in [-13_053, -13_000, -4096, -257, -9, -8, -4, -1, 0, 1, 2, 5, 9, 255, 4095, 12_999, 13_045] {
+                for flip in [false, true] {
+                    let d: [i32; 8] = std::array::from_fn(|k| d0 + if flip { 7 - k as i32 } else { k as i32 });
+                    let want: [i32; 8] = std::array::from_fn(|k| (w[k] + d[k]).clamp(-32768, 32768));
+                    // SAFETY: AVX2 was detected above.
+                    assert_eq!(unsafe { run(w, d) }, want, "w={w:?} d={d:?}");
+                }
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn norm_reciprocal_truncates_like_i64() {
+        let mut s = 0x1234_5678_9ABC_DEFu64;
+        // CALIC, then NLMS: k, s, largest |e|, largest |f|, constant and largest norm.
+        for (k, sh, emax, fmax, lo, hi) in [
+            (819i64, 38u32, 255i64, 4095i64, 64i64, 64 + 14 * 4095 * 4095),
+            (64, 40, 512, 65535, 256, 256 + 8 * 65535 * 65535),
+            (128, 40, 512, 65535, 256, 256 + 8 * 65535 * 65535),
+        ] {
+            for t in 0..400_000u64 {
+                let r = xorshift(&mut s);
+                let e = 1 + (r % emax as u64) as i64;
+                let f = 1 + ((r >> 20) % fmax as u64) as i64;
+                let u = e * k * f;
+                // Divisors that put the quotient on, just above or just below an integer.
+                let q = 1 + (xorshift(&mut s) % (u / lo + 1) as u64) as i64;
+                let norm = if t % 4 == 0 { lo + (r >> 13) as i64 % (hi - lo + 1) } else { u / q + (t % 4) as i64 - 2 };
+                let recip = norm_reciprocal(k as f64, sh, norm.clamp(lo, hi) as f64);
+                for (e, f) in [(e, f), (-e, f), (e, -f), (-e, -f), (0, f), (e, 0)] {
+                    let got = (f as f64 * recip * e as f64) as i64;
+                    assert_eq!(got, e * k * f / norm.clamp(lo, hi), "e={e} f={f} norm={norm}");
+                }
+            }
+        }
+    }
+    /// Residual bytes are part of the archive format: pin them for both predictors.
+    #[test]
+    fn pred16_streams_are_frozen() {
+        let fnv = |h: u64, p: &[u8]| p.iter().fold(h, |h, &b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
+        for (mode, flags, want) in PRED16_GOLDEN {
+            let mut h = 0xcbf2_9ce4_8422_2325u64;
+            for w in [16usize, 100, 512] {
+                for kind in 0..9 {
+                    let data = image16(kind, 20_000, w, flags & 1 != 0, 9 + w as u64);
+                    let mut out = Vec::new();
+                    forward(&data, &mut out, &Spec { mode, width2d: w as u16, flags2d: flags, ..Default::default() });
+                    h = fnv(h, &out);
+                }
+            }
+            assert_eq!(h, want, "{mode:?} flags={flags} got {h:#018x}");
+        }
+    }
+
+    const PRED16_GOLDEN: [(Mode, u8, u64); 5] = [
+        (Mode::Pred2d16Calic, 0, 0x0263_5e4f_e78a_5384),
+        (Mode::Pred2d16Calic, 1, 0x0263_5e4f_e78a_5384),
+        (Mode::Pred2d16Nlms, 0, 0x69ac_c267_c489_a6c0),
+        (Mode::Pred2d16Nlms, 3, 0x92f4_3c38_19d6_3848),
+        (Mode::Pred2d16Nlms, 12, 0x36fa_fa8e_0161_a7bf),
+    ];
+}
+
+/// The x86 branch filter must match the plain byte-by-byte scan on every input: it is part of the
+/// archive format, and a rewritten operand can create or destroy the opcodes that follow it.
+#[cfg(test)]
+mod bcj_x86_tests {
+    use super::*;
+
+    /// One byte-by-byte step: moves the 24-bit operand at `p + 1` by `delta` when the byte after it
+    /// is `0x00` or `0xFF`.
+    fn reference_step(buf: &mut [u8], p: usize, delta: u32) {
+        if (buf[p] == 0xE8 || buf[p] == 0xE9) && (buf[p + 4] == 0x00 || buf[p + 4] == 0xFF) {
+            let v = u32::from(buf[p + 1]) | (u32::from(buf[p + 2]) << 8) | (u32::from(buf[p + 3]) << 16);
+            let v = v.wrapping_add(delta) & 0x00FF_FFFF;
+            buf[p + 1] = v as u8;
+            buf[p + 2] = (v >> 8) as u8;
+            buf[p + 3] = (v >> 16) as u8;
+        }
+    }
+
+    fn reference_forward(buf: &mut [u8]) {
+        for p in 0..buf.len().saturating_sub(4) {
+            reference_step(buf, p, p as u32);
+        }
+    }
+
+    fn reference_inverse(buf: &mut [u8]) {
+        for p in (0..buf.len().saturating_sub(4)).rev() {
+            reference_step(buf, p, (p as u32).wrapping_neg());
+        }
+    }
+
+    type Filter = fn(&mut [u8]);
+
+    /// Every build of the filter that this binary can run: name, forward, inverse.
+    fn variants() -> Vec<(&'static str, Filter, Filter)> {
+        #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
+        let mut all = vec![("public", bcj_x86_forward_inplace as Filter, bcj_x86_inverse_inplace as Filter)];
+        // With AVX2 in the build, `public` is the AVX2 path and this is the only run of the SSE2 one.
+        #[cfg(target_arch = "x86_64")]
+        all.push((
+            "sse2",
+            |buf| bcj_x86_forward_blocks(buf, x86_branch_mask_sse2),
+            |buf| bcj_x86_inverse_blocks(buf, x86_branch_mask_sse2),
+        ));
+        all
+    }
+
+    /// Runs both directions of every variant on `buf[off..]` and compares the whole buffer, so a
+    /// write outside the slice also fails. The inverse runs on the raw input too: it must match the
+    /// reference on any bytes, not only on filtered ones.
+    fn check_at(buf: &[u8], off: usize) {
+        let mut fwd = buf.to_vec();
+        reference_forward(&mut fwd[off..]);
+        let mut inv = buf.to_vec();
+        reference_inverse(&mut inv[off..]);
+        for (name, forward, inverse) in variants() {
+            let mut got = buf.to_vec();
+            forward(&mut got[off..]);
+            assert_eq!(got, fwd, "{name} forward, len {} off {off}", buf.len() - off);
+            inverse(&mut got[off..]);
+            assert_eq!(got, buf, "{name} roundtrip, len {} off {off}", buf.len() - off);
+            let mut got = buf.to_vec();
+            inverse(&mut got[off..]);
+            assert_eq!(got, inv, "{name} inverse, len {} off {off}", buf.len() - off);
+        }
+    }
+
+    fn check(buf: &[u8]) {
+        check_at(buf, 0);
+    }
+
+    fn xorshift(s: &mut u64) -> u64 {
+        *s ^= *s << 13;
+        *s ^= *s >> 7;
+        *s ^= *s << 17;
+        *s
+    }
+
+    /// Random bytes where `dense` in 8 come from the opcodes and operand bytes the filter looks at.
+    fn mix(len: usize, seed: u64, dense: u64) -> Vec<u8> {
+        let mut s = seed | 1;
+        (0..len)
+            .map(|_| {
+                let r = xorshift(&mut s);
+                if r & 7 < dense {
+                    [0xE8, 0xE9, 0xE7, 0x00, 0xFF, 0x00, 0xFF, 0xE8][(r >> 8) as usize & 7]
+                } else {
+                    (r >> 24) as u8
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn every_length_up_to_128() {
+        for len in 0..=128 {
+            for dense in [0, 4, 7, 8] {
+                for seed in 0..24 {
+                    check(&mix(len, seed * 1_000_003 + len as u64 + dense, dense));
+                }
+            }
+            for fill in [0x00, 0xE7, 0xE8, 0xE9, 0xFF] {
+                check(&vec![fill; len]);
+            }
+        }
+    }
+
+    #[test]
+    fn misaligned_slices() {
+        for off in 0..=31 {
+            for len in [0, 4, 5, 15, 16, 17, 20, 31, 32, 33, 36, 37, 63, 64, 65, 68, 69, 200, 1000] {
+                check_at(&mix(off + len, (off * 4099 + len) as u64, 5), off);
+                check_at(&mix(off + len, (off * 131 + len) as u64, 8), off);
+            }
+        }
+    }
+
+    #[test]
+    fn cascading_runs_across_block_edges() {
+        let patterns: [&[u8]; 8] = [
+            &[0xE8, 0xE8, 0xE8, 0xE8, 0x00],
+            &[0xE8, 0xFF, 0xE9, 0x00, 0xFF],
+            &[0xE9, 0xE9, 0xE9, 0xE9, 0xFF],
+            &[0xE8, 0x00, 0x00, 0x00, 0x00],
+            &[0xE8, 0xFF, 0xFF, 0xFF, 0xFF],
+            &[0xE7, 0xE7, 0xE8, 0x00, 0x00, 0x00],
+            &[0xE8, 0xE8, 0x00],
+            &[0xE9, 0xE8, 0xFF, 0x00],
+        ];
+        for pattern in patterns {
+            for shift in 0..=68 {
+                for reps in [1, 2, 3, 8, 40] {
+                    let mut buf = vec![0x11; shift];
+                    buf.extend(pattern.iter().copied().cycle().take(pattern.len() * reps));
+                    check(&buf);
+                    buf.extend_from_slice(&[0x11; 37]);
+                    check(&buf);
+                }
+            }
+        }
+    }
+
+    /// Every string of 9 bytes over the four values that matter, laid over the 16 and 32 byte edges.
+    #[test]
+    fn all_short_strings_over_block_edges() {
+        const ALPHABET: [u8; 4] = [0xE8, 0xE7, 0x00, 0xFF];
+        for code in 0..4usize.pow(9) {
+            let word: [u8; 9] = std::array::from_fn(|k| ALPHABET[(code >> (2 * k)) & 3]);
+            for at in [11, 27] {
+                let mut buf = [0x11u8; 48];
+                buf[at..at + 9].copy_from_slice(&word);
+                check(&buf);
+            }
+        }
+    }
+
+    /// A rewrite at `p` turns operand byte `k` into an opcode, or turns that opcode into another byte.
+    #[test]
+    fn rewrites_create_and_destroy_opcodes_at_block_edges() {
+        for p in 0..=100usize {
+            for k in 1..=3usize {
+                for opcode in [0xE8u8, 0xE9] {
+                    for high in [0x00u8, 0xFF] {
+                        let shifted = u32::from(opcode) << (8 * (k - 1));
+                        // Forward adds `p`: start below the target so that the sum creates `opcode`.
+                        let create = shifted.wrapping_sub(p as u32);
+                        // Or start with the opcode already there, for the sum to destroy it.
+                        for operand in [create, shifted, shifted.wrapping_add(p as u32)] {
+                            let mut buf = vec![0x11u8; p + 48];
+                            buf[p] = 0xE8;
+                            buf[p + 1..p + 4].copy_from_slice(&operand.to_le_bytes()[..3]);
+                            buf[p + 4] = high;
+                            buf[p + k + 4] = high;
+                            check(&buf);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn random_buffers_up_to_256_kib() {
+        let lens = [129, 255, 256, 257, 1023, 1024, 4095, 4101, 65_535, 65_536, 65_541, 262_144];
+        for (n, len) in lens.into_iter().enumerate() {
+            for dense in [0, 1, 4, 8] {
+                check(&mix(len, 0x9E37_79B9 + (n as u64) * 977 + dense, dense));
             }
         }
     }

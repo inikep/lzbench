@@ -1,6 +1,8 @@
 //! Generic 100% Lossless XML Tag-Tree + Leaf & Attribute Columnar Shredder (`xml_shred.h`).
+//! Inspired by XMill (Hartmut Liefke & Dan Suciu, SIGMOD 2000).
 //! Emits and decodes v2 ("X2") streams.
 
+use super::bounded::decode_to;
 use super::find_byte;
 use super::reorder::{MatchSink, Sink};
 use super::struct_text::{
@@ -610,7 +612,7 @@ fn decode_v2<O: Sink>(p: &[u8], out: &mut O) -> bool {
     let orig_size = get_u64(&p[2..10]);
     let esc = p[10];
     let ncols = p[11] as usize;
-    if ncols == 0 || ncols > 250 {
+    if ncols == 0 || ncols > 250 || orig_size > out.limit() as u64 {
         return false;
     }
     let mut pos = 12usize;
@@ -667,9 +669,10 @@ fn decode_v2<O: Sink>(p: &[u8], out: &mut O) -> bool {
     pos += skel_len;
 
     let mut dcols = Vec::with_capacity(ncols);
+    let mut room = orig_size as usize;
     for &cnt in counts.iter().take(ncols) {
         if cnt > 0 {
-            let dc = match decode_column(p, &mut pos, cnt, &[]) {
+            let dc = match decode_column(p, &mut pos, cnt, &[], &mut room) {
                 Some(v) => v,
                 None => return false,
             };
@@ -750,8 +753,12 @@ pub fn decode_into<O: Sink>(p: &[u8], out: &mut O) -> bool {
 }
 
 pub fn decode(p: &[u8], out: &mut Vec<u8>) -> bool {
-    out.clear();
-    decode_into(p, out)
+    decode_bounded(p, out, usize::MAX)
+}
+
+/// [`decode`] for at most `max_out` bytes: a stream that announces more is refused.
+pub fn decode_bounded(p: &[u8], out: &mut Vec<u8>, max_out: usize) -> bool {
+    decode_to(out, max_out, |out| decode_into(p, out))
 }
 
 pub fn decodes_to(p: &[u8], want: &[u8]) -> bool {

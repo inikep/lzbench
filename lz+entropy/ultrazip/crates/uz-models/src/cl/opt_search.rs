@@ -42,6 +42,8 @@ impl MatchRange {
 /// The searches of one parse. The ranges hold for the bytes they were found in: every call
 /// must pass the same `src`.
 pub(super) struct OptSearch {
+    /// Fast DP can jump to the end of a normal match the finder skipped.
+    pub(super) skip_len: u32,
     pub(super) remaining: u64,
     pub(super) changed: bool,
     pub(super) exhausted: bool,
@@ -52,6 +54,7 @@ pub(super) struct OptSearch {
 impl OptSearch {
     pub(super) fn new(remaining: u64, range_slots: usize) -> Self {
         Self {
+            skip_len: u32::MAX,
             remaining,
             changed: false,
             exhausted: false,

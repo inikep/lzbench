@@ -31,8 +31,15 @@
 //! Entries are sorted by path (strictly increasing bytes), which rules out duplicates. Paths are
 //! normalized relative `/`-separated UTF-8 with no empty, `.` or `..` component, no `\`, `:` or
 //! control character. A file's spans must cover exactly `size` bytes as one contiguous range of
-//! the logical stream, and file ranges never overlap.
+//! the logical stream, and file ranges never overlap. Front-coded decoded paths may expand up to
+//! 32 times the catalog body length (clamped to a 64 MiB floor and 1 GiB ceiling) against
+//! prefix-compression bombs, and total decoded in-memory catalog storage (entry records, file
+//! metadata, spans, paths, and stream order) is bounded by a configurable decode byte budget
+//! defaulting to [`DEFAULT_CATALOG_DECODE_BYTES`] (`128 MiB`), which callers such as `uz` scale
+//! with `--mem` via [`catalog_decode_budget`]. Exceeding the decode budget returns
+//! [`Error::InvalidInput`].
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
@@ -40,18 +47,22 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use uz_kernels::crc32::{crc32, crc32_update};
-use uz_kernels::{Error, Result};
+use uz_kernels::crc32::{crc32, crc32_combine, crc32_update};
+use uz_kernels::{CorePreference, Error, Result, SpareThreads};
 
 use crate::format::{
     ARCHIVE_FLAG_HAS_INDEX, ARCHIVE_FLAG_SHARED_DICT, ARCHIVE_HEADER_LEN, ArchiveHeader,
     ArchiveInfo, ArchiveOptions, CONTAINER_VERSION, END_TRAILER_LEN, EndTrailer, FooterIndex,
     INDEX_EOF_LEN, INDEX_HEADER_LEN, SegmentSummary, encode_footer_index, footer_index_encoded_len,
-    get_varint_u64, inspect_archive, put_varint_u64, read_exact_checked, try_alloc_vec,
-    write_archive_header, write_end_trailer,
+    get_varint_u64, inspect_archive, put_varint_u64, try_alloc_vec, write_archive_header,
+    write_end_trailer,
 };
+use crate::pipeline::{Limits, run_ordered};
 use crate::reader::PositionedRead;
-use crate::scheduler::{clamp_workers, compress_stream, worker_budget_for_tier};
+use crate::scheduler::{
+    CONTENT_CUT_MIN_BYTES, clamp_workers, compress_with, effective_segment_window,
+    worker_budget_for_tier,
+};
 
 /// Magic of the 16-byte EOF pointer that marks a `UZ2D` directory archive.
 pub const CATALOG_EOF_MAGIC: [u8; 4] = *b"UZ2D";
@@ -63,6 +74,28 @@ pub const CATALOG_VERSION: u16 = 1;
 pub const CATALOG_EOF_LEN: usize = 16;
 /// Upper bound on a catalog body accepted by readers (allocation guard).
 pub const MAX_CATALOG_BYTES: usize = 256 << 20;
+/// Default ceiling on decoded in-memory catalog storage (entry records, file metadata, spans,
+/// paths, and stream order combined). Callers can override this per open via
+/// [`DirCatalog::decode_with_budget`] or [`crate::ArchiveReader::open_with_catalog_budget`].
+pub const DEFAULT_CATALOG_DECODE_BYTES: usize = 128 << 20;
+/// Wire-format sentinel ceiling so entry/file indices never collide with [`DIR_FILE_IDX`] (`u32::MAX`).
+const MAX_CATALOG_ENTRIES_WIRE: usize = (u32::MAX as usize) - 1;
+/// Minimum catalog decode budget derived by [`catalog_decode_budget`].
+const MIN_CATALOG_DECODE_BYTES: usize = 16 << 20;
+
+/// Derives a catalog decode memory budget from a caller's total `--mem` ceiling.
+///
+/// At the default 256 MiB ceiling this returns [`DEFAULT_CATALOG_DECODE_BYTES`] (`128 MiB`);
+/// raising `--mem` scales the budget proportionally (e.g. `-m 1024` -> `512 MiB`) while keeping a
+/// `16 MiB` floor for small memory ceilings.
+pub const fn catalog_decode_budget(max_mem_bytes: usize) -> usize {
+    let half = max_mem_bytes / 2;
+    if half < MIN_CATALOG_DECODE_BYTES {
+        MIN_CATALOG_DECODE_BYTES
+    } else {
+        half
+    }
+}
 /// Longest accepted entry path, in bytes.
 pub const MAX_ENTRY_PATH_BYTES: usize = 4096;
 /// Longest accepted path component, in bytes.
@@ -79,136 +112,8 @@ const MIN_CATALOG_BODY: usize = 4 + 2 + 2 + 1 + 4;
 const MIN_STREAM_LEN: u64 =
     (ARCHIVE_HEADER_LEN + 1 + END_TRAILER_LEN + INDEX_HEADER_LEN + 4 + INDEX_EOF_LEN) as u64;
 
-// ---------------------------------------------------------------------------------------------
-// SHA-256 (FIPS 180-4); uz-bench has one too, but it depends on this crate.
-// ---------------------------------------------------------------------------------------------
-
-const SHA_INITIAL: [u32; 8] = [
-    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
-];
-const SHA_ROUND: [u32; 64] = [
-    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
-];
-
-fn sha_compress(state: &mut [u32; 8], block: &[u8; 64]) {
-    let mut w = [0u32; 64];
-    for (word, bytes) in w.iter_mut().zip(block.as_chunks::<4>().0) {
-        *word = u32::from_be_bytes(*bytes);
-    }
-    for i in 16..64 {
-        let x = w[i - 15];
-        let y = w[i - 2];
-        let s0 = x.rotate_right(7) ^ x.rotate_right(18) ^ (x >> 3);
-        let s1 = y.rotate_right(17) ^ y.rotate_right(19) ^ (y >> 10);
-        w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
-    }
-    let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
-    for (k, word) in SHA_ROUND.into_iter().zip(w) {
-        let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-        let ch = (e & f) ^ (!e & g);
-        let t1 = h.wrapping_add(s1).wrapping_add(ch).wrapping_add(k).wrapping_add(word);
-        let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-        let maj = (a & b) ^ (a & c) ^ (b & c);
-        let t2 = s0.wrapping_add(maj);
-        [a, b, c, d, e, f, g, h] = [t1.wrapping_add(t2), a, b, c, d.wrapping_add(t1), e, f, g];
-    }
-    for (prev, next) in state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
-        *prev = prev.wrapping_add(next);
-    }
-}
-
-/// Incremental SHA-256 hasher.
-#[derive(Clone)]
-pub struct Sha256 {
-    state: [u32; 8],
-    buf: [u8; 64],
-    buf_len: usize,
-    total: u64,
-}
-
-impl Default for Sha256 {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Sha256 {
-    /// Creates a hasher in the FIPS 180-4 initial state.
-    pub fn new() -> Self {
-        Self {
-            state: SHA_INITIAL,
-            buf: [0; 64],
-            buf_len: 0,
-            total: 0,
-        }
-    }
-
-    /// Absorbs `data`.
-    pub fn update(&mut self, mut data: &[u8]) {
-        self.total = self.total.wrapping_add(data.len() as u64);
-        if self.buf_len > 0 {
-            let take = (64 - self.buf_len).min(data.len());
-            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
-            self.buf_len += take;
-            data = &data[take..];
-            if self.buf_len < 64 {
-                return;
-            }
-            let block = self.buf;
-            sha_compress(&mut self.state, &block);
-            self.buf_len = 0;
-        }
-        let (blocks, tail) = data.as_chunks::<64>();
-        for block in blocks {
-            sha_compress(&mut self.state, block);
-        }
-        self.buf[..tail.len()].copy_from_slice(tail);
-        self.buf_len = tail.len();
-    }
-
-    /// Returns the digest of everything absorbed.
-    pub fn finalize(mut self) -> [u8; 32] {
-        let bits = self.total.wrapping_mul(8);
-        let mut last = [0u8; 64];
-        last[..self.buf_len].copy_from_slice(&self.buf[..self.buf_len]);
-        last[self.buf_len] = 0x80;
-        if self.buf_len >= 56 {
-            sha_compress(&mut self.state, &last);
-            last.fill(0);
-        }
-        last[56..].copy_from_slice(&bits.to_be_bytes());
-        sha_compress(&mut self.state, &last);
-        let mut digest = [0u8; 32];
-        for (bytes, word) in digest.as_chunks_mut::<4>().0.iter_mut().zip(self.state) {
-            *bytes = word.to_be_bytes();
-        }
-        digest
-    }
-}
-
-/// SHA-256 digest of `data`.
-pub fn sha256(data: &[u8]) -> [u8; 32] {
-    let mut h = Sha256::new();
-    h.update(data);
-    h.finalize()
-}
-
-/// Lowercase hex of a digest.
-pub fn sha256_hex(digest: &[u8; 32]) -> String {
-    use std::fmt::Write as _;
-    let mut s = String::with_capacity(64);
-    for b in digest {
-        let _ = write!(s, "{b:02x}");
-    }
-    s
-}
+// SHA-256 lives in `uz-kernels`; its names stay part of this module.
+pub use uz_kernels::sha256::{Sha256, sha256, sha256_hex};
 
 // ---------------------------------------------------------------------------------------------
 // Entries and paths
@@ -248,23 +153,108 @@ pub struct CatalogEntry {
     pub orig_offset: u64,
 }
 
+fn mtime_to_filetime(mtime_secs: i64, mtime_nanos: u32) -> Option<u64> {
+    const EPOCH_DIFF_SECS: i64 = 11_644_473_600;
+    let secs = u64::try_from(mtime_secs.checked_add(EPOCH_DIFF_SECS)?).ok()?;
+    secs.checked_mul(10_000_000)?
+        .checked_add(u64::from(mtime_nanos / 100))
+}
+
+fn mtime_to_system_time(mtime_secs: i64, mtime_nanos: u32) -> Option<SystemTime> {
+    let base = if mtime_secs >= 0 {
+        UNIX_EPOCH.checked_add(Duration::from_secs(mtime_secs as u64))?
+    } else {
+        UNIX_EPOCH.checked_sub(Duration::from_secs(mtime_secs.unsigned_abs()))?
+    };
+    base.checked_add(Duration::from_nanos(u64::from(mtime_nanos)))
+}
+
 impl CatalogEntry {
     /// Modification time as a Windows `FILETIME` (100 ns ticks since 1601), if representable.
     pub fn mtime_filetime(&self) -> Option<u64> {
-        const EPOCH_DIFF_SECS: i64 = 11_644_473_600;
-        let secs = u64::try_from(self.mtime_secs.checked_add(EPOCH_DIFF_SECS)?).ok()?;
-        secs.checked_mul(10_000_000)?
-            .checked_add(u64::from(self.mtime_nanos / 100))
+        mtime_to_filetime(self.mtime_secs, self.mtime_nanos)
     }
 
     /// Modification time as a [`SystemTime`], if representable.
     pub fn mtime(&self) -> Option<SystemTime> {
-        let base = if self.mtime_secs >= 0 {
-            UNIX_EPOCH.checked_add(Duration::from_secs(self.mtime_secs as u64))?
-        } else {
-            UNIX_EPOCH.checked_sub(Duration::from_secs(self.mtime_secs.unsigned_abs()))?
-        };
-        base.checked_add(Duration::from_nanos(u64::from(self.mtime_nanos)))
+        mtime_to_system_time(self.mtime_secs, self.mtime_nanos)
+    }
+}
+
+/// Borrowed view of one file or directory in a [`DirCatalog`], backed by the catalog's compact
+/// path and span arenas with zero per-entry heap allocations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CatalogEntryRef<'a> {
+    /// Normalized relative path with `/` separators.
+    pub path: &'a str,
+    /// `true` for a directory.
+    pub is_dir: bool,
+    /// Unix-style permission bits (`0o644`, `0o755`, `0o444` for read-only on Windows...).
+    pub mode: u32,
+    /// Modification time, seconds since the Unix epoch.
+    pub mtime_secs: i64,
+    /// Sub-second part of the modification time (`< 1e9`).
+    pub mtime_nanos: u32,
+    /// File size in bytes (`0` for directories).
+    pub size: u64,
+    /// SHA-256 of the file bytes (all zero for directories).
+    pub sha256: [u8; 32],
+    /// Where the bytes live, in logical order.
+    pub spans: &'a [EntrySpan],
+    /// Logical offset of the first byte in the embedded stream (derived from `spans`, not stored).
+    pub orig_offset: u64,
+}
+
+impl CatalogEntryRef<'_> {
+    /// Modification time as a Windows `FILETIME` (100 ns ticks since 1601), if representable.
+    pub fn mtime_filetime(&self) -> Option<u64> {
+        mtime_to_filetime(self.mtime_secs, self.mtime_nanos)
+    }
+
+    /// Modification time as a [`SystemTime`], if representable.
+    pub fn mtime(&self) -> Option<SystemTime> {
+        mtime_to_system_time(self.mtime_secs, self.mtime_nanos)
+    }
+
+    /// Materializes an owned [`CatalogEntry`] copy.
+    pub fn to_owned_entry(&self) -> CatalogEntry {
+        CatalogEntry {
+            path: self.path.to_owned(),
+            is_dir: self.is_dir,
+            mode: self.mode,
+            mtime_secs: self.mtime_secs,
+            mtime_nanos: self.mtime_nanos,
+            size: self.size,
+            sha256: self.sha256,
+            spans: self.spans.to_vec(),
+            orig_offset: self.orig_offset,
+        }
+    }
+}
+
+impl From<CatalogEntryRef<'_>> for CatalogEntry {
+    fn from(entry: CatalogEntryRef<'_>) -> Self {
+        entry.to_owned_entry()
+    }
+}
+
+impl PartialEq<CatalogEntry> for CatalogEntryRef<'_> {
+    fn eq(&self, other: &CatalogEntry) -> bool {
+        self.path == other.path
+            && self.is_dir == other.is_dir
+            && self.mode == other.mode
+            && self.mtime_secs == other.mtime_secs
+            && self.mtime_nanos == other.mtime_nanos
+            && self.size == other.size
+            && self.sha256 == other.sha256
+            && self.spans == other.spans.as_slice()
+            && self.orig_offset == other.orig_offset
+    }
+}
+
+impl PartialEq<CatalogEntryRef<'_>> for CatalogEntry {
+    fn eq(&self, other: &CatalogEntryRef<'_>) -> bool {
+        other == self
     }
 }
 
@@ -297,16 +287,76 @@ pub fn validate_entry_path(path: &str) -> Result<()> {
 pub fn is_windows_safe_entry_path(path: &str) -> bool {
     path.split('/').all(|comp| {
         let stem = comp.split('.').next().unwrap_or(comp).trim_end().to_ascii_uppercase();
+        let port = stem.strip_prefix("COM").or_else(|| stem.strip_prefix("LPT"));
+        // Windows reads these superscripts as digits.
         let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
-            || ((stem.starts_with("COM") || stem.starts_with("LPT"))
-                && stem.len() == 4
-                && stem.as_bytes()[3].is_ascii_digit()
-                && stem.as_bytes()[3] != b'0');
+            || matches!(
+                port,
+                Some("1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³")
+            );
         !reserved
             && !comp.ends_with('.')
             && !comp.ends_with(' ')
             && !comp.contains(['<', '>', '"', '|', '?', '*'])
     })
+}
+
+/// Validates a relative archive path for Windows-facing consumers (such as 7-Zip) without
+/// allocating: rejects empty or overlong paths, leading `/` or `\`, drive/ADS `:`, empty/`.`/`..`
+/// components, ASCII control bytes, names that [`is_windows_safe_entry_path`] refuses (reserved
+/// devices such as `aux.c`, `<>"|?*`, trailing `.` or space), and nesting deeper than 256 levels.
+///
+/// # Errors
+///
+/// Returns a static error reason describing the violated rule.
+pub fn validate_relative_path(raw: &str) -> std::result::Result<(), &'static str> {
+    if raw.is_empty() || raw.len() > MAX_ENTRY_PATH_BYTES {
+        return Err("empty or overlong entry path");
+    }
+    if raw.starts_with('/') || raw.starts_with('\\') || raw.contains(':') {
+        return Err("absolute, UNC, or ADS path rejected");
+    }
+    let mut depth = 0usize;
+    for comp in raw.split(['/', '\\']) {
+        if comp.is_empty() || comp == "." || comp == ".." {
+            return Err("empty, '.', or '..' path component rejected");
+        }
+        if comp.bytes().any(|b| b < 0x20) {
+            return Err("control character in path component rejected");
+        }
+        if !is_windows_safe_entry_path(comp) {
+            return Err("path component that Windows cannot create as named rejected");
+        }
+        depth += 1;
+        if depth > 256 {
+            return Err("directory depth exceeds 256 levels");
+        }
+    }
+    Ok(())
+}
+
+/// Zero-allocation predicate wrapping [`validate_relative_path`].
+pub fn is_valid_relative_path(path: &str) -> bool {
+    validate_relative_path(path).is_ok()
+}
+
+/// `s` as a listing or a message should print it: the marks that reorder the text around them
+/// (U+202A to U+202E, U+2066 to U+2069) show as `\u{202e}`. Printed as it is, U+202E can make a
+/// name that ends in `.exe` look like one that ends in `.txt`.
+pub fn sanitize_display_path(s: &str) -> Cow<'_, str> {
+    let reorders = |c: char| matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}');
+    if !s.contains(reorders) {
+        return Cow::Borrowed(s);
+    }
+    let mut shown = String::with_capacity(s.len() + 16);
+    for c in s.chars() {
+        if reorders(c) {
+            shown.extend(c.escape_unicode());
+        } else {
+            shown.push(c);
+        }
+    }
+    Cow::Owned(shown)
 }
 
 /// Normalizes a user-supplied lookup path: `\` becomes `/`, a leading `./` or `/` is dropped.
@@ -323,12 +373,494 @@ pub fn normalize_lookup_path(path: &str) -> String {
 // Catalog encode / decode
 // ---------------------------------------------------------------------------------------------
 
-/// Decoded, validated `UZ2D` catalog.
+/// Sentinel `file_idx` marking a directory entry (no [`FileMeta`] slot allocated).
+const DIR_FILE_IDX: u32 = u32::MAX;
+/// Bit width of the within-chunk byte end offset packed into [`EntryRecord::path_end`].
+const PATH_CHUNK_BITS: u32 = 22;
+const PATH_CHUNK_MASK: u32 = (1 << PATH_CHUNK_BITS) - 1;
+/// Maximum byte length of one chunk in [`PathArena`] (2 MiB, power-of-two, `<= PATH_CHUNK_MASK`).
+const PATH_CHUNK_BYTES: usize = 2 << 20;
+const MAX_PATH_CHUNKS: usize = 1 << (32 - PATH_CHUNK_BITS);
+
+/// Fixed 24-byte per-entry record stored contiguously inside [`DirCatalog`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct EntryRecord {
+    mtime_secs: i64,
+    /// Packed `(chunk_idx << PATH_CHUNK_BITS) | end_in_chunk` into [`DirCatalog::paths`].
+    path_end: u32,
+    mode: u32,
+    mtime_nanos: u32,
+    /// Index into [`DirCatalog::files`], or [`DIR_FILE_IDX`] for a directory.
+    file_idx: u32,
+}
+
+/// Fixed 56-byte metadata stored only for regular files (directories pay 0 bytes).
+/// Uses the 4-byte trailing padding after `span_end` for `span_chunk`, keeping the struct at 56 B.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileMeta {
+    size: u64,
+    orig_offset: u64,
+    sha256: [u8; 32],
+    /// Chunk index inside [`DirCatalog::spans`].
+    span_chunk: u32,
+    /// Exclusive end index within `span_chunk`.
+    span_end: u32,
+}
+
+const _: () = assert!(size_of::<EntryRecord>() == 24);
+const _: () = assert!(size_of::<FileMeta>() == 56);
+
+/// Fixed chunk length of [`FileArena`] (`32_768 * 56 B = 1.75 MiB`), bounding reallocation spikes
+/// to a single chunk even for multi-million-file catalogs.
+const FILE_CHUNK_SHIFT: usize = 15;
+const FILE_CHUNK_LEN: usize = 1 << FILE_CHUNK_SHIFT;
+const FILE_CHUNK_MASK: usize = FILE_CHUNK_LEN - 1;
+
+/// Chunked arena of [`FileMeta`] records with O(1) bit-shift indexing and <= 1.75 MiB realloc cap.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileArena {
+    chunks: Vec<Vec<FileMeta>>,
+    len: usize,
+}
+
+impl FileArena {
+    fn new() -> Self {
+        Self { chunks: Vec::new(), len: 0 }
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn get(&self, idx: usize) -> &FileMeta {
+        &self.chunks[idx >> FILE_CHUNK_SHIFT][idx & FILE_CHUNK_MASK]
+    }
+
+    fn last(&self) -> Option<&FileMeta> {
+        self.len.checked_sub(1).map(|i| self.get(i))
+    }
+
+    fn push(
+        &mut self,
+        meta: FileMeta,
+        max_remaining: usize,
+        mem_room: &mut usize,
+        over_budget: impl Fn() -> Error,
+    ) -> Result<u32> {
+        let corrupt = |m: &str| Error::CorruptStream(format!("UZ2D catalog: {m}"));
+        let idx = u32::try_from(self.len)
+            .ok()
+            .filter(|&n| n != DIR_FILE_IDX)
+            .ok_or_else(|| corrupt("file count overflow"))?;
+        let need_new_chunk = match self.chunks.last() {
+            None => true,
+            Some(chunk) => chunk.len() >= FILE_CHUNK_LEN,
+        };
+        if need_new_chunk {
+            if let Some(prev) = self.chunks.last_mut()
+                && prev.capacity() > prev.len()
+            {
+                prev.shrink_to_fit();
+                let residual = prev
+                    .capacity()
+                    .saturating_sub(prev.len())
+                    .saturating_mul(size_of::<FileMeta>());
+                *mem_room = mem_room.checked_sub(residual).ok_or_else(&over_budget)?;
+            }
+            self.chunks
+                .try_reserve(1)
+                .map_err(|_| corrupt("allocation failed for file metadata"))?;
+            self.chunks.push(Vec::new());
+        }
+        let chunk = self
+            .chunks
+            .last_mut()
+            .ok_or_else(|| corrupt("allocation failed for file metadata"))?;
+        let needed = chunk.len() + 1;
+        if chunk.capacity() < needed {
+            let remaining_by_mem = *mem_room / size_of::<FileMeta>();
+            let max_cap =
+                FILE_CHUNK_LEN.min(needed.saturating_add(max_remaining.min(remaining_by_mem)));
+            let target = chunk
+                .capacity()
+                .saturating_mul(2)
+                .max(64)
+                .max(needed)
+                .min(max_cap);
+            if chunk.try_reserve_exact(target - chunk.len()).is_err() {
+                chunk
+                    .try_reserve_exact(1)
+                    .map_err(|_| corrupt("allocation failed for file metadata"))?;
+            }
+        }
+        chunk.push(meta);
+        self.len += 1;
+        Ok(idx)
+    }
+
+    fn closed_slack_bytes(&self) -> usize {
+        self.chunks.split_last().map_or(0, |(_, closed)| {
+            closed
+                .iter()
+                .map(|c| {
+                    c.capacity()
+                        .saturating_sub(c.len())
+                        .saturating_mul(size_of::<FileMeta>())
+                })
+                .sum()
+        })
+    }
+}
+
+/// Target chunk length of [`SpanArena`] (`131_072 * 12 B = 1.5 MiB`), bounding reallocation spikes
+/// to a single chunk even for multi-million-span catalogs.
+const SPAN_CHUNK_TARGET_LEN: usize = 1 << 17;
+
+/// Chunked arena of [`EntrySpan`] runs. Each file's spans sit contiguously inside one chunk so
+/// [`CatalogEntryRef::spans`] remains a zero-copy `&[EntrySpan]` slice, while peak realloc overhead
+/// stays bounded to at most one 1.5 MiB chunk (or exact single-shot allocation for a file with
+/// more than `SPAN_CHUNK_TARGET_LEN` spans).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SpanArena {
+    chunks: Vec<Vec<EntrySpan>>,
+    len: usize,
+}
+
+impl SpanArena {
+    fn new() -> Self {
+        Self { chunks: Vec::new(), len: 0 }
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn reserve_for_file(
+        &mut self,
+        span_count: usize,
+        mem_room: &mut usize,
+        over_budget: impl Fn() -> Error,
+    ) -> Result<()> {
+        let corrupt = |m: &str| Error::CorruptStream(format!("UZ2D catalog: {m}"));
+        let need_new_chunk = match self.chunks.last() {
+            None => true,
+            Some(chunk) => chunk.len().saturating_add(span_count) > SPAN_CHUNK_TARGET_LEN,
+        };
+        if need_new_chunk {
+            // Release unused doubling slack from the chunk being closed so alternating large/small
+            // span counts cannot accumulate ~2x uncharged heap overhead across chunks, and charge
+            // any residual capacity the allocator retains against the decode budget.
+            if let Some(prev) = self.chunks.last_mut()
+                && prev.capacity() > prev.len()
+            {
+                prev.shrink_to_fit();
+                let residual = prev
+                    .capacity()
+                    .saturating_sub(prev.len())
+                    .saturating_mul(size_of::<EntrySpan>());
+                *mem_room = mem_room.checked_sub(residual).ok_or_else(&over_budget)?;
+            }
+            if self.chunks.len() >= u32::MAX as usize {
+                return Err(corrupt("span arena chunk limit exceeded"));
+            }
+            self.chunks
+                .try_reserve(1)
+                .map_err(|_| corrupt("allocation failed for spans"))?;
+            self.chunks.push(Vec::new());
+        }
+        let chunk = self
+            .chunks
+            .last_mut()
+            .ok_or_else(|| corrupt("allocation failed for spans"))?;
+        let needed = chunk
+            .len()
+            .checked_add(span_count)
+            .filter(|&n| n <= u32::MAX as usize)
+            .ok_or_else(|| corrupt("span count overflow"))?;
+        if chunk.capacity() < needed {
+            let remaining_span_room = *mem_room / size_of::<EntrySpan>();
+            let target = if span_count > SPAN_CHUNK_TARGET_LEN {
+                needed
+            } else {
+                let max_cap = SPAN_CHUNK_TARGET_LEN.min(needed.saturating_add(remaining_span_room));
+                chunk
+                    .capacity()
+                    .saturating_mul(2)
+                    .max(64)
+                    .max(needed)
+                    .min(max_cap)
+            };
+            if chunk.try_reserve_exact(target - chunk.len()).is_err() {
+                chunk
+                    .try_reserve_exact(span_count)
+                    .map_err(|_| corrupt("allocation failed for spans"))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn shrink_active(&mut self) {
+        if let Some(last) = self.chunks.last_mut()
+            && last.capacity() > last.len()
+        {
+            last.shrink_to_fit();
+        }
+    }
+
+    fn closed_slack_bytes(&self) -> usize {
+        self.chunks.split_last().map_or(0, |(_, closed)| {
+            closed
+                .iter()
+                .map(|c| {
+                    c.capacity()
+                        .saturating_sub(c.len())
+                        .saturating_mul(size_of::<EntrySpan>())
+                })
+                .sum()
+        })
+    }
+
+    fn push(&mut self, span: EntrySpan) {
+        if let Some(chunk) = self.chunks.last_mut() {
+            chunk.push(span);
+            self.len += 1;
+        }
+    }
+
+    fn active_position(&self) -> (u32, u32) {
+        let idx = self.chunks.len() - 1;
+        (idx as u32, self.chunks[idx].len() as u32)
+    }
+
+    fn slice(&self, chunk_idx: u32, start: u32, end: u32) -> &[EntrySpan] {
+        if start == end {
+            return &[];
+        }
+        &self.chunks[chunk_idx as usize][start as usize..end as usize]
+    }
+}
+
+/// Chunked UTF-8 path arena: stores all entry paths without per-entry heap allocations and caps
+/// every single allocation at [`PATH_CHUNK_BYTES`] (2 MiB) so large catalogs never incur massive
+/// realloc spikes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PathArena {
+    chunks: Vec<String>,
+}
+
+impl PathArena {
+    fn new() -> Self {
+        Self { chunks: Vec::new() }
+    }
+
+    fn push(
+        &mut self,
+        path: &str,
+        path_room: usize,
+        mem_room: &mut usize,
+        over_budget: impl Fn() -> Error,
+    ) -> Result<u32> {
+        let corrupt = |m: &str| Error::CorruptStream(format!("UZ2D catalog: {m}"));
+        let need_new_chunk = match self.chunks.last() {
+            None => true,
+            Some(chunk) => chunk.len() + path.len() > PATH_CHUNK_BYTES,
+        };
+        if need_new_chunk {
+            if let Some(prev) = self.chunks.last_mut()
+                && prev.capacity() > prev.len()
+            {
+                prev.shrink_to_fit();
+                let residual = prev.capacity().saturating_sub(prev.len());
+                *mem_room = mem_room.checked_sub(residual).ok_or_else(&over_budget)?;
+            }
+            if self.chunks.len() >= MAX_PATH_CHUNKS {
+                return Err(corrupt("path arena chunk limit exceeded"));
+            }
+            self.chunks
+                .try_reserve(1)
+                .map_err(|_| corrupt("allocation failed for the paths"))?;
+            self.chunks.push(String::new());
+        }
+        let chunk_idx = self.chunks.len() - 1;
+        let chunk = &mut self.chunks[chunk_idx];
+        let needed = chunk.len() + path.len();
+        if chunk.capacity() < needed {
+            let remaining_room = path_room.min(*mem_room);
+            let max_cap = PATH_CHUNK_BYTES.min(needed.saturating_add(remaining_room));
+            let target = chunk
+                .capacity()
+                .saturating_mul(2)
+                .max(4096)
+                .max(needed)
+                .min(max_cap);
+            if chunk.try_reserve_exact(target - chunk.len()).is_err() {
+                chunk
+                    .try_reserve_exact(path.len())
+                    .map_err(|_| corrupt("allocation failed for the paths"))?;
+            }
+        }
+        chunk.push_str(path);
+        debug_assert!(chunk.len() <= PATH_CHUNK_MASK as usize);
+        Ok(((chunk_idx as u32) << PATH_CHUNK_BITS) | (chunk.len() as u32))
+    }
+
+    fn get(&self, entries: &[EntryRecord], index: usize) -> &str {
+        let cur = entries[index].path_end;
+        let chunk = (cur >> PATH_CHUNK_BITS) as usize;
+        let end = (cur & PATH_CHUNK_MASK) as usize;
+        let start = if index == 0 {
+            0
+        } else {
+            let prev = entries[index - 1].path_end;
+            if (prev >> PATH_CHUNK_BITS) as usize == chunk {
+                (prev & PATH_CHUNK_MASK) as usize
+            } else {
+                0
+            }
+        };
+        &self.chunks[chunk][start..end]
+    }
+
+    fn total_bytes(&self) -> usize {
+        self.chunks.iter().map(String::len).sum()
+    }
+
+    fn closed_slack_bytes(&self) -> usize {
+        self.chunks.split_last().map_or(0, |(_, closed)| {
+            closed
+                .iter()
+                .map(|c| c.capacity().saturating_sub(c.len()))
+                .sum()
+        })
+    }
+}
+
+fn binary_search_entries(
+    entries: &[EntryRecord],
+    paths: &PathArena,
+    needle: &str,
+) -> std::result::Result<usize, usize> {
+    let mut lo = 0usize;
+    let mut hi = entries.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        match paths.get(entries, mid).cmp(needle) {
+            std::cmp::Ordering::Less => lo = mid + 1,
+            std::cmp::Ordering::Greater => hi = mid,
+            std::cmp::Ordering::Equal => return Ok(mid),
+        }
+    }
+    Err(lo)
+}
+
+/// Borrowed random-access view over the entries of a [`DirCatalog`].
+#[derive(Debug, Clone, Copy)]
+pub struct CatalogEntries<'a> {
+    catalog: Option<&'a DirCatalog>,
+}
+
+impl<'a> CatalogEntries<'a> {
+    /// Empty entry view (used for single-stream archives without a catalog).
+    pub const fn empty() -> Self {
+        Self { catalog: None }
+    }
+
+    /// Number of entries in the catalog.
+    pub fn len(&self) -> usize {
+        self.catalog.map_or(0, DirCatalog::len)
+    }
+
+    /// `true` when the catalog has no entries.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Entry at `index`, if in bounds.
+    pub fn get(&self, index: usize) -> Option<CatalogEntryRef<'a>> {
+        self.catalog?.get(index)
+    }
+
+    /// Iterator over all entries in sorted path order.
+    pub fn iter(&self) -> CatalogEntryIter<'a> {
+        CatalogEntryIter {
+            catalog: self.catalog,
+            front: 0,
+            back: self.len(),
+        }
+    }
+
+    /// Materializes owned [`CatalogEntry`] values (primarily for tests and re-encoding).
+    pub fn to_vec(&self) -> Vec<CatalogEntry> {
+        self.iter().map(|e| e.to_owned_entry()).collect()
+    }
+}
+
+impl<'a> IntoIterator for CatalogEntries<'a> {
+    type Item = CatalogEntryRef<'a>;
+    type IntoIter = CatalogEntryIter<'a>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl<'a> IntoIterator for &CatalogEntries<'a> {
+    type Item = CatalogEntryRef<'a>;
+    type IntoIter = CatalogEntryIter<'a>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+/// Double-ended, exact-size iterator over [`CatalogEntryRef`] values of a [`DirCatalog`].
+#[derive(Debug, Clone)]
+pub struct CatalogEntryIter<'a> {
+    catalog: Option<&'a DirCatalog>,
+    front: usize,
+    back: usize,
+}
+
+impl<'a> Iterator for CatalogEntryIter<'a> {
+    type Item = CatalogEntryRef<'a>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.front >= self.back {
+            return None;
+        }
+        let idx = self.front;
+        self.front += 1;
+        self.catalog?.get(idx)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.back - self.front;
+        (len, Some(len))
+    }
+}
+
+impl DoubleEndedIterator for CatalogEntryIter<'_> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        if self.front >= self.back {
+            return None;
+        }
+        self.back -= 1;
+        self.catalog?.get(self.back)
+    }
+}
+
+impl ExactSizeIterator for CatalogEntryIter<'_> {}
+impl std::iter::FusedIterator for CatalogEntryIter<'_> {}
+
+/// Decoded, validated `UZ2D` catalog backed by compact contiguous/chunked arenas.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirCatalog {
-    entries: Vec<CatalogEntry>,
+    entries: Vec<EntryRecord>,
+    files: FileArena,
+    spans: SpanArena,
+    paths: PathArena,
     /// Indices of non-empty files sorted by `orig_offset` (their ranges never overlap).
-    stream_order: Vec<usize>,
+    stream_order: Vec<u32>,
 }
 
 fn zigzag(v: i64) -> u64 {
@@ -344,36 +876,131 @@ fn varint_u32(src: &[u8], pos: &mut usize, what: &str) -> Result<u32> {
     u32::try_from(v).map_err(|_| Error::CorruptStream(format!("{what} exceeds u32")))
 }
 
+/// Checks the start of a catalog body: its magic, version and flags. The caller checked its length.
+fn check_catalog_head(body: &[u8]) -> Result<()> {
+    if body[..4] != CATALOG_MAGIC {
+        return Err(Error::CorruptStream("UZ2D catalog: bad magic".into()));
+    }
+    let version = u16::from_le_bytes([body[4], body[5]]);
+    if version != CATALOG_VERSION {
+        return Err(Error::Unsupported(format!("UZ2D catalog version {version}")));
+    }
+    let flags = u16::from_le_bytes([body[6], body[7]]);
+    if flags != 0 {
+        return Err(Error::Unsupported(format!("UZ2D catalog flags 0x{flags:04x}")));
+    }
+    Ok(())
+}
+
+/// Most bytes that all the paths of a catalog of `body_len` bytes may take. The catalog leaves out
+/// what a path shares with the one before, so 8 bytes of it can stand for 4 KiB in memory.
+fn path_bytes_limit(body_len: usize) -> usize {
+    body_len.saturating_mul(32).clamp(64 << 20, 1 << 30)
+}
+
 impl DirCatalog {
-    /// Entries sorted by path.
-    pub fn entries(&self) -> &[CatalogEntry] {
-        &self.entries
+    /// Number of entries in the catalog.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// `true` when the catalog has no entries.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Entry at `index`, if in bounds.
+    pub fn get(&self, index: usize) -> Option<CatalogEntryRef<'_>> {
+        let rec = self.entries.get(index)?;
+        let path = self.paths.get(&self.entries, index);
+        if rec.file_idx == DIR_FILE_IDX {
+            Some(CatalogEntryRef {
+                path,
+                is_dir: true,
+                mode: rec.mode,
+                mtime_secs: rec.mtime_secs,
+                mtime_nanos: rec.mtime_nanos,
+                size: 0,
+                sha256: [0; 32],
+                spans: &[],
+                orig_offset: 0,
+            })
+        } else {
+            let fi = rec.file_idx as usize;
+            let meta = self.files.get(fi);
+            let span_start = if fi == 0 {
+                0
+            } else {
+                let prev = self.files.get(fi - 1);
+                if prev.span_chunk == meta.span_chunk { prev.span_end } else { 0 }
+            };
+            Some(CatalogEntryRef {
+                path,
+                is_dir: false,
+                mode: rec.mode,
+                mtime_secs: rec.mtime_secs,
+                mtime_nanos: rec.mtime_nanos,
+                size: meta.size,
+                sha256: meta.sha256,
+                spans: self.spans.slice(meta.span_chunk, span_start, meta.span_end),
+                orig_offset: meta.orig_offset,
+            })
+        }
+    }
+
+    /// Borrowed view over entries sorted by path.
+    pub fn entries(&self) -> CatalogEntries<'_> {
+        CatalogEntries { catalog: Some(self) }
+    }
+
+    /// Iterator over entries sorted by path.
+    pub fn iter(&self) -> CatalogEntryIter<'_> {
+        self.entries().iter()
     }
 
     /// Indices of non-empty files in stream order.
-    pub fn stream_order(&self) -> &[usize] {
+    pub fn stream_order(&self) -> &[u32] {
         &self.stream_order
+    }
+
+    /// Logical byte footprint of the decoded catalog's compact storage (including any residual
+    /// closed-chunk slack left behind by the allocator after `shrink_to_fit`).
+    pub fn decoded_bytes(&self) -> usize {
+        self.entries.len() * size_of::<EntryRecord>()
+            + self.files.len() * size_of::<FileMeta>()
+            + self.files.closed_slack_bytes()
+            + self.spans.len() * size_of::<EntrySpan>()
+            + self.spans.closed_slack_bytes()
+            + self.paths.total_bytes()
+            + self.paths.closed_slack_bytes()
+            + self.stream_order.len() * size_of::<u32>()
     }
 
     /// Index of the entry at `path` (exact normalized path; see [`normalize_lookup_path`]).
     pub fn find(&self, path: &str) -> Option<usize> {
-        self.entries
-            .binary_search_by(|e| e.path.as_str().cmp(path))
-            .ok()
+        binary_search_entries(&self.entries, &self.paths, path).ok()
     }
 
     /// Serializes `entries` (sorted by path, spans filled in) into a catalog body with CRC-32.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::InvalidInput`] if paths are invalid, unsorted or duplicated.
+    /// Returns [`Error::InvalidInput`] if paths are invalid, unsorted, duplicated, exceed
+    /// [`MAX_CATALOG_BYTES`] on the wire, or expand beyond the front-coding path limit.
     pub fn encode(entries: &[CatalogEntry]) -> Result<Vec<u8>> {
-        let mut out = Vec::with_capacity(64 + entries.len() * 64);
+        if entries.len() > MAX_CATALOG_ENTRIES_WIRE {
+            return Err(Error::InvalidInput(format!(
+                "catalog has {} entries, exceeding the {MAX_CATALOG_ENTRIES_WIRE} wire limit",
+                entries.len()
+            )));
+        }
+        let mut out = Vec::with_capacity(64 + entries.len().min(65_536) * 64);
         out.extend_from_slice(&CATALOG_MAGIC);
         out.extend_from_slice(&CATALOG_VERSION.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes());
         put_varint_u64(&mut out, entries.len() as u64);
         let mut prev: &str = "";
+        let mut path_bytes = 0usize;
         for (i, e) in entries.iter().enumerate() {
             validate_entry_path(&e.path).map_err(|err| Error::InvalidInput(err.to_string()))?;
             if i > 0 && e.path.as_str() <= prev {
@@ -405,36 +1032,62 @@ impl DirCatalog {
                     put_varint_u64(&mut out, u64::from(s.len));
                 }
             }
+            if out.len() + 4 > MAX_CATALOG_BYTES {
+                return Err(Error::InvalidInput(format!(
+                    "catalog exceeds {MAX_CATALOG_BYTES}-byte limit"
+                )));
+            }
             prev = &e.path;
+            path_bytes = path_bytes.saturating_add(e.path.len());
         }
         let crc = crc32(&out);
         out.extend_from_slice(&crc.to_le_bytes());
+        if path_bytes > path_bytes_limit(out.len()) {
+            return Err(Error::InvalidInput(format!(
+                "the paths take {path_bytes} bytes, too much for one catalog"
+            )));
+        }
         Ok(out)
     }
 
-    /// Decodes and validates a catalog body against the segments of the embedded stream.
+    /// Decodes and validates a catalog body against the segments of the embedded stream using the
+    /// default [`DEFAULT_CATALOG_DECODE_BYTES`] (`128 MiB`) decoded-memory budget.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::CorruptStream`] on CRC mismatch, truncation, invalid or duplicate paths,
-    /// a file nested under a file, overflow, out-of-bounds or non-contiguous spans, or overlapping
-    /// files; [`Error::Unsupported`] for an unknown version or flags.
+    /// Returns [`Error::InvalidInput`] if the decoded catalog exceeds
+    /// [`DEFAULT_CATALOG_DECODE_BYTES`] (call [`Self::decode_with_budget`] with a higher budget),
+    /// [`Error::CorruptStream`] on CRC mismatch, truncation, invalid or duplicate paths,
+    /// allocation failure, paths that take too much memory for the size of the body, a file nested
+    /// under a file, overflow, out-of-bounds or non-contiguous spans, or overlapping files;
+    /// [`Error::Unsupported`] for an unknown version or flags.
     pub fn decode(body: &[u8], segments: &[SegmentSummary]) -> Result<Self> {
+        Self::decode_with_budget(body, segments, DEFAULT_CATALOG_DECODE_BYTES)
+    }
+
+    /// Decodes and validates a catalog body with an explicit decoded-memory ceiling
+    /// (`max_decode_bytes`, covering entry records, file metadata, spans, paths, and stream order).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidInput`] if the decoded catalog exceeds `max_decode_bytes`;
+    /// [`Error::CorruptStream`] on malformed wire data, front-coding path bombs, or fallible
+    /// allocation failure; [`Error::Unsupported`] for an unknown version or flags.
+    pub fn decode_with_budget(
+        body: &[u8],
+        segments: &[SegmentSummary],
+        max_decode_bytes: usize,
+    ) -> Result<Self> {
         let corrupt = |m: &str| Error::CorruptStream(format!("UZ2D catalog: {m}"));
+        let over_budget = || {
+            Error::InvalidInput(format!(
+                "UZ2D catalog decoded size exceeds the {max_decode_bytes}-byte memory budget (raise --mem to open)"
+            ))
+        };
         if body.len() < MIN_CATALOG_BODY || body.len() > MAX_CATALOG_BYTES {
             return Err(corrupt("bad body length"));
         }
-        if body[..4] != CATALOG_MAGIC {
-            return Err(corrupt("bad magic"));
-        }
-        let version = u16::from_le_bytes([body[4], body[5]]);
-        if version != CATALOG_VERSION {
-            return Err(Error::Unsupported(format!("UZ2D catalog version {version}")));
-        }
-        let flags = u16::from_le_bytes([body[6], body[7]]);
-        if flags != 0 {
-            return Err(Error::Unsupported(format!("UZ2D catalog flags 0x{flags:04x}")));
-        }
+        check_catalog_head(body)?;
         let (data, crc_bytes) = body.split_at(body.len() - 4);
         let stored = u32::from_le_bytes([crc_bytes[0], crc_bytes[1], crc_bytes[2], crc_bytes[3]]);
         if crc32(data) != stored {
@@ -447,11 +1100,32 @@ impl DirCatalog {
         if count > (data.len() / 6) as u64 {
             return Err(corrupt("entry count exceeds body size"));
         }
-        let mut entries: Vec<CatalogEntry> = Vec::with_capacity(count as usize);
-        let mut prev_path = String::new();
-        for _ in 0..count {
+        if count > MAX_CATALOG_ENTRIES_WIRE as u64 {
+            return Err(corrupt("entry count exceeds maximum"));
+        }
+        let count = count as usize;
+
+        let mut mem_room = max_decode_bytes;
+        let entries_bytes = count
+            .checked_mul(size_of::<EntryRecord>())
+            .ok_or_else(over_budget)?;
+        mem_room = mem_room.checked_sub(entries_bytes).ok_or_else(over_budget)?;
+
+        let mut entries: Vec<EntryRecord> = Vec::new();
+        entries
+            .try_reserve_exact(count)
+            .map_err(|_| corrupt("allocation failed for the entries"))?;
+        let mut files = FileArena::new();
+        let mut spans = SpanArena::new();
+        let mut paths = PathArena::new();
+        let mut path_room = path_bytes_limit(body.len());
+        let mut non_empty_files = 0usize;
+        let mut path_buf = [0u8; MAX_ENTRY_PATH_BYTES];
+
+        for i in 0..count {
             let shared = get_varint_u64(data, &mut pos, "UZ2D path prefix")?;
             let suffix_len = get_varint_u64(data, &mut pos, "UZ2D path suffix")?;
+            let prev_path = if i == 0 { "" } else { paths.get(&entries, i - 1) };
             if shared > prev_path.len() as u64
                 || suffix_len > MAX_ENTRY_PATH_BYTES as u64
                 || shared + suffix_len > MAX_ENTRY_PATH_BYTES as u64
@@ -462,22 +1136,32 @@ impl DirCatalog {
                 .checked_add(suffix_len as usize)
                 .filter(|&e| e <= data.len())
                 .ok_or_else(|| corrupt("truncated path"))?;
-            let mut raw = prev_path.as_bytes()[..shared as usize].to_vec();
-            raw.extend_from_slice(&data[pos..end]);
+            let (shared, path_len) = (shared as usize, (shared + suffix_len) as usize);
+            path_room = path_room
+                .checked_sub(path_len)
+                .ok_or_else(|| corrupt("paths too long for its size"))?;
+            mem_room = mem_room.checked_sub(path_len).ok_or_else(over_budget)?;
+
+            path_buf[..shared].copy_from_slice(&prev_path.as_bytes()[..shared]);
+            path_buf[shared..path_len].copy_from_slice(&data[pos..end]);
             pos = end;
-            let path = String::from_utf8(raw).map_err(|_| corrupt("path is not UTF-8"))?;
-            validate_entry_path(&path)?;
-            if !entries.is_empty() && path <= prev_path {
+            let path = std::str::from_utf8(&path_buf[..path_len])
+                .map_err(|_| corrupt("path is not UTF-8"))?;
+            validate_entry_path(path)?;
+            if i > 0 && path <= prev_path {
                 return Err(corrupt("entries not strictly sorted (duplicate path?)"));
             }
-            // An ancestor always sorts before its descendants: it must not be a file.
-            for (i, _) in path.match_indices('/') {
-                let ancestor = &path[..i];
-                if let Ok(j) = entries.binary_search_by(|e| e.path.as_str().cmp(ancestor))
-                    && !entries[j].is_dir
-                {
-                    return Err(corrupt("entry nested under a file"));
-                }
+            // An ancestor sorts before its descendants, and must not be a file. The ones shared with
+            // the path before were checked there, and a longer one would sort after that path: only
+            // the one that ends where the two paths part is left.
+            let (before, now) = (prev_path.as_bytes(), path.as_bytes());
+            let more = before[shared..].iter().zip(&now[shared..]).take_while(|(a, b)| a == b);
+            let common = shared + more.count();
+            if now.get(common) == Some(&b'/')
+                && let Ok(j) = binary_search_entries(&entries, &paths, &path[..common])
+                && entries[j].file_idx != DIR_FILE_IDX
+            {
+                return Err(corrupt("entry nested under a file"));
             }
 
             let kind = *data.get(pos).ok_or_else(|| corrupt("truncated entry"))?;
@@ -494,32 +1178,48 @@ impl DirCatalog {
                 return Err(corrupt("mtime nanoseconds out of range"));
             }
 
-            let mut entry = CatalogEntry {
-                path,
-                is_dir,
-                mode,
-                mtime_secs,
-                mtime_nanos,
-                size: 0,
-                sha256: [0; 32],
-                spans: Vec::new(),
-                orig_offset: 0,
-            };
-            if !is_dir {
-                entry.size = get_varint_u64(data, &mut pos, "UZ2D size")?;
+            let file_idx = if is_dir {
+                DIR_FILE_IDX
+            } else {
+                mem_room = mem_room
+                    .checked_sub(size_of::<FileMeta>())
+                    .ok_or_else(over_budget)?;
+                let size = get_varint_u64(data, &mut pos, "UZ2D size")?;
+                if size > 0 {
+                    mem_room = mem_room
+                        .checked_sub(size_of::<u32>())
+                        .ok_or_else(over_budget)?;
+                    non_empty_files += 1;
+                }
                 let sha_end = pos
                     .checked_add(32)
                     .filter(|&e| e <= data.len())
                     .ok_or_else(|| corrupt("truncated SHA-256"))?;
-                entry.sha256.copy_from_slice(&data[pos..sha_end]);
+                let mut digest = [0u8; 32];
+                digest.copy_from_slice(&data[pos..sha_end]);
                 pos = sha_end;
                 let span_count = get_varint_u64(data, &mut pos, "UZ2D span count")?;
                 if span_count > segments.len() as u64 {
                     return Err(corrupt("more spans than segments"));
                 }
+                let span_count_usize = usize::try_from(span_count)
+                    .map_err(|_| corrupt("span count overflow"))?;
+                let span_bytes = span_count_usize
+                    .checked_mul(size_of::<EntrySpan>())
+                    .ok_or_else(over_budget)?;
+                mem_room = mem_room.checked_sub(span_bytes).ok_or_else(over_budget)?;
+                spans
+                    .len()
+                    .checked_add(span_count_usize)
+                    .ok_or_else(|| corrupt("span count overflow"))?;
+                if span_count_usize > 0 {
+                    spans.reserve_for_file(span_count_usize, &mut mem_room, over_budget)?;
+                }
+
                 let mut covered = 0u64;
+                let mut orig_offset = 0u64;
                 let mut next_logical: Option<u64> = None;
-                for _ in 0..span_count {
+                for _ in 0..span_count_usize {
                     let span = EntrySpan {
                         seg_idx: varint_u32(data, &mut pos, "UZ2D span segment")?,
                         seg_offset: varint_u32(data, &mut pos, "UZ2D span offset")?,
@@ -537,7 +1237,7 @@ impl DirCatalog {
                         .checked_add(u64::from(span.seg_offset))
                         .ok_or_else(|| corrupt("span offset overflow"))?;
                     match next_logical {
-                        None => entry.orig_offset = logical,
+                        None => orig_offset = logical,
                         Some(expected) if expected == logical => {}
                         Some(_) => return Err(corrupt("non-contiguous spans")),
                     }
@@ -545,31 +1245,71 @@ impl DirCatalog {
                     covered = covered
                         .checked_add(u64::from(span.len))
                         .ok_or_else(|| corrupt("span length overflow"))?;
-                    entry.spans.push(span);
+                    spans.push(span);
                 }
-                if covered != entry.size {
+                if covered != size {
                     return Err(corrupt("spans do not cover the file size"));
                 }
-            }
-            prev_path.clone_from(&entry.path);
-            entries.push(entry);
+
+                let (span_chunk, span_end) = if span_count_usize == 0 {
+                    files.last().map_or((0, 0), |prev| (prev.span_chunk, prev.span_end))
+                } else {
+                    spans.active_position()
+                };
+                let max_remaining_files = count - i - 1;
+                files.push(
+                    FileMeta {
+                        size,
+                        orig_offset,
+                        sha256: digest,
+                        span_chunk,
+                        span_end,
+                    },
+                    max_remaining_files,
+                    &mut mem_room,
+                    over_budget,
+                )?
+            };
+
+            let path_end = paths.push(path, path_room, &mut mem_room, over_budget)?;
+            entries.push(EntryRecord {
+                mtime_secs,
+                path_end,
+                mode,
+                mtime_nanos,
+                file_idx,
+            });
         }
         if pos != data.len() {
             return Err(corrupt("trailing bytes after the last entry"));
         }
 
-        let mut stream_order: Vec<usize> = (0..entries.len())
-            .filter(|&i| !entries[i].is_dir && entries[i].size > 0)
-            .collect();
-        stream_order.sort_by_key(|&i| entries[i].orig_offset);
+        spans.shrink_active();
+
+        let mut stream_order: Vec<u32> = Vec::new();
+        stream_order
+            .try_reserve_exact(non_empty_files)
+            .map_err(|_| corrupt("allocation failed for stream order"))?;
+        for (i, rec) in entries.iter().enumerate() {
+            if rec.file_idx != DIR_FILE_IDX && files.get(rec.file_idx as usize).size > 0 {
+                stream_order.push(i as u32);
+            }
+        }
+        stream_order.sort_unstable_by_key(|&i| {
+            files.get(entries[i as usize].file_idx as usize).orig_offset
+        });
         for pair in stream_order.windows(2) {
-            let (a, b) = (&entries[pair[0]], &entries[pair[1]]);
+            let a = files.get(entries[pair[0] as usize].file_idx as usize);
+            let b = files.get(entries[pair[1] as usize].file_idx as usize);
             if a.orig_offset + a.size > b.orig_offset {
                 return Err(corrupt("overlapping file ranges"));
             }
         }
         Ok(Self {
             entries,
+            files,
+            spans,
+            paths,
             stream_order,
         })
     }
@@ -586,11 +1326,13 @@ pub fn encode_catalog_eof(catalog_offset: u64, catalog_len: u32) -> [u8; CATALOG
 
 /// Parses the EOF pointer of a `file_len`-byte archive into `(catalog_offset, catalog_len)`.
 pub(crate) fn parse_catalog_eof(eof: &[u8], file_len: u64) -> Result<(u64, u32)> {
-    if eof.len() != CATALOG_EOF_LEN || eof[12..] != CATALOG_EOF_MAGIC {
-        return Err(Error::CorruptStream("missing UZ2D EOF pointer".into()));
+    let missing = || Error::CorruptStream("missing UZ2D EOF pointer".into());
+    let (offset, rest) = eof.split_first_chunk().ok_or_else(missing)?;
+    let (len, magic) = rest.split_first_chunk().ok_or_else(missing)?;
+    if magic != CATALOG_EOF_MAGIC {
+        return Err(missing());
     }
-    let offset = u64::from_le_bytes(eof[..8].try_into().expect("8 bytes"));
-    let len = u32::from_le_bytes(eof[8..12].try_into().expect("4 bytes"));
+    let (offset, len) = (u64::from_le_bytes(*offset), u32::from_le_bytes(*len));
     if (len as usize) < MIN_CATALOG_BODY || len as usize > MAX_CATALOG_BYTES {
         return Err(Error::CorruptStream("UZ2D catalog length out of range".into()));
     }
@@ -605,23 +1347,52 @@ pub(crate) fn parse_catalog_eof(eof: &[u8], file_len: u64) -> Result<(u64, u32)>
     Ok((offset, len))
 }
 
-fn tail_has_catalog_magic(tail: &[u8]) -> bool {
-    tail.len() == CATALOG_EOF_LEN && tail[12..] == CATALOG_EOF_MAGIC
+/// Reads `reader` to its end, after the `stream_len` bytes of an archive that a sequential decoder has
+/// read. Nothing may follow them, unless the stream has an index: then a whole catalog may.
+///
+/// Takes little memory, whatever follows. So it checks the head, the length and the CRC-32 of the
+/// catalog, and its EOF pointer, but not the entries: [`DirCatalog::decode`] does.
+pub(crate) fn expect_archive_end<R: Read>(reader: &mut R, stream_len: u64, has_index: bool) -> Result<()> {
+    const SHORTEST: usize = MIN_CATALOG_BODY + CATALOG_EOF_LEN;
+    let unexpected = || Error::CorruptStream("unexpected bytes after the end of the archive".into());
+    let mut unread = Vec::new();
+    let mut len = reader.by_ref().take(SHORTEST as u64).read_to_end(&mut unread)?;
+    if len == 0 {
+        return Ok(());
+    }
+    if !has_index || len < SHORTEST {
+        return Err(unexpected());
+    }
+    check_catalog_head(&unread)?;
+
+    // The end may come after any byte, so what may be the CRC-32 and the EOF pointer waits.
+    let mut crc = 0;
+    loop {
+        let body = unread.len() - (4 + CATALOG_EOF_LEN);
+        crc = crc32_update(crc, &unread[..body]);
+        unread.drain(..body);
+        let more = reader.by_ref().take(64 << 10).read_to_end(&mut unread)?;
+        if more == 0 {
+            break;
+        }
+        len += more;
+        if len > MAX_CATALOG_BYTES + CATALOG_EOF_LEN {
+            return Err(unexpected());
+        }
+    }
+    let (stored_crc, eof) = unread.split_at(4);
+    let (offset, _) = parse_catalog_eof(eof, stream_len.saturating_add(len as u64))?;
+    if offset != stream_len {
+        return Err(unexpected());
+    }
+    if stored_crc != crc.to_le_bytes() {
+        return Err(Error::CorruptStream("UZ2D catalog: CRC mismatch".into()));
+    }
+    Ok(())
 }
 
-/// For an indexed archive of `file_len` bytes, returns the length of the `UZv2` stream part:
-/// the catalog offset for a `UZ2D` archive, `file_len` otherwise.
-pub(crate) fn stream_len_before_catalog<R: Read + Seek>(reader: &mut R, file_len: u64) -> Result<u64> {
-    if file_len < MIN_STREAM_LEN + (MIN_CATALOG_BODY + CATALOG_EOF_LEN) as u64 {
-        return Ok(file_len);
-    }
-    reader.seek(SeekFrom::Start(file_len - CATALOG_EOF_LEN as u64))?;
-    let mut eof = [0u8; CATALOG_EOF_LEN];
-    read_exact_checked(reader, &mut eof, "archive tail")?;
-    if !tail_has_catalog_magic(&eof) {
-        return Ok(file_len);
-    }
-    Ok(parse_catalog_eof(&eof, file_len)?.0)
+fn tail_has_catalog_magic(tail: &[u8]) -> bool {
+    tail.len() == CATALOG_EOF_LEN && tail[12..] == CATALOG_EOF_MAGIC
 }
 
 /// Probes a positioned source for a `UZ2D` catalog. Returns `(catalog_offset, body)` when the
@@ -675,6 +1446,31 @@ pub enum PackSource {
     Bytes(Arc<[u8]>),
     /// A file on disk, read when its group is packed.
     File(PathBuf),
+    /// A file that [`collect_directory`] found. Packing fails if another one took its place.
+    Scanned(PathBuf, FileIdentity),
+}
+
+/// Tells a file from another one that takes its place, a link included.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileIdentity {
+    #[cfg(unix)]
+    device_and_inode: (u64, u64),
+    /// The standard library only gives the number of a file on Unix.
+    #[cfg(not(unix))]
+    created: Option<SystemTime>,
+}
+
+impl FileIdentity {
+    fn of(meta: &fs::Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            #[cfg(unix)]
+            device_and_inode: (meta.dev(), meta.ino()),
+            #[cfg(not(unix))]
+            created: meta.created().ok(),
+        }
+    }
 }
 
 /// One entry to pack.
@@ -788,6 +1584,15 @@ struct RawSegment {
     flags: u8,
 }
 
+/// A piece as its own `UZv2` stream coded it.
+struct CodedPiece {
+    /// Segment window in the header of that stream.
+    seg_bytes: u32,
+    /// CRC-32 of the raw bytes.
+    crc32: u32,
+    segments: Vec<RawSegment>,
+}
+
 fn plan_pieces(inputs: &[PackInput], micro: usize, large: usize) -> Vec<Piece> {
     let ext_key = |p: &str| {
         Path::new(p)
@@ -874,8 +1679,18 @@ fn read_input_range(input: &PackInput, offset: u64, len: usize, out: &mut Vec<u8
             out.extend_from_slice(&b[s..s + len]);
             Ok(())
         }
-        PackSource::File(path) => {
+        PackSource::File(path) | PackSource::Scanned(path, _) => {
             let mut f = File::open(path)?;
+            if let PackSource::Scanned(_, scanned) = &input.source {
+                // Opening a file follows the links that the scan leaves out.
+                let is_link = fs::symlink_metadata(path).is_ok_and(|meta| meta.is_symlink());
+                if is_link || FileIdentity::of(&f.metadata()?) != *scanned {
+                    return Err(Error::InvalidInput(format!(
+                        "'{}' was replaced during packing",
+                        input.path
+                    )));
+                }
+            }
             f.seek(SeekFrom::Start(offset))?;
             let start = out.len();
             out.resize(start + len, 0);
@@ -900,9 +1715,11 @@ fn read_input_range(input: &PackInput, offset: u64, len: usize, out: &mut Vec<u8
 /// Compresses one piece as a standalone unindexed `UZv2` stream and returns its segment records.
 /// A piece whose stream picked a shared dictionary is re-coded per segment, since a segment
 /// record that needs the dictionary cannot move to another archive.
-fn compress_piece(data: &[u8], opts: &ArchiveOptions) -> Result<(u32, Vec<RawSegment>)> {
+fn compress_piece(data: &[u8], opts: &ArchiveOptions) -> Result<CodedPiece> {
     let mut member = Vec::with_capacity(data.len() / 2 + 256);
-    compress_stream(&mut &data[..], &mut member, opts)?;
+    // The outer pipeline owns placement. A single-thread piece can belong to a full-width job.
+    let spare = SpareThreads::new(clamp_workers(opts.threads));
+    compress_with(&mut &data[..], &mut member, opts, &spare, CorePreference::default(), None)?;
     let info = inspect_archive(&mut Cursor::new(&member))?;
     if (info.flags & ARCHIVE_FLAG_SHARED_DICT) != 0 {
         // A one-segment stream never carries a dictionary (the lookahead needs two segments),
@@ -915,10 +1732,14 @@ fn compress_piece(data: &[u8], opts: &ArchiveOptions) -> Result<(u32, Vec<RawSeg
         let mut out = Vec::new();
         for seg in &info.segments {
             let s = seg.orig_offset as usize;
-            let (_, mut segs) = compress_piece(&data[s..s + seg.orig_len as usize], opts)?;
-            out.append(&mut segs);
+            let mut part = compress_piece(&data[s..s + seg.orig_len as usize], opts)?;
+            out.append(&mut part.segments);
         }
-        return Ok((info.default_seg_bytes, out));
+        return Ok(CodedPiece {
+            seg_bytes: info.default_seg_bytes,
+            crc32: info.global_crc32,
+            segments: out,
+        });
     }
     let records_end = info.total_comp_bytes - (1 + END_TRAILER_LEN) as u64;
     let mut out = Vec::with_capacity(info.segments.len());
@@ -936,7 +1757,11 @@ fn compress_piece(data: &[u8], opts: &ArchiveOptions) -> Result<(u32, Vec<RawSeg
             flags: seg.flags,
         });
     }
-    Ok((info.default_seg_bytes, out))
+    Ok(CodedPiece {
+        seg_bytes: info.default_seg_bytes,
+        crc32: info.global_crc32,
+        segments: out,
+    })
 }
 
 /// Walks `root` (sorted, without following symlinks) into pack inputs. Returns the inputs and
@@ -1001,7 +1826,7 @@ pub fn collect_directory(root: &Path) -> Result<(Vec<PackInput>, usize)> {
                     source: if size == 0 {
                         PackSource::Empty
                     } else {
-                        PackSource::File(full)
+                        PackSource::Scanned(full, FileIdentity::of(&meta))
                     },
                 });
             } else {
@@ -1061,6 +1886,168 @@ pub fn pack_directory<W: Write>(
     Ok(report)
 }
 
+fn varint_encoded_len(mut value: u64) -> usize {
+    let mut len = 1usize;
+    while value > 0x7F {
+        value >>= 7;
+        len += 1;
+    }
+    len
+}
+
+/// Validates sorted `inputs` upfront before any segment is compressed or written, catching
+/// over-limit catalogs (wire bytes, decoded memory budget, front-coding path limits, and
+/// file-under-file nesting) immediately instead of after compressing the payload.
+fn validate_pack_catalog_upfront(
+    inputs: &[PackInput],
+    micro: usize,
+    large: usize,
+    seg_window: usize,
+    catalog_budget: usize,
+) -> Result<()> {
+    /// Maximum encoded wire bytes of one [`EntrySpan`] (three `u32` varints, at most 5 B each).
+    const MAX_SPAN_WIRE_BYTES: usize = 15;
+
+    if inputs.len() > MAX_CATALOG_ENTRIES_WIRE {
+        return Err(Error::InvalidInput(format!(
+            "catalog has {} entries, exceeding the {MAX_CATALOG_ENTRIES_WIRE} wire limit",
+            inputs.len()
+        )));
+    }
+    let entries_decoded_bytes = inputs
+        .len()
+        .checked_mul(size_of::<EntryRecord>())
+        .filter(|&n| n <= catalog_budget)
+        .ok_or_else(|| {
+            Error::InvalidInput(format!(
+                "catalog decoded size exceeds the {catalog_budget}-byte memory budget (raise --mem)"
+            ))
+        })?;
+    let mut min_decoded_bytes = entries_decoded_bytes;
+    let mut min_decoded_without_spans = entries_decoded_bytes;
+    // Fixed framing: magic(4) + version(2) + flags(2) + entry_count varint + crc32(4).
+    let framing_bytes = 4 + 2 + 2 + varint_encoded_len(inputs.len() as u64) + 4;
+    let mut min_encoded_bytes = framing_bytes;
+    // Exact upper bound on all catalog body bytes other than the per-span triples themselves.
+    let mut max_encoded_base = framing_bytes;
+    let mut total_max_spans = 0u64;
+    let mut path_bytes = 0usize;
+    let mut prev = "";
+    for (i, input) in inputs.iter().enumerate() {
+        let shared = prev
+            .bytes()
+            .zip(input.path.bytes())
+            .take_while(|(a, b)| a == b)
+            .count();
+        if i > 0 {
+            let (before, now) = (prev.as_bytes(), input.path.as_bytes());
+            let more = before[shared..]
+                .iter()
+                .zip(&now[shared..])
+                .take_while(|(a, b)| a == b);
+            let common = shared + more.count();
+            if now.get(common) == Some(&b'/')
+                && let Ok(j) = inputs[..i]
+                    .binary_search_by(|e| e.path.as_str().cmp(&input.path[..common]))
+                && !inputs[j].is_dir
+            {
+                return Err(Error::InvalidInput(format!(
+                    "entry '{}' nested under file '{}'",
+                    input.path, inputs[j].path
+                )));
+            }
+        }
+        let suffix_len = input.path.len() - shared;
+        let entry_fixed_wire = varint_encoded_len(shared as u64)
+            + varint_encoded_len(suffix_len as u64)
+            + suffix_len
+            + 1
+            + varint_encoded_len(u64::from(input.mode))
+            + varint_encoded_len(zigzag(input.mtime_secs))
+            + varint_encoded_len(u64::from(input.mtime_nanos));
+
+        let mut entry_min_wire = entry_fixed_wire;
+        let mut entry_max_base = entry_fixed_wire;
+        let mut entry_decoded_no_spans = input.path.len();
+        let mut entry_min_spans = 0usize;
+        if !input.is_dir {
+            let file_fixed_wire = varint_encoded_len(input.size).saturating_add(32);
+            // Each piece of length `<= seg_window` cannot be split by `segment_cut` and can only
+            // be split by `content_cuts` at TAR members of length `>= CONTENT_CUT_MIN_BYTES`,
+            // yielding at most `1 + piece_cap / CONTENT_CUT_MIN_BYTES` segments; every span also
+            // covers at least 1 byte and `segments.len() <= u32::MAX`.
+            let (min_spans, max_spans) = if input.size == 0 {
+                (0usize, 0u64)
+            } else if input.size <= micro as u64 {
+                let per_piece = if micro <= seg_window {
+                    (1 + micro / CONTENT_CUT_MIN_BYTES) as u64
+                } else {
+                    u64::MAX
+                };
+                (1usize, input.size.min(per_piece).min(u64::from(u32::MAX)))
+            } else {
+                let pieces = input.size.div_ceil(large as u64);
+                let min_s = usize::try_from(pieces).unwrap_or(usize::MAX);
+                let max_s = if large <= seg_window {
+                    let per_piece = (1 + large / CONTENT_CUT_MIN_BYTES) as u64;
+                    pieces.saturating_mul(per_piece)
+                } else {
+                    u64::MAX
+                };
+                (min_s, input.size.min(max_s).min(u64::from(u32::MAX)))
+            };
+            entry_min_spans = min_spans;
+            entry_min_wire = entry_min_wire
+                .saturating_add(file_fixed_wire)
+                .saturating_add(varint_encoded_len(min_spans as u64))
+                .saturating_add(min_spans.saturating_mul(3));
+            entry_max_base = entry_max_base
+                .saturating_add(file_fixed_wire)
+                .saturating_add(varint_encoded_len(max_spans));
+            total_max_spans = total_max_spans.saturating_add(max_spans);
+            entry_decoded_no_spans = entry_decoded_no_spans
+                .saturating_add(size_of::<FileMeta>())
+                .saturating_add(if input.size > 0 { size_of::<u32>() } else { 0 });
+        }
+
+        min_encoded_bytes = min_encoded_bytes.saturating_add(entry_min_wire);
+        if min_encoded_bytes > MAX_CATALOG_BYTES {
+            return Err(Error::InvalidInput(format!(
+                "catalog would require at least {min_encoded_bytes} bytes, exceeding the {MAX_CATALOG_BYTES}-byte limit"
+            )));
+        }
+        max_encoded_base = max_encoded_base.saturating_add(entry_max_base);
+        min_decoded_without_spans = min_decoded_without_spans.saturating_add(entry_decoded_no_spans);
+        let entry_decoded = entry_decoded_no_spans
+            .saturating_add(entry_min_spans.saturating_mul(size_of::<EntrySpan>()));
+        min_decoded_bytes = min_decoded_bytes
+            .checked_add(entry_decoded)
+            .filter(|&n| n <= catalog_budget)
+            .ok_or_else(|| {
+                Error::InvalidInput(format!(
+                    "catalog decoded size exceeds the {catalog_budget}-byte memory budget (raise --mem)"
+                ))
+            })?;
+        path_bytes = path_bytes.saturating_add(input.path.len());
+        prev = &input.path;
+    }
+    // Any catalog accepted by `pack_inputs` must also decode within `catalog_budget`, which
+    // caps total spans across all files to `(catalog_budget - min_decoded_without_spans) / 12`.
+    let budget_max_spans = (catalog_budget - min_decoded_without_spans) / size_of::<EntrySpan>();
+    let bounded_max_spans = usize::try_from(total_max_spans)
+        .unwrap_or(usize::MAX)
+        .min(budget_max_spans);
+    let max_encoded_bytes = max_encoded_base
+        .saturating_add(bounded_max_spans.saturating_mul(MAX_SPAN_WIRE_BYTES))
+        .min(MAX_CATALOG_BYTES);
+    if path_bytes > path_bytes_limit(max_encoded_bytes) {
+        return Err(Error::InvalidInput(format!(
+            "the paths take {path_bytes} bytes, too much for one catalog"
+        )));
+    }
+    Ok(())
+}
+
 /// Packs `inputs` into a `UZ2D` archive written to `writer` (sequential writes, no seeking).
 ///
 /// The output depends only on the inputs and the codec options, never on `threads`.
@@ -1068,7 +2055,8 @@ pub fn pack_directory<W: Write>(
 /// # Errors
 ///
 /// Returns [`Error::InvalidInput`] for invalid options, invalid or duplicate paths, a file nested
-/// under a file, or a source whose size changed; codec and I/O errors otherwise.
+/// under a file, catalogs exceeding the wire or decode memory budgets, or a source that changed
+/// size or was replaced since the scan; codec and I/O errors otherwise.
 pub fn pack_inputs<W: Write>(
     mut inputs: Vec<PackInput>,
     writer: &mut W,
@@ -1093,14 +2081,17 @@ pub fn pack_inputs<W: Write>(
     if let Some(dup) = inputs.windows(2).find(|w| w[0].path == w[1].path) {
         return Err(Error::InvalidInput(format!("duplicate entry path '{}'", dup[0].path)));
     }
-
     let piece_opts = ArchiveOptions {
         threads: 1,
         write_index: false,
-        ..opts.archive.clone()
+        ..opts.archive.resolved()
     };
+    let catalog_budget = catalog_decode_budget(opts.archive.max_mem_bytes);
+    let seg_window = effective_segment_window(&piece_opts);
+    validate_pack_catalog_upfront(&inputs, micro, large, seg_window, catalog_budget)?;
+
     // The stream header must match the one each piece was coded under: take it from the codec.
-    let (default_seg_bytes, _) = compress_piece(&[], &piece_opts)?;
+    let default_seg_bytes = compress_piece(&[], &piece_opts)?.seg_bytes;
     let header = ArchiveHeader {
         version: CONTAINER_VERSION,
         flags: ARCHIVE_FLAG_HAS_INDEX,
@@ -1136,18 +2127,37 @@ pub fn pack_inputs<W: Write>(
         micro.max(large),
     )
     .max(1);
-    let parallel = clamp_workers(opts.archive.threads)
-        .min((opts.archive.max_mem_bytes / budget).max(1))
+    let max_mem = opts.archive.max_mem_bytes;
+    let workers = clamp_workers(opts.archive.threads)
+        .min((max_mem / budget).max(1))
+        .min(pieces.len())
         .max(1);
+    // While it is coded, a piece takes a worker's budget, its raw bytes and its coded stream,
+    // about as long as them at most. After that only its records wait for their turn. The total
+    // stays under the ceiling, or within what all the workers take at once where that is more.
+    let largest = pieces.iter().map(|p| p.len).max().unwrap_or(0);
+    let item_bytes = budget.saturating_add(largest.saturating_mul(2));
+    let limits = Limits {
+        workers,
+        affinity: CorePreference::for_threads(opts.archive.threads),
+        item_bytes,
+        total_bytes: max_mem.max(workers.saturating_mul(item_bytes)),
+    };
 
     let mut segments: Vec<SegmentSummary> = Vec::new();
     let mut orig_pos = 0u64;
     let mut global_crc = 0u32;
     let mut hashers: HashMap<usize, Sha256> = HashMap::new();
+    let mut digests: Vec<(usize, [u8; 32])> = Vec::new();
+    let mut unread = pieces.iter();
 
-    for batch in pieces.chunks(parallel) {
-        let mut datas = Vec::with_capacity(batch.len());
-        for piece in batch {
+    run_ordered(
+        limits,
+        // Reads the next piece and hashes its files.
+        || {
+            let Some(piece) = unread.next() else {
+                return Ok(None);
+            };
             let mut data = Vec::with_capacity(piece.len);
             for item in &piece.items {
                 let start = data.len();
@@ -1157,40 +2167,26 @@ pub fn pack_inputs<W: Write>(
                 if item.file_offset + item.len as u64 == inputs[item.entry].size
                     && let Some(h) = hashers.remove(&item.entry)
                 {
-                    entries[item.entry].sha256 = h.finalize();
+                    digests.push((item.entry, h.finalize()));
                 }
             }
-            datas.push(data);
-        }
-
-        let coded: Vec<Result<(u32, Vec<RawSegment>)>> = if datas.len() == 1 {
-            vec![compress_piece(&datas[0], &piece_opts)]
-        } else {
-            std::thread::scope(|s| {
-                let handles: Vec<_> = datas
-                    .iter()
-                    .map(|d| s.spawn(|| compress_piece(d, &piece_opts)))
-                    .collect();
-                handles
-                    .into_iter()
-                    .map(|h| {
-                        h.join().unwrap_or_else(|_| {
-                            Err(Error::InvalidInput("piece compression panicked".into()))
-                        })
-                    })
-                    .collect()
-            })
-        };
-
-        for ((piece, data), coded) in batch.iter().zip(&datas).zip(coded) {
-            let (seg_bytes, raws) = coded?;
-            if seg_bytes != default_seg_bytes {
+            Ok(Some((piece, data)))
+        },
+        // Codes it. The raw bytes are freed here, before the records wait.
+        |(piece, data)| {
+            let coded = compress_piece(&data, &piece_opts)?;
+            let bytes = coded.segments.iter().map(|s| s.record.len()).sum();
+            Ok(((piece, coded), bytes))
+        },
+        // Writes its records.
+        |(piece, coded)| {
+            if coded.seg_bytes != default_seg_bytes {
                 return Err(Error::InvalidInput("piece segment window changed".into()));
             }
             let seg_base = segments.len();
-            let mut piece_seg_starts = Vec::with_capacity(raws.len());
+            let mut piece_seg_starts = Vec::with_capacity(coded.segments.len());
             let mut piece_off = 0u64;
-            for raw in raws {
+            for raw in coded.segments {
                 piece_seg_starts.push((piece_off, raw.orig_len));
                 segments.push(SegmentSummary {
                     orig_offset: orig_pos + piece_off,
@@ -1205,13 +2201,13 @@ pub fn pack_inputs<W: Write>(
                 pos += raw.record.len() as u64;
                 piece_off += u64::from(raw.orig_len);
             }
-            if piece_off != data.len() as u64 {
+            if piece_off != piece.len as u64 {
                 return Err(Error::InvalidInput("piece segments do not cover the piece".into()));
             }
             if segments.len() > u32::MAX as usize {
                 return Err(Error::InvalidInput("too many segments".into()));
             }
-            global_crc = crc32_update(global_crc, data);
+            global_crc = crc32_combine(global_crc, coded.crc32, piece_off);
 
             let mut item_off = 0u64;
             for item in &piece.items {
@@ -1233,8 +2229,12 @@ pub fn pack_inputs<W: Write>(
                 }
                 item_off = end;
             }
-            orig_pos += data.len() as u64;
-        }
+            orig_pos += piece_off;
+            Ok(())
+        },
+    )?;
+    for (entry, digest) in digests {
+        entries[entry].sha256 = digest;
     }
 
     let trailer = EndTrailer {
@@ -1256,8 +2256,8 @@ pub fn pack_inputs<W: Write>(
     writer.write_all(&tail)?;
 
     let body = DirCatalog::encode(&entries)?;
-    // Self-check: the catalog must pass the reader's own validation.
-    DirCatalog::decode(&body, &index.segments)?;
+    // Self-check: the catalog must pass the reader's own validation under the caller's budget.
+    DirCatalog::decode_with_budget(&body, &index.segments, catalog_budget)?;
     let body_len = u32::try_from(body.len())
         .ok()
         .filter(|&l| l as usize <= MAX_CATALOG_BYTES)
@@ -1331,11 +2331,32 @@ mod tests {
         }
         assert!(validate_entry_path(&"x".repeat(256)).is_err());
         assert!(is_windows_safe_entry_path("src/lib.rs"));
-        for bad in ["con", "a/NUL.txt", "lpt1", "a/b.", "a/b ", "a?b"] {
+        for bad in [
+            "con", "a/NUL.txt", "lpt1", "a/b.", "a/b ", "a?b", "COM¹", "lpt³.txt", "a/Com².x/b",
+            "NUL .txt", "com9 .tar.gz", "LPT¹ .c",
+        ] {
             assert!(!is_windows_safe_entry_path(bad), "{bad:?}");
         }
-        assert!(is_windows_safe_entry_path("COM0") && is_windows_safe_entry_path("console"));
+        for ok in [
+            "COM", "COM0", "COM10", "COM¹0", "COM⁴", "COMÉ", "LPT", "console", "NULL.txt", "a.NUL",
+        ] {
+            assert!(is_windows_safe_entry_path(ok), "{ok:?}");
+        }
         assert_eq!(normalize_lookup_path(".\\a\\b/"), "a/b");
+    }
+
+    #[test]
+    fn marks_that_reorder_a_printed_name_show_as_codes() {
+        for plain in ["", "a/b.txt", "été", "שלום.txt", "\u{200F}x", "\u{2065}\u{206A}\u{2029}\u{202F}"] {
+            let shown = sanitize_display_path(plain);
+            assert!(matches!(shown, Cow::Borrowed(s) if s == plain), "{plain:?}");
+        }
+        // Printed as it is, this name seems to end in "exe.txt".
+        assert_eq!(sanitize_display_path("a\u{202E}txt.exe"), "a\\u{202e}txt.exe");
+        for mark in ('\u{202A}'..='\u{202E}').chain('\u{2066}'..='\u{2069}') {
+            let shown = sanitize_display_path(&format!("é{mark}é")).into_owned();
+            assert_eq!(shown, format!("é\\u{{{:x}}}é", u32::from(mark)));
+        }
     }
 
     fn seg(orig_offset: u64, orig_len: u32) -> SegmentSummary {
@@ -1387,8 +2408,8 @@ mod tests {
         let body = DirCatalog::encode(&entries).unwrap();
         let cat = DirCatalog::decode(&body, &segs).unwrap();
         assert_eq!(cat.entries().len(), 5);
-        assert_eq!(cat.entries()[2].orig_offset, 60);
-        assert_eq!(cat.entries()[0].mtime_secs, -5);
+        assert_eq!(cat.get(2).unwrap().orig_offset, 60);
+        assert_eq!(cat.get(0).unwrap().mtime_secs, -5);
         assert_eq!(cat.find("d/x"), Some(4));
         assert_eq!(cat.stream_order(), &[0, 4, 2]);
 
@@ -1455,6 +2476,172 @@ mod tests {
         assert!(DirCatalog::decode(&huge, &[]).is_err());
     }
 
+    /// A catalog of empty files and folders. Each entry gives the bytes that its path shares with
+    /// the one before, the rest of the path, and whether it is a folder.
+    fn front_coded<'a>(entries: impl ExactSizeIterator<Item = (usize, &'a str, bool)>) -> Vec<u8> {
+        let mut out = CATALOG_MAGIC.to_vec();
+        out.extend_from_slice(&CATALOG_VERSION.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        put_varint_u64(&mut out, entries.len() as u64);
+        for (shared, rest, is_dir) in entries {
+            put_varint_u64(&mut out, shared as u64);
+            put_varint_u64(&mut out, rest.len() as u64);
+            out.extend_from_slice(rest.as_bytes());
+            out.extend_from_slice(&[if is_dir { KIND_DIR } else { KIND_FILE }, 0, 0, 0]);
+            if !is_dir {
+                out.extend_from_slice(&[0; 1 + 32 + 1]); // size, SHA-256, no span
+            }
+        }
+        let crc = crc32(&out);
+        out.extend_from_slice(&crc.to_le_bytes());
+        out
+    }
+
+    fn common_prefix(a: &str, b: &str) -> usize {
+        a.bytes().zip(b.bytes()).take_while(|(a, b)| a == b).count()
+    }
+
+    #[test]
+    fn nothing_is_below_a_file() {
+        // The file ends inside what the last path shares with the one before it, or right at its
+        // end. "!" sorts before "/", so "ab!c" stands between "ab" and what is below "ab". With
+        // less declared as shared, it ends after the shared part.
+        for paths in [
+            &["a", "a/x"][..], &["a", "a/x", "a/xy"], &["ab", "ab!c", "ab/c"], &["d/e", "d/e/f/g"],
+            &["d", "d!", "d/e/f/g"],
+        ] {
+            for less in 0..=3usize {
+                let body = |first_is_dir: bool| {
+                    let shared = |i: usize| match i {
+                        0 => 0,
+                        _ => common_prefix(paths[i - 1], paths[i]).saturating_sub(less),
+                    };
+                    let entry = |i: usize| (shared(i), &paths[i][shared(i)..], i > 0 || first_is_dir);
+                    front_coded((0..paths.len()).map(entry))
+                };
+                let refused = DirCatalog::decode(&body(false), &[]);
+                assert!(
+                    matches!(refused, Err(Error::CorruptStream(_))),
+                    "{paths:?}, {less} less: {refused:?}"
+                );
+                let accepted = DirCatalog::decode(&body(true), &[]).unwrap();
+                assert!(accepted.entries().iter().map(|e| e.path).eq(paths.iter().copied()));
+            }
+        }
+    }
+
+    /// Compares the decoder with the plain rule: no file is an ancestor of another entry.
+    #[test]
+    fn any_catalog_with_an_entry_below_a_file_is_refused() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut below = |end: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 33) as usize % end
+        };
+        let (mut accepted, mut refused) = (0, 0);
+        for _ in 0..20_000 {
+            let mut paths = std::collections::BTreeMap::new();
+            for _ in 0..2 + below(6) {
+                let parts: Vec<&str> =
+                    (0..1 + below(3)).map(|_| ["a", "ab", "a!", "b", "b0"][below(5)]).collect();
+                paths.insert(parts.join("/"), below(3) > 0);
+            }
+            let paths: Vec<(String, bool)> = paths.into_iter().collect();
+            let bad = paths.iter().any(|(file, is_dir)| {
+                let has_below = |(p, _): &(String, bool)| {
+                    p.strip_prefix(file).is_some_and(|rest| rest.starts_with('/'))
+                };
+                !is_dir && paths.iter().any(has_below)
+            });
+            let shared: Vec<usize> = (0..paths.len())
+                .map(|i| match i {
+                    0 => 0,
+                    _ => below(1 + common_prefix(&paths[i - 1].0, &paths[i].0)),
+                })
+                .collect();
+            let entry = |i: usize| (shared[i], &paths[i].0[shared[i]..], paths[i].1);
+            let got = DirCatalog::decode(&front_coded((0..paths.len()).map(entry)), &[]);
+            assert_eq!(got.is_err(), bad, "{paths:?}, {shared:?}");
+            if bad {
+                refused += 1;
+            } else {
+                accepted += 1;
+            }
+        }
+        assert!(accepted > 4_000 && refused > 4_000, "{accepted} accepted, {refused} refused");
+    }
+
+    #[test]
+    fn a_large_tree_passes() {
+        let mut entries: Vec<CatalogEntry> = (0..50_000)
+            .map(|i| {
+                let (customer, module, name) = (i / 2_500, i / 50 % 50, i % 50);
+                let path = format!("projects/customer-{customer:03}/sources/module_{module}/File{name}.java");
+                file(&path, 0, &[])
+            })
+            .collect();
+        entries.sort_by(|a, b| a.path.cmp(&b.path));
+        let body = DirCatalog::encode(&entries).unwrap();
+        assert_eq!(DirCatalog::decode(&body, &[]).unwrap().entries().to_vec(), entries);
+    }
+
+    #[test]
+    fn paths_that_outgrow_their_catalog_are_refused() {
+        const MIB: usize = 1 << 20;
+        for (body, limit) in [(0, 64), (2, 64), (3, 96), (31, 992), (32, 1024), (256, 1024)] {
+            assert_eq!(path_bytes_limit(body * MIB), limit * MIB, "{body} MiB");
+        }
+        // 1 MiB that would become 320 MiB: each entry shares 4,000 bytes and adds 6.
+        let folder = format!("{}/", "x".repeat(199)).repeat(20);
+        let names: Vec<String> = (0..80_000).map(|i| format!("{i:06}")).collect();
+        let first = format!("{folder}{}", names[0]);
+        let entry = |i: usize| match i {
+            0 => (0, first.as_str(), true),
+            _ => (folder.len(), names[i].as_str(), true),
+        };
+        let body = |count: usize| front_coded((0..count).map(entry));
+        let refused = DirCatalog::decode(&body(names.len()), &[]);
+        assert!(matches!(&refused, Err(Error::CorruptStream(m)) if m.contains("path")), "{:?}", refused.err());
+        // The packer refuses to write what no reader opens. 64 MiB hold 16,752 of these paths.
+        let entries: Vec<CatalogEntry> = names[..16_753]
+            .iter()
+            .map(|name| CatalogEntry { is_dir: true, sha256: [0; 32], ..file(&format!("{folder}{name}"), 0, &[]) })
+            .collect();
+        assert!(matches!(DirCatalog::encode(&entries), Err(Error::InvalidInput(_))));
+        let encoded = DirCatalog::encode(&entries[..16_752]).unwrap();
+        assert_eq!(DirCatalog::decode(&encoded, &[]).unwrap().entries().len(), 16_752);
+        assert!(DirCatalog::decode(&body(16_752), &[]).is_ok());
+        assert!(DirCatalog::decode(&body(16_753), &[]).is_err());
+    }
+
+    #[test]
+    fn path_arena_spans_multiple_chunks_cleanly() {
+        // 30,000 entries x ~100 B = ~3 MiB of paths -> crosses the 2 MiB chunk boundary cleanly.
+        let entries: Vec<CatalogEntry> = (0..30_000usize)
+            .map(|i| {
+                let path = format!("dir_{:03}/sub_{:03}/{i:075}", i / 1000, (i / 10) % 100);
+                CatalogEntry {
+                    is_dir: true,
+                    sha256: [0; 32],
+                    ..file(&path, 0, &[])
+                }
+            })
+            .collect();
+        let body = DirCatalog::encode(&entries).unwrap();
+        let cat = DirCatalog::decode(&body, &[]).unwrap();
+        assert_eq!(cat.len(), entries.len());
+        for (i, expected) in entries.iter().enumerate() {
+            let got = cat.get(i).unwrap();
+            assert_eq!(got.path, expected.path, "entry {i}");
+        }
+        // Binary search across chunk boundaries works for first, boundary, and last entries.
+        for probe in [0, 10_000, 20_000, 29_999] {
+            assert_eq!(cat.find(&entries[probe].path), Some(probe));
+        }
+    }
+
     fn pseudo(len: usize, seed: u64) -> Vec<u8> {
         let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
         (0..len)
@@ -1489,6 +2676,7 @@ mod tests {
         files
     }
 
+    #[cfg(feature = "cl")]
     fn small_opts(threads: usize) -> DirPackOptions {
         DirPackOptions {
             archive: ArchiveOptions {
@@ -1502,6 +2690,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "cl")]
     fn pack(files: &[(String, Vec<u8>)], threads: usize) -> (Vec<u8>, DirPackReport) {
         let mut inputs: Vec<PackInput> = files.iter().map(|(p, d)| PackInput::bytes(p, d)).collect();
         inputs.push(PackInput::dir("empty_dir"));
@@ -1512,6 +2701,7 @@ mod tests {
         (out, report)
     }
 
+    #[cfg(feature = "cl")]
     #[test]
     fn uz2d_pack_open_selective_extract_roundtrip() {
         use crate::reader::{ArchiveReader, ExtractOptions};
@@ -1537,7 +2727,7 @@ mod tests {
         for (path, data) in &files {
             reader.clear_cache();
             let idx = reader.entry_index(path).unwrap();
-            let entry = &reader.entries()[idx];
+            let entry = reader.entries().get(idx).unwrap();
             assert_eq!(entry.sha256, sha256(data), "{path}");
             let mut out = Vec::new();
             let stats = reader.extract_entry(idx, &mut out, &opts).unwrap();
@@ -1564,6 +2754,7 @@ mod tests {
         assert_eq!(stats.segments_decoded, reader.segments().len());
     }
 
+    #[cfg(feature = "cl")]
     #[test]
     fn uz2d_is_bit_identical_across_thread_counts() {
         let files = sample_inputs();
@@ -1572,6 +2763,101 @@ mod tests {
         assert_eq!(sha256(&one), sha256(&many));
     }
 
+    #[cfg(feature = "cl")]
+    #[test]
+    fn a_coded_piece_reports_the_crc_of_its_bytes() {
+        let opts = ArchiveOptions {
+            tier: uz_kernels::Tier::Turbo,
+            level: 6,
+            segment_bytes: 400_000,
+            threads: 1,
+            write_index: false,
+            ..ArchiveOptions::default()
+        };
+        // The whole text picks a shared dictionary: its segments are coded again, one by one.
+        let prose = crate::reader::tests::shared_vocab_prose(1_600_000);
+        let info = crate::scheduler::compress_stream(&mut &prose[..], &mut Vec::new(), &opts).unwrap();
+        assert_ne!(
+            info.flags & ARCHIVE_FLAG_SHARED_DICT,
+            0,
+            "the sample must pick a dictionary"
+        );
+        let noise = pseudo(70_000, 3);
+        for data in [&prose[..], &prose[..300_000], &noise[..], b"x", b""] {
+            let coded = compress_piece(data, &opts).unwrap();
+            assert_eq!(coded.crc32, crc32(data), "{} bytes", data.len());
+            let covered: usize = coded.segments.iter().map(|s| s.orig_len as usize).sum();
+            assert_eq!(covered, data.len());
+        }
+    }
+
+    #[cfg(feature = "cl")]
+    #[test]
+    fn uz2d_is_bit_identical_at_every_ceiling_and_thread_count() {
+        let files = sample_inputs();
+        for mem_mib in [8usize, 48, 1024] {
+            let pack = |threads| {
+                let mut opts = small_opts(threads);
+                opts.archive.max_mem_bytes = mem_mib << 20;
+                let inputs = files.iter().map(|(p, d)| PackInput::bytes(p, d)).collect();
+                let mut out = Vec::new();
+                pack_inputs(inputs, &mut out, &opts).unwrap();
+                out
+            };
+            let one = pack(1);
+            for threads in [2usize, 3, 4, 8, 22] {
+                assert!(pack(threads) == one, "{mem_mib} MiB, {threads} threads");
+            }
+        }
+    }
+
+    #[cfg(feature = "cl")]
+    #[test]
+    fn uz2d_pack_errors_do_not_depend_on_threads() {
+        /// Takes `left` bytes, then fails.
+        struct FullDisk {
+            left: usize,
+        }
+        impl Write for FullDisk {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.left = self
+                    .left
+                    .checked_sub(buf.len())
+                    .ok_or_else(|| io::Error::other("disk full"))?;
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let files = sample_inputs();
+        for threads in [1usize, 8] {
+            // Two files hold more bytes than announced: the first in stream order is reported.
+            let mut inputs: Vec<PackInput> =
+                files.iter().map(|(p, d)| PackInput::bytes(p, d)).collect();
+            for i in [40usize, 85] {
+                inputs[i].size -= 1;
+            }
+            let err = pack_inputs(inputs, &mut Vec::new(), &small_opts(threads)).unwrap_err();
+            let first = files[40].0.clone().min(files[85].0.clone());
+            assert!(
+                err.to_string().contains(&format!("'{first}' changed size")),
+                "{threads} threads: {err}"
+            );
+
+            let inputs = files.iter().map(|(p, d)| PackInput::bytes(p, d)).collect();
+            let err = pack_inputs(
+                inputs,
+                &mut FullDisk { left: 200_000 },
+                &small_opts(threads),
+            )
+            .unwrap_err();
+            assert!(matches!(err, Error::Io(_)), "{threads} threads: {err}");
+        }
+    }
+
+    #[cfg(feature = "cl")]
     #[test]
     fn uz2d_corruption_is_detected() {
         use crate::reader::{ArchiveReader, ExtractOptions};
@@ -1592,7 +2878,7 @@ mod tests {
         // A flipped payload byte surfaces as a segment CRC error on the affected entry only.
         let reader = ArchiveReader::open_catalog(archive.clone()).unwrap();
         let idx = reader.entry_index("big/large1.bin").unwrap();
-        let seg = reader.segments()[reader.entries()[idx].spans[0].seg_idx as usize];
+        let seg = reader.segments()[reader.entries().get(idx).unwrap().spans[0].seg_idx as usize];
         let mut bad = archive.clone();
         let hit = seg.comp_offset as usize + 40 + seg.stored_len as usize / 2;
         bad[hit] ^= 0x55;
@@ -1608,6 +2894,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "cl")]
     #[test]
     fn uz2d_rejects_bad_inputs() {
         let mut out = Vec::new();
@@ -1627,6 +2914,7 @@ mod tests {
         assert!(reader.entries().is_empty());
     }
 
+    #[cfg(feature = "cl")]
     #[test]
     fn single_stream_archives_are_unchanged_and_have_no_catalog() {
         use crate::reader::ArchiveReader;
@@ -1644,6 +2932,7 @@ mod tests {
         assert_eq!(&archive[archive.len() - 4..], b"UZ2I");
     }
 
+    #[cfg(feature = "cl")]
     #[test]
     fn uz2d_pack_directory_and_unpack_to_dir() {
         use crate::reader::{ArchiveReader, ExtractOptions};
@@ -1673,13 +2962,253 @@ mod tests {
         fs::remove_dir_all(&base).unwrap();
     }
 
+    #[cfg(feature = "cl")]
+    #[test]
+    fn a_file_swapped_after_the_scan_is_refused() {
+        let base = std::env::temp_dir().join(format!("uz2d_swap_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let (src, other) = (base.join("src"), base.join("other"));
+        fs::create_dir_all(src.join("sub")).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        fs::write(src.join("g.txt"), pseudo(3_000, 1)).unwrap();
+        // Two pieces, so the file is opened twice.
+        fs::write(src.join("sub/f.txt"), pseudo(200_000, 2)).unwrap();
+        // Windows tells files apart by the time of their creation.
+        std::thread::sleep(Duration::from_millis(50));
+        fs::write(other.join("f.txt"), pseudo(200_000, 3)).unwrap();
+
+        let pack = |inputs| pack_inputs(inputs, &mut Vec::new(), &small_opts(2));
+        let (inputs, _) = collect_directory(&src).unwrap();
+        pack(inputs.clone()).unwrap();
+        // A file with new bytes is still the same file.
+        fs::write(src.join("g.txt"), pseudo(3_000, 4)).unwrap();
+        pack(inputs.clone()).unwrap();
+        // A link takes the place of the folder: same file name, same size, another file.
+        rename(&src.join("sub"), &base.join("away"));
+        link_dir(&other, &src.join("sub"));
+        let refused = pack(inputs.clone());
+        assert!(
+            matches!(&refused, Err(Error::InvalidInput(m)) if m.contains("sub/f.txt")),
+            "{refused:?}"
+        );
+        unlink_dir(&src.join("sub"));
+        rename(&base.join("away"), &src.join("sub"));
+        pack(inputs).unwrap();
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// A virus scanner may still look at the new files, and Windows then refuses the rename.
+    #[cfg(feature = "cl")]
+    fn rename(from: &Path, to: &Path) {
+        let start = std::time::Instant::now();
+        while let Err(e) = fs::rename(from, to) {
+            assert!(start.elapsed() < Duration::from_secs(30), "{e}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// A symbolic link needs a privilege on Windows, a junction does not.
+    #[cfg(all(feature = "cl", windows))]
+    fn link_dir(to: &Path, link: &Path) {
+        let made = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .args([link, to])
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+    }
+
+    #[cfg(all(feature = "cl", windows))]
+    fn unlink_dir(link: &Path) {
+        fs::remove_dir(link).unwrap();
+    }
+
+    #[cfg(all(feature = "cl", unix))]
+    fn link_dir(to: &Path, link: &Path) {
+        std::os::unix::fs::symlink(to, link).unwrap();
+    }
+
+    #[cfg(all(feature = "cl", unix))]
+    fn unlink_dir(link: &Path) {
+        fs::remove_file(link).unwrap();
+    }
+
     #[test]
     fn eof_pointer_bounds() {
         let file_len = 1000u64;
         let eof = encode_catalog_eof(900, 84);
         assert_eq!(parse_catalog_eof(&eof, file_len).unwrap(), (900, 84));
+        for bad in [&eof[..15], &eof[1..], &eof[..0], &[&eof[..], b"D"].concat(), &[b'D'; 16]] {
+            assert!(parse_catalog_eof(bad, file_len).is_err(), "{bad:?}");
+        }
         assert!(parse_catalog_eof(&encode_catalog_eof(900, 83), file_len).is_err());
         assert!(parse_catalog_eof(&encode_catalog_eof(u64::MAX - 10, 84), file_len).is_err());
         assert!(parse_catalog_eof(&encode_catalog_eof(10, 974), file_len).is_err());
+    }
+
+    #[test]
+    fn relative_path_validator_matches_predicate() {
+        for ok in ["a", "src/lib.rs", "src\\lib.rs", "dir/sub/file.txt"] {
+            assert!(validate_relative_path(ok).is_ok(), "{ok:?}");
+            assert!(is_valid_relative_path(ok), "{ok:?}");
+        }
+        for bad in [
+            "",
+            "/abs",
+            "\\unc",
+            "C:drive",
+            "a/./b",
+            "a/../b",
+            "a//b",
+            "a/\x01b",
+            "CON",
+            "sub/NUL.txt",
+            "trailing.",
+            "trailing ",
+            "bad?.txt",
+        ] {
+            assert!(validate_relative_path(bad).is_err(), "{bad:?}");
+            assert!(!is_valid_relative_path(bad), "{bad:?}");
+        }
+        let deep_ok = vec!["d"; 256].join("/");
+        assert!(is_valid_relative_path(&deep_ok));
+        let deep_bad = vec!["d"; 257].join("/");
+        assert!(!is_valid_relative_path(&deep_bad));
+    }
+
+    #[cfg(feature = "cl")]
+    #[test]
+    fn pack_inputs_fails_before_compression_on_over_limit_catalog() {
+        struct RejectWrite;
+        impl Write for RejectWrite {
+            fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+                panic!("pack_inputs wrote archive bytes before validating catalog bounds");
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        // At max_mem_bytes = 32 MiB, catalog_decode_budget = 16 MiB.
+        // Build ~5,000 entries x ~3,500 B paths = ~17.5 MiB decoded (> 16 MiB budget),
+        // plus one non-empty file pointing to a nonexistent path: if compression started, either
+        // RejectWrite would panic or File::open would return Error::Io.
+        let prefix = format!("{}/", "p".repeat(199)).repeat(17); // 3,400 B
+        let mut inputs: Vec<PackInput> = (0..5_000usize)
+            .map(|i| PackInput::dir(&format!("{prefix}d_{i:06}")))
+            .collect();
+        inputs.push(PackInput {
+            path: "00_payload.bin".into(),
+            is_dir: false,
+            mode: 0o644,
+            mtime_secs: 0,
+            mtime_nanos: 0,
+            size: 1 << 20,
+            source: PackSource::File(PathBuf::from("/nonexistent/must_not_be_opened.bin")),
+        });
+
+        let opts_small_mem = DirPackOptions {
+            archive: ArchiveOptions {
+                tier: uz_kernels::Tier::Turbo,
+                level: 1,
+                max_mem_bytes: 32 << 20,
+                threads: 1,
+                ..ArchiveOptions::default()
+            },
+            ..DirPackOptions::default()
+        };
+        let err = pack_inputs(inputs, &mut RejectWrite, &opts_small_mem).unwrap_err();
+        assert!(
+            matches!(&err, Error::InvalidInput(m) if m.contains("memory budget")),
+            "expected upfront memory-budget InvalidInput, got {err:?}"
+        );
+
+        // File nested under a file must also fail upfront before writing a single byte.
+        let nested = vec![
+            PackInput {
+                path: "a".into(),
+                is_dir: false,
+                mode: 0o644,
+                mtime_secs: 0,
+                mtime_nanos: 0,
+                size: 4096,
+                source: PackSource::File(PathBuf::from("/nonexistent/nested_must_not_open.bin")),
+            },
+            PackInput::dir("a/child"),
+        ];
+        let err_nested = pack_inputs(nested, &mut RejectWrite, &opts_small_mem).unwrap_err();
+        assert!(
+            matches!(&err_nested, Error::InvalidInput(m) if m.contains("nested under file")),
+            "expected upfront file-under-file InvalidInput, got {err_nested:?}"
+        );
+
+        // Encoded catalog wire size exceeding MAX_CATALOG_BYTES (256 MiB = 268,435,456 B) must
+        // fail upfront even with a large --mem budget.
+        // 72,000 entries x ~3,772 B unique paths = ~271.6 MB > 256 MiB.
+        let mut huge_wire_inputs: Vec<PackInput> = Vec::with_capacity(72_000);
+        for i in 0..72_000usize {
+            let seg_a = format!("a{i:06}");
+            let pad = "q".repeat(250);
+            let mut path = String::with_capacity(4010);
+            path.push_str(&seg_a);
+            for _ in 0..15 {
+                path.push('/');
+                path.push_str(&pad);
+            }
+            huge_wire_inputs.push(PackInput::dir(&path));
+        }
+        let opts_huge_mem = DirPackOptions {
+            archive: ArchiveOptions {
+                tier: uz_kernels::Tier::Turbo,
+                level: 1,
+                max_mem_bytes: 2048 << 20, // 1 GiB catalog budget -> MAX_CATALOG_BYTES binds first
+                threads: 1,
+                ..ArchiveOptions::default()
+            },
+            ..DirPackOptions::default()
+        };
+        let err_wire = pack_inputs(huge_wire_inputs, &mut RejectWrite, &opts_huge_mem).unwrap_err();
+        assert!(
+            matches!(&err_wire, Error::InvalidInput(m) if m.contains("exceeding")),
+            "expected upfront MAX_CATALOG_BYTES InvalidInput, got {err_wire:?}"
+        );
+
+        // F2 regression: 20,000 one-byte regular files with 3,996-byte shared-prefix paths
+        // (79.92 MB decoded paths, ~81.8 MB total decoded < 128 MiB budget, but exceeds the 32x
+        // front-coding path limit against the ~1.26 MiB max encoded catalog body) must fail
+        // upfront with 0 bytes written before any compression or file read starts.
+        let deep_prefix = format!("{}{}/", format!("{}/", "p".repeat(199)).repeat(19), "q".repeat(189));
+        assert_eq!(deep_prefix.len(), 3_990);
+        let one_byte_files: Vec<PackInput> = (0..20_000usize)
+            .map(|i| {
+                let path = format!("{deep_prefix}{i:06}");
+                assert_eq!(path.len(), 3_996);
+                PackInput {
+                    path,
+                    is_dir: false,
+                    mode: 0o644,
+                    mtime_secs: 0,
+                    mtime_nanos: 0,
+                    size: 1,
+                    source: PackSource::File(PathBuf::from(
+                        "/nonexistent/one_byte_must_not_be_opened.bin",
+                    )),
+                }
+            })
+            .collect();
+        let opts_default = DirPackOptions {
+            archive: ArchiveOptions {
+                tier: uz_kernels::Tier::Turbo,
+                level: 1,
+                threads: 1,
+                ..ArchiveOptions::default()
+            },
+            ..DirPackOptions::default()
+        };
+        let err_paths = pack_inputs(one_byte_files, &mut RejectWrite, &opts_default).unwrap_err();
+        assert!(
+            matches!(&err_paths, Error::InvalidInput(m) if m.contains("too much for one catalog")),
+            "expected upfront 32x path-limit InvalidInput on 20,000 1-byte files, got {err_paths:?}"
+        );
     }
 }

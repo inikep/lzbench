@@ -1,0 +1,19 @@
+[workspace]
+resolver = "3"
+members = [
+    "uz-7z-plugin",
+    "uz-lzbench",
+    "uz-winfsp",
+]
+
+[workspace.package]
+version = "0.673.45"
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "unwind"

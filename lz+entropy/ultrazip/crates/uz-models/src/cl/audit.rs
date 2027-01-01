@@ -16,6 +16,9 @@ pub struct BlockBreakdown {
     pub blk_start: usize,
     pub blk_len: usize,
     pub is_raw: bool,
+    /// A block of mode 2. Its `lit_mode` is the kind of its literals, 0 to 3, and `tok_bytes` has
+    /// all that its sequences take.
+    pub is_fast: bool,
     pub lit_mode: u8,
     pub lit_is_o2: bool,
     pub high_prec: bool,
@@ -116,6 +119,7 @@ pub fn inspect_chunk(src: &[u8], decoded: &[u8]) -> Result<ChunkAudit> {
     let bcj_hdr_bytes = p;
 
     let mut sc = DecompressScratch::new();
+    let mut fast = fast_block::Decoder::new();
     let mut rep = [1u32, 4, 8, 16];
     let mut blk_start = 0usize;
     let mut blocks = Vec::new();
@@ -144,7 +148,7 @@ pub fn inspect_chunk(src: &[u8], decoded: &[u8]) -> Result<ChunkAudit> {
             blk_start += blk_len;
             continue;
         }
-        if mode != 1 || end - p < 4 {
+        if !matches!(mode, 1 | fast_block::MODE) || end - p < 4 {
             return audit_err("audit: invalid coded block header");
         }
         let csize = get_u32(&src[p..]) as usize;
@@ -163,6 +167,26 @@ pub fn inspect_chunk(src: &[u8], decoded: &[u8]) -> Result<ChunkAudit> {
             init_rep: rep,
             ..Default::default()
         };
+
+        if mode == fast_block::MODE {
+            let mut pos = blk_start;
+            let parts = fast.inspect(blk_slice, blk_len, &mut rep, |ll, ml, otype, off| {
+                b.seqs.push(AuditSeq { pos: pos as u32, ll: ll as u32, ml: ml as u32, otype, off });
+                pos += ll + ml;
+            })?;
+            b.is_fast = true;
+            b.lit_mode = parts.kind;
+            b.n_lits = parts.n_lits;
+            b.n_seqs = b.seqs.len();
+            b.last_ll = parts.last as u32;
+            b.hdr_bytes = 9 + parts.head;
+            b.lit_table_bytes = parts.lit_tables;
+            b.lit_payload_bytes = parts.lits;
+            b.tok_bytes = parts.seqs;
+            blocks.push(b);
+            blk_start += blk_len;
+            continue;
+        }
 
         let flags = blk_slice[0];
         let lit_mode = flags & 7;
@@ -547,7 +571,7 @@ pub fn inspect_chunk(src: &[u8], decoded: &[u8]) -> Result<ChunkAudit> {
                     13 + LEN_TABLES.base[ms] + ev
                 };
                 let off = if otype == 4 {
-                    let ls = (te >> 10) as usize;
+                    let ls = (te >> 16) as usize;
                     let slot = sc.off_slots[ls][os_i[ls]] as usize;
                     os_i[ls] += 1;
                     let oe = OFF_TABLES[slot];

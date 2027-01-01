@@ -8,8 +8,10 @@
 use core::arch::x86_64::*;
 
 /// Integer seed for `rsqrt256_nr` / `rsqrt_scalar_nr` (`magic - (bits >> 1)`).
+/// Constant from Chris Lomont (2003), "Fast Inverse Square Root".
 const RSQRT_MAGIC: i32 = 0x5f37_5a86;
 
+/// `e^x` per lane, for `x` clamped to `-87.0..=87.0`.
 #[cfg(all(
     target_arch = "x86_64",
     target_feature = "avx2",
@@ -17,7 +19,8 @@ const RSQRT_MAGIC: i32 = 0x5f37_5a86;
 ))]
 #[inline(always)]
 pub fn exp256(mut x: __m256) -> __m256 {
-    // Cephes `expf` constants, written as the shortest literals with the same f32 bits as the
+    // Stephen L. Moshier's Cephes `expf` constants (via Julien Pommier's `sse_mathfun.h`, Zlib License),
+    // written as the shortest literals with the same f32 bits as the
     // original (e.g. 0.693359375 -> 0.6933594, 5.0000001201e-1 -> 0.5, LOG2_E).
     // SAFETY: the enclosing `#[cfg]` guarantees AVX2+FMA are enabled at compile time;
     // these are register-only intrinsics with no memory access.
@@ -47,6 +50,7 @@ pub fn exp256(mut x: __m256) -> __m256 {
     }
 }
 
+/// `1 / (1 + e^-x)` per lane, for `x` clamped to `-30.0..=30.0`.
 #[cfg(all(
     target_arch = "x86_64",
     target_feature = "avx2",
@@ -67,6 +71,7 @@ pub fn sigmoid256(mut x: __m256) -> __m256 {
     }
 }
 
+/// `1 / sqrt(v)` per lane, within 2 ulp for normal `v > 0`.
 #[cfg(all(
     target_arch = "x86_64",
     target_feature = "avx2",
@@ -106,6 +111,7 @@ pub fn rsqrt_scalar_nr(v: f32) -> f32 {
     y * (-(h * y)).mul_add(y, 1.5)
 }
 
+/// `tanh(x)` per lane, as `2 * sigmoid(2x) - 1`.
 #[cfg(all(
     target_arch = "x86_64",
     target_feature = "avx2",
@@ -124,6 +130,7 @@ pub fn tanh256(x: __m256) -> __m256 {
     }
 }
 
+/// `e^x` for `x` clamped to `-87.0..=87.0`: one lane of `exp256`.
 #[inline(always)]
 pub fn exp_scalar(x: f32) -> f32 {
     let mut x = x.clamp(-87.0, 87.0);
@@ -142,12 +149,14 @@ pub fn exp_scalar(x: f32) -> f32 {
     y * f32::from_bits(e as u32)
 }
 
+/// `1 / (1 + e^-x)` for `x` clamped to `-30.0..=30.0`: one lane of `sigmoid256`.
 #[inline(always)]
 pub fn sigmoid_scalar(x: f32) -> f32 {
     let x = x.clamp(-30.0, 30.0);
     1.0 / (1.0 + exp_scalar(-x))
 }
 
+/// `tanh(x)`: one lane of `tanh256`.
 #[inline(always)]
 pub fn tanh_scalar(x: f32) -> f32 {
     2.0f32.mul_add(sigmoid_scalar(x + x), -1.0)

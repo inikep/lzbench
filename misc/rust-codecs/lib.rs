@@ -12,6 +12,6 @@ pub use mzstd_ffi;
 #[cfg(feature = "pulsar")]
 pub use pulsar;
 #[cfg(feature = "ultrazip")]
-pub use ultrazip_ffi;
+pub use uz_lzbench;
 #[cfg(feature = "zmash")]
 pub use zmash_ffi;

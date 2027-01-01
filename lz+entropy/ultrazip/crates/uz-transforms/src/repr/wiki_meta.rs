@@ -1,6 +1,7 @@
 //! Lossless MediaWiki XML Metadata Columnarizer (`wiki_meta.h`, `wiki_iltitle.h`, `wiki_ilgroup.h`).
 //! Supports M3, M5 (interlanguage title elision), and M6 (interlanguage link columns).
 
+use super::bounded::{decode_to, stage_limit};
 use super::reorder::{self, MatchSink, Sink};
 use super::{find_byte, find_byte2, FastBuildHasher, FastMap};
 
@@ -1578,7 +1579,7 @@ pub fn decode_to_reordered_m3_into<O: Sink>(p: &[u8], ro_out: &mut O) -> bool {
                 pm.rev_id = rv as i64;
             } else {
                 let u = match get_a16(sp[7], &mut p_rev) { Some(v) => v, None => return false };
-                prev_rev += zz_dec(u);
+                prev_rev = prev_rev.wrapping_add(zz_dec(u));
                 pm.rev_id = prev_rev;
             }
             std_idx += 1;
@@ -1626,9 +1627,9 @@ pub fn decode_to_reordered_m3_into<O: Sink>(p: &[u8], ro_out: &mut O) -> bool {
     true
 }
 
-pub fn decode_to_reordered_m3(p: &[u8], ro_out: &mut Vec<u8>) -> bool {
-    ro_out.clear();
-    decode_to_reordered_m3_into(p, ro_out)
+/// [`decode_to_reordered_m3_into`] for at most `max` bytes.
+pub fn decode_to_reordered_m3(p: &[u8], ro_out: &mut Vec<u8>, max: usize) -> bool {
+    decode_to(ro_out, max, |out| decode_to_reordered_m3_into(p, out))
 }
 
 pub fn encode_m5_from_m3(m3: &[u8], out: &mut Vec<u8>) -> bool {
@@ -1658,9 +1659,9 @@ pub fn m5_to_m3_into<O: Sink>(p: &[u8], m3: &mut O) -> bool {
     true
 }
 
-pub fn m5_to_m3(p: &[u8], m3: &mut Vec<u8>) -> bool {
-    m3.clear();
-    m5_to_m3_into(p, m3)
+/// [`m5_to_m3_into`] for at most `max` bytes.
+pub fn m5_to_m3(p: &[u8], m3: &mut Vec<u8>, max: usize) -> bool {
+    decode_to(m3, max, |out| m5_to_m3_into(p, out))
 }
 
 pub fn encode_m6_from_m3(m3: &[u8], out: &mut Vec<u8>) -> bool {
@@ -1699,6 +1700,9 @@ pub fn m6_to_m3_into<O: Sink>(p: &[u8], m3: &mut O) -> bool {
     let Ok(body_size) = usize::try_from(body_size64) else {
         return false;
     };
+    if body_size > m3.limit() {
+        return false;
+    }
     let link_size = link_size64 as usize;
     m3.reserve_hint(
         body_size
@@ -1713,9 +1717,9 @@ pub fn m6_to_m3_into<O: Sink>(p: &[u8], m3: &mut O) -> bool {
     true
 }
 
-pub fn m6_to_m3(p: &[u8], m3: &mut Vec<u8>) -> bool {
-    m3.clear();
-    m6_to_m3_into(p, m3)
+/// [`m6_to_m3_into`] for at most `max` bytes.
+pub fn m6_to_m3(p: &[u8], m3: &mut Vec<u8>, max: usize) -> bool {
+    decode_to(m3, max, |out| m6_to_m3_into(p, out))
 }
 
 pub fn layout_of(p: &[u8]) -> u8 {
@@ -1727,44 +1731,56 @@ pub fn layout_of(p: &[u8]) -> u8 {
 }
 
 pub fn decode(p: &[u8], out: &mut Vec<u8>) -> bool {
+    decode_bounded(p, out, usize::MAX)
+}
+
+/// [`decode`] for at most `max_out` bytes: a stream that gives more is refused.
+pub fn decode_bounded(p: &[u8], out: &mut Vec<u8>, max_out: usize) -> bool {
+    let max = stage_limit(max_out);
     let mut ro = Vec::new();
     let ok = match layout_of(p) {
         b'6' => {
             let mut m3 = Vec::new();
-            m6_to_m3(p, &mut m3) && decode_to_reordered_m3(&m3, &mut ro)
+            m6_to_m3(p, &mut m3, max) && decode_to_reordered_m3(&m3, &mut ro, max)
         }
         b'5' => {
             let mut m3 = Vec::new();
-            m5_to_m3(p, &mut m3) && decode_to_reordered_m3(&m3, &mut ro)
+            m5_to_m3(p, &mut m3, max) && decode_to_reordered_m3(&m3, &mut ro, max)
         }
-        b'3' => decode_to_reordered_m3(p, &mut ro),
+        b'3' => decode_to_reordered_m3(p, &mut ro, max),
         _ => false,
     };
     if !ok {
         return false;
     }
-    reorder::decode(&ro, out)
+    reorder::decode_bounded(&ro, out, max_out)
 }
 
 /// Owned low-RSS decode: drops each intermediate stage (`M6`/`M5` -> `M3` -> `reorder` -> `out`)
 /// immediately after the next stage is constructed.
 pub fn decode_owned(data: Vec<u8>) -> uz_kernels::Result<Vec<u8>> {
+    decode_owned_bounded(data, usize::MAX)
+}
+
+/// [`decode_owned`] for at most `max_out` bytes: a stream that gives more is refused.
+pub fn decode_owned_bounded(data: Vec<u8>, max_out: usize) -> uz_kernels::Result<Vec<u8>> {
+    let max = stage_limit(max_out);
     let mut ro = Vec::new();
     let ok = match layout_of(&data) {
         b'6' => {
             let mut m3 = Vec::new();
-            let ok1 = m6_to_m3(&data, &mut m3);
+            let ok1 = m6_to_m3(&data, &mut m3, max);
             drop(data);
-            ok1 && decode_to_reordered_m3(&m3, &mut ro)
+            ok1 && decode_to_reordered_m3(&m3, &mut ro, max)
         }
         b'5' => {
             let mut m3 = Vec::new();
-            let ok1 = m5_to_m3(&data, &mut m3);
+            let ok1 = m5_to_m3(&data, &mut m3, max);
             drop(data);
-            ok1 && decode_to_reordered_m3(&m3, &mut ro)
+            ok1 && decode_to_reordered_m3(&m3, &mut ro, max)
         }
         b'3' => {
-            let ok = decode_to_reordered_m3(&data, &mut ro);
+            let ok = decode_to_reordered_m3(&data, &mut ro, max);
             drop(data);
             ok
         }
@@ -1774,7 +1790,7 @@ pub fn decode_owned(data: Vec<u8>) -> uz_kernels::Result<Vec<u8>> {
         return Err(uz_kernels::Error::CorruptStream("wiki_meta decode failed".into()));
     }
     let mut out = Vec::new();
-    if reorder::decode(&ro, &mut out) {
+    if reorder::decode_bounded(&ro, &mut out, max_out) {
         drop(ro);
         Ok(out)
     } else {
