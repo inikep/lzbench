@@ -668,6 +668,14 @@ void lzbench_aocl_zstd_deinit(char* workmem);
 #endif
 
 
+#ifndef BENCH_REMOVE_PMX
+int64_t lzbench_pmx_compress(char *inbuf, size_t insize, char *outbuf, size_t outsize, codec_options_t *codec_options);
+int64_t lzbench_pmx_decompress(char *inbuf, size_t insize, char *outbuf, size_t outsize, codec_options_t *codec_options);
+#else
+#define lzbench_pmx_compress NULL
+#define lzbench_pmx_decompress NULL
+#endif // BENCH_REMOVE_PMX
+
 #ifndef BENCH_REMOVE_PPMD
     int64_t lzbench_ppmd_compress(char* inbuf, size_t insize, char* outbuf, size_t outsize, codec_options_t *codec_options);
     int64_t lzbench_ppmd_decompress(char* inbuf, size_t insize, char* outbuf, size_t outsize, codec_options_t *codec_options);
