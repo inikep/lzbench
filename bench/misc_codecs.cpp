@@ -69,6 +69,21 @@ int64_t lzbench_glza_decompress(char *inbuf, size_t insize, char *outbuf, size_t
 
 
 
+#ifndef BENCH_REMOVE_PMX
+#include "misc/pmx/pmx.h"
+
+int64_t lzbench_pmx_compress(char *inbuf, size_t insize, char *outbuf, size_t outsize, codec_options_t *codec_options)
+{
+    return pmx_compress(inbuf, insize, outbuf, outsize, codec_options->threads > 0 ? codec_options->threads : 1);
+}
+
+int64_t lzbench_pmx_decompress(char *inbuf, size_t insize, char *outbuf, size_t outsize, codec_options_t *codec_options)
+{
+    return pmx_decompress(inbuf, insize, outbuf, outsize, codec_options->threads > 0 ? codec_options->threads : 1);
+}
+
+#endif // BENCH_REMOVE_PMX
+
 #ifndef BENCH_REMOVE_SKIM
 extern "C" {
 #include "misc/skim/skim.h"

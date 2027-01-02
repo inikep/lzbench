@@ -1,4 +1,5 @@
 v2.x.y (work-in-progress)
+- added pmx 0.1.0 (Linux x86-64)
 - added --memory: peak extra memory of compression and decompression per codec (Linux and macOS; see doc/lzbench.7.txt)
 - added aceapex_cm (levels 1-2), the context mixing profile of aceapex, and level 9 of aceapex_fast
 - added isa-l 2.32.1 (igzip, DEFLATE levels 0-3; x86-64 needs NASM)

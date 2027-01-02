@@ -298,6 +298,7 @@ static const compressor_desc_t comp_desc[] =
     { "openzl_generic", "openzl 0.3.0 'generic'",  "LZ77 + FSE/Huffman",          0,   0,    0,  BENCH_POOL_MT, lzbench_openzl_compress,     lzbench_openzl_decompress,     lzbench_openzl_init_generic,           lzbench_openzl_deinit },
     { "openzl_zstd",    "openzl 0.3.0 'zstd'",   "LZ77 + FSE/Huffman",          -99,  22,    0,  BENCH_POOL_MT, lzbench_openzl_compress,     lzbench_openzl_decompress,     lzbench_openzl_init_zstd,              lzbench_openzl_deinit },
     { "openzl_lz4",     "openzl 0.3.0 'lz4'",    "LZ77",                        -99,  12,    0,  BENCH_POOL_MT, lzbench_openzl_compress,     lzbench_openzl_decompress,     lzbench_openzl_init_lz4,               lzbench_openzl_deinit },
+    { "pmx",        "pmx 0.1.0",               "LZ77 / word dictionary",      0,   0,    0, FULL_THREADING, lzbench_pmx_compress,        lzbench_pmx_decompress,       NULL,                    NULL },
     { "ppmd8",      "ppmd8 26.06",             "PPM + range",                 1,   9,    0,  BENCH_POOL_MT, lzbench_ppmd_compress,       lzbench_ppmd_decompress,       NULL,                    NULL },
     { "pulsar",     "pulsar 2.5.0",            "BWT + ANS",                   0,   0,    0,  BENCH_POOL_MT, lzbench_pulsar_compress,     lzbench_pulsar_decompress,     NULL,                    NULL },
     { "quicklz",    "quicklz 1.5.1 beta 7",    "LZ77",                        1,   3,    0,  BENCH_POOL_MT, lzbench_quicklz_compress,    lzbench_quicklz_decompress,    NULL,                    NULL },
@@ -402,7 +403,7 @@ static const alias_desc_t alias_desc[] =
     { "LZ+ENTROPY", "Represents LZ-based compressors with an entropy coder (Huffman, FSE/ANS or range coding).",
               "memcpy/aceapex,1,2/brotli,0,2,5,8,11/fastlzma2,1,3,5,8,10/gobrrr,0,2,5,8,11/isa-l,0,1,2,3/kanzi,2,3,4/libdeflate,1,3,6,9,12/" \
               "lizard,30,32,35,39,40,42,45,49/lzfse/lzham,0,1/lzlib,0,3,6,9/lzma,0,2,4,6,9/mbrotli,0,2,5,8,11/misa77ec,11,12,13/" \
-              "mzstd_fast,-5,-3,-1/mzstd,1,2,5,8,11,15,18,22/slz_deflate/slz_gzip/tornado,6,11,16/uz_turbo,1,4,6,9/wzip,0,1,3,5,9,11,13/xz,1,3,5,7,9/" \
+              "mzstd_fast,-5,-3,-1/mzstd,1,2,5,8,11,15,18,22/pmx/slz_deflate/slz_gzip/tornado,6,11,16/uz_turbo,1,4,6,9/wzip,0,1,3,5,9,11,13/xz,1,3,5,7,9/" \
               "zlib,1,6,9/zlib-ng,1,6,9/zlib-turbo,1,6,9,12/zling,0,2,4/zmash,1,3,6,9/zstd_fast,-5,-3,-1/zstd,1,2,5,8,11,15,18,22/zxc,1,3,6/zxc_ds,3,6/zxc_es,3,6" },
     { "SYMMETRIC", "Includes compressors with similar compression and decompression speeds.",
               "memcpy/bsc1/bsc4/bsc5/bzip2,1,5,9/bzip3,1,5,9/density,1,2,3/fluid/indexed_bzip2,1,5,9/kanzi,5,6,7,8,9/lbzip2,1,5,9/ppmd8,1,4,9/pulsar/skim/zpaq,5" },
@@ -417,7 +418,7 @@ static const alias_desc_t alias_desc[] =
               "lzo1,1/lzo1a,1/lzo1b,1/lzo1c,1/lzo1f,1/lzo1x,1/lzo1y,1/lzo1z/lzo2a/lzsse2,1/lzsse4fast/lzsse4,1/lzsse8,1/lzvn/memlz/misa77,1/" \
               "quicklz,1/snappy/tamp,8/ucl_nrv2b,1/ucl_nrv2d,1/ucl_nrv2e,1/wlz4fast,99/wlz4hc,0/yalz77,1/zpaq,1/" \
 /* LZ+ENTROPY */ "aceapex,3/brotli,0/fastlzma2,1/gobrrr,0/isa-l,0/libdeflate,1/lzfse/lzham,0/lzlib,0/lzma,0/mbrotli,0/misa77ec,11/mzstd_fast,-5/mzstd,1/" \
-              "slz_deflate,1/uz_turbo,1/wzip,0/xz,0/zlib,1/zlib-ng,1/zlib-turbo,1/zling,0/zmash,1/zstd_fast,-5/zstd,1/zxc,1/" \
+              "pmx/slz_deflate,1/uz_turbo,1/wzip,0/xz,0/zlib,1/zlib-ng,1/zlib-turbo,1/zling,0/zmash,1/zstd_fast,-5/zstd,1/zxc,1/" \
   /* SYMMETR */ "bsc1/bzip2,1/bzip3,1/density,1/indexed_bzip2,1/lbzip2,1/ppmd8,1/skim" },
     { "SLOW", "Lists very slow compressors.",
               "memcpy/aceapex_cm/glza/kitten-red,16,22/krapfli" },
